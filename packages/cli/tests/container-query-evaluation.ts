@@ -56,6 +56,24 @@ body { margin: 0; font-size: 10px; }
 @container (width >= 1ex) { #len .g { height: 48px; } }
 @container (width >= 1ch) { #len .g { padding-left: 1px; } }
 
+/* A ch is the "0" glyph's own advance, measured in the absence of shaping: the tracking below is
+   laid out between characters and never enters the unit. 20ch of the 10px font clears the 200px
+   width, while one ch per 1000px of tracking would put the threshold far above it. */
+#ls { container-type: inline-size; width: 200px; font-size: 10px; letter-spacing: 1000px; }
+@container (width >= 20ch) { #ls .a { width: 60px; } }
+
+/* A cq unit inside calc() reads the same physical box a bare one does. */
+#cql { container-type: inline-size; width: 200px; }
+@container (width = calc(75cqw + 50px)) { #cql .a { width: 63px; } }
+
+/* A cq unit inside calc() keeps cqw and cqh on the container's width and height in a vertical
+   writing mode, where cqi and cqb are the ones that swap: 500 wide and 300 tall, so cqw is 500 and
+   cqi 300. The .c rule names the height with cqi. */
+#cqv { container-type: size; writing-mode: vertical-rl; width: 500px; height: 300px; }
+@container (width = calc(75cqw + 125px)) { #cqv .a { width: 61px; } }
+@container (height = calc(75cqh + 75px)) { #cqv .b { height: 62px; } }
+@container (height = calc(50cqi + 150px)) { #cqv .c { height: 93px; } }
+
 /* The viewport units, including the block and inline ones the writing mode swaps: on the vertical
    container vi is the viewport's height and vb its width. */
 #vp { container-type: size; width: 300px; height: 100px; }
@@ -81,6 +99,10 @@ body { margin: 0; font-size: 10px; }
 <div id="len"><div class="q a" id="len-a"></div><div class="q b" id="len-b"></div>
   <div class="q c" id="len-c"></div><div class="q d" id="len-d"></div><div class="q e" id="len-e"></div>
   <div class="q f" id="len-f"></div><div class="q g" id="len-g"></div></div>
+<div id="ls"><div class="q a" id="ls-a"></div></div>
+<div id="cql"><div class="q a" id="cql-a"></div></div>
+<div id="cqv"><div class="q a" id="cqv-a"></div><div class="q b" id="cqv-b"></div>
+  <div class="q c" id="cqv-c"></div></div>
 <div id="vp"><div class="q a" id="vp-a"></div><div class="q b" id="vp-b"></div>
   <div class="q c" id="vp-c"></div><div class="q d" id="vp-d"></div></div>
 <div id="vpv"><div class="q a" id="vpv-a"></div><div class="q b" id="vpv-b"></div></div>
@@ -103,6 +125,9 @@ requestAnimationFrame(() => {
       size("#len-d") + " " + size("#len-e") + " " + size("#len-f"));
     const g = getComputedStyle(document.querySelector("#len-g"), "");
     log("font relative", size("#len-g") + " " + g.paddingLeft);
+    log("ch tracking", size("#ls-a"));
+    log("cq units in calc", size("#cql-a"));
+    log("vertical cq units", size("#cqv-a") + " " + size("#cqv-b") + " " + size("#cqv-c"));
     log("viewport horizontal", size("#vp-a") + " " + size("#vp-b") + " " + size("#vp-c") + " " +
       size("#vp-d"));
     log("viewport vertical", size("#vpv-a") + " " + size("#vpv-b"));
@@ -129,6 +154,13 @@ const EXPECTED_LOG = [
   "lengths 48x10 49x10 50x10 51x10 52x10 53x10",
   // An ex and a ch resolve against the container's font instead of leaving the query unknown.
   "font relative 11x48 1px",
+  // The 1000px letter spacing stays out of the ch: 20ch is a fifth of the 200px width, not 20000px.
+  "ch tracking 60x10",
+  // A bare cq unit and the same unit inside calc() read the same box.
+  "cq units in calc 63x10",
+  // A vertical container keeps cqw and cqh on its width (500) and height (300), and cqi on its
+  // inline size, which is the height there.
+  "vertical cq units 61x10 10x62 10x93",
   "viewport horizontal 54x10 55x10 56x10 57x10",
   "viewport vertical 58x10 59x10",
   // The container writes horizontally until script changes it: inline-size is its width (500)

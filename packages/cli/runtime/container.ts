@@ -13,7 +13,7 @@ import { rootFontSize } from "./root-size.ts";
 import { evalExpr } from "../shared/css/length-exprs.ts";
 import { viewport } from "./viewport.ts";
 import { registeredProperty } from "./registered.ts";
-import { fontMetrics, textWidth } from "./layout/text.ts";
+import { fontMetrics, chAdvance } from "./layout/text.ts";
 import { lineHeightPx } from "./style.ts";
 
 // Three-valued results, so a missing container doesn't turn `not (...)` into a match.
@@ -462,21 +462,23 @@ function lengthPx(text: string, container: Node, w: number, h: number): number {
     // The root-relative ones measure the root's font, or the container's before there is a root.
     const root = document.documentElement === null ? container : document.documentElement;
     if (unit === "rlh") return n * lineHeightPx(root);
-    return n * (unit === "rex" ? fontMetrics(root)[2] : textWidth(root, "0"));
+    // A ch is the "0" glyph's own advance, so the root's letter spacing leaves it alone.
+    return n * (unit === "rex" ? fontMetrics(root)[2] : chAdvance(root));
   }
   const l = parseLength(raw, false);
   if (l === null) return NaN;
   const size = container.sv[P.P_FONT_SIZE];
   // The container's used line height, which its lh unit and a calc()'s lh leaves measure.
   const lh = lineHeightPx(container);
-  // The container's inline and block sizes, which cqi, cqb and a calc()'s cq units measure.
+  // The container's inline and block sizes, which cqi, cqb and a calc()'s cq units measure. cqw and
+  // cqh stay physical: they name the width and the height whichever way the container writes.
   const inlineSize = vertical ? h : w;
   const blockSize = vertical ? w : h;
   if (l.u === P.U_PX) return l.v;
   if (l.u === P.U_EM) return l.v * size;
   if (l.u === P.U_REM) return l.v * rootFontSize();
   if (l.u === P.U_EX) return l.v * fontMetrics(container)[2];
-  if (l.u === P.U_CH) return l.v * textWidth(container, "0");
+  if (l.u === P.U_CH) return l.v * chAdvance(container);
   if (l.u === P.U_LH) return l.v * lh;
   if (l.u === P.U_VW) return (l.v * viewport.w) / 100;
   if (l.u === P.U_VH) return (l.v * viewport.h) / 100;
@@ -486,7 +488,11 @@ function lengthPx(text: string, container: Node, w: number, h: number): number {
   if (l.u === P.U_CQB) return (l.v / 100) * blockSize;
   if (l.u === P.U_CQMIN) return (l.v / 100) * Math.min(w, h);
   if (l.u === P.U_CQMAX) return (l.v / 100) * Math.max(w, h);
-  if (l.u === P.U_EXPR) return evalExpr(l.v, 0, viewport.w, viewport.h, size, inlineSize, blockSize, rootFontSize(), lh);
+  if (l.u === P.U_EXPR) {
+    // A calc() reads the width and height for cqw and cqh, and the inline and block sizes for cqi
+    // and cqb, so a vertical container's cqw is still its width.
+    return evalExpr(l.v, 0, viewport.w, viewport.h, size, w, h, rootFontSize(), lh, inlineSize, blockSize);
+  }
   return NaN;
 }
 
