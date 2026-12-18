@@ -172,7 +172,7 @@ export function naturalBaseline(c: Node): number {
   if (c.lPending >= 0) settleNode(c);
   if (isReplaced(c)) return -1; // a replaced box's baseline is synthesized from its bottom edge
   if (containerBaseline(c) && c.lineBaseline.length > 0) return c.lineBaseline[0];
-  let best = c.lines.length > 0 ? alignedBaseline(c, c.contentY + baselineOffset(c)) : -1;
+  let best = c.lines.length > 0 ? alignedBaseline(c, c.contentY + c.lineShift + baselineOffset(c)) : -1;
   // A line running down the page keeps its middle in `lineCentral`; a horizontal line's entry is
   // its font baseline already.
   const central = c.vtext !== 0 && c.lineCentral.length === c.lineBaseline.length;
@@ -197,7 +197,7 @@ export function naturalLastBaseline(c: Node): number {
   if (containerBaseline(c) && c.lineBaseline.length > 0) return c.lineBaseline[c.lineBaseline.length - 1];
   let best = -1;
   if (c.lines.length > 0) {
-    best = alignedBaseline(c, c.contentY + (c.lines.length - 1) * lineHeightPx(c) + baselineOffset(c));
+    best = alignedBaseline(c, c.contentY + c.lineShift + (c.lines.length - 1) * lineHeightPx(c) + baselineOffset(c));
   }
   const central = c.vtext !== 0 && c.lineCentral.length === c.lineBaseline.length;
   for (let i = 0; i < c.lineBaseline.length; i++) {

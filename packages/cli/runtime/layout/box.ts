@@ -3,7 +3,7 @@
 import * as P from "../../shared/props.ts";
 import { Node, Element, HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement, hasLineFragment, controlKind, CONTROL_CHECKBOX, CONTROL_RADIO, CONTROL_RANGE, boxKids } from "../dom.ts";
 import { isFlexContainer, isGridContainer, isLanesContainer, isRowDirection, isRtl, isVerticalText, lineHeightPx, usedWritingMode } from "../style.ts";
-import { layoutBlock } from "./block.ts";
+import { alignContentOffset, layoutBlock } from "./block.ts";
 import { aspectH, aspectRatio, aspectW, blockStartBorder, borderLeft, borderTop, boundedRatioH, clampH, clampOrthoWidth, clampW, clipsX, clipsY, containsBlock, display, hasNaturalSize, hasOwnText, inlineStartBorder, intrinsicBoxW, intrinsicSize, isBfcRoot, isScroller, isFloat, isIntrinsicSize, isOutOfFlow, isReplaced, len, marginH, marginV, padH, padV, place, propagatesBodyOverflow, relativeOffset, sizeUnit, specH, specW, stretchFill, viewport, zeroIfNaN } from "./box-model.ts";
 import { isScrollContainer, layoutFlexColumn, layoutFlexRow } from "./flex.ts";
 import { gridIntrinsicWidth, gridLanesShrinkWidth, gridShrinkWidth, layoutGrid, layoutGridLanes } from "./grid.ts";
@@ -523,12 +523,15 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
 
   let contentH = 0;
   let blockFlow = false;
+  // Whether the content went through the plain block flow, which align-content places.
+  let blockContainer = false;
   // Lays the content out once, with `basis` as the block size the percentage heights inside it
   // resolve against, and returns how tall the content came out. Quirks mode runs it a second time
   // once the box's own height is known (see below), so it leaves no line or fragment behind.
   const layContent = (basis: number): number => {
     let h = 0;
     blockFlow = false;
+    blockContainer = false;
     // `content-visibility: hidden` skips the box's content: it is neither laid out nor painted.
     if (el.sv[P.P_CONTENT_VISIBILITY] === P.CV_HIDDEN) return 0;
     el.clearFragments();
@@ -536,6 +539,7 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
     // children replaced it) must not keep painting the old lines.
     if (el.lines.length > 0) el.lines = [];
     if (el.lineWidths.length > 0) el.lineWidths = [];
+    el.lineShift = 0;
     if (el instanceof HTMLInputElement) {
       el.lines = [];
       // A drawn control takes its own height: the box a checkbox and a radio are, the strip a range
@@ -566,6 +570,9 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
       h = layoutTable(el, inlineAvail, basis, plL, ptL);
       blockFlow = true;
     } else if (hasOwnText(el) || el.isTextNode) {
+      // A block's own text is its content, so align-content places it (§5.4) just as it places
+      // child boxes. A text node has no alignment of its own to apply.
+      blockContainer = !el.isTextNode;
       if (flow !== undefined && flow.ctx.boxes.length > 0) {
         // Floats reach into the text, so it needs the line breaker that knows where they are.
         h = layoutOwnText(el, inlineAvail, plL, ptL, flow.ctx, flow.x, flow.y);
@@ -594,6 +601,7 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
       const f = flow === undefined ? new Flow(new FloatCtx(), plL, ptL) : flow;
       h = layoutBlock(el, inlineAvail, basis, plL, ptL, f);
       blockFlow = true;
+      blockContainer = true;
     }
     return h;
   };
@@ -694,6 +702,20 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
   el.collapsesThrough = el.collapsesThrough && blockFlow && el.h === 0 && el.lines.length === 0 &&
     !hasLineFragment(el) && !isBfcRoot(el);
 
+  // align-content places a block container's content in its content box (CSS Box Alignment 3
+  // §5.4), once the box's height is known. It aligns along the block axis whatever the writing
+  // mode (§5.1.1): that axis is the box's height in a horizontal flow and its width in a vertical
+  // one, which the content's own axes hold where the flow was swapped.
+  if (blockContainer) {
+    const dy = alignContentOffset(el, contentH, swap ? el.contentW : el.contentH);
+    if (dy !== 0) {
+      shiftContent(el, dy);
+      // A box whose own text fills it has no fragments for shiftContent to move, so the lines
+      // carry the offset themselves (see Node.lineShift).
+      el.lineShift = dy;
+    }
+  }
+
   const rel = relativeOffset(el, cbW, cbH);
   el.relX = rel[0];
   el.relY = rel[1];
@@ -744,8 +766,10 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
   // content box at the content edge, so when the button is taller than what it holds, the content
   // moves down to the middle: the fragments and line baselines it made, and the boxes those lines
   // placed. This happens for every layout of the button, so a later one (after its text changed,
-  // say) puts the content where the first one did.
-  if (el.tagName === "BUTTON" && blockFlow && el.lines.length === 0) {
+  // say) puts the content where the first one did. An align-content of the button's own replaces
+  // that default (CSS Box Alignment 3 §5.4), so the two shifts never add up.
+  if (el.tagName === "BUTTON" && blockFlow && el.lines.length === 0 &&
+    el.sv[P.P_ALIGN_CONTENT] === P.AC_NORMAL) {
     const spare = el.contentH - contentH;
     if (spare > 0) shiftContent(el, spare / 2);
   }
