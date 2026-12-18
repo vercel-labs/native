@@ -15,7 +15,7 @@ import { longhandIds } from "../shared/css/shorthands.ts";
 import { clipPathText } from "../shared/css/clip-path.ts";
 import { parseCounterStyle } from "../shared/css/counter-styles.ts";
 import { customPropertyName, hasVar, validDeclarationValue } from "../shared/css/vars.ts";
-import { registerCustomProperty, registeredProperty } from "./registered.ts";
+import { registerScriptProperty, scriptRegistered } from "./registered.ts";
 import { GENERIC_FAMILIES } from "../shared/css/types.ts";
 import type { Decl, FontContext } from "../shared/css/types.ts";
 import { dirty, invalidateStyle, invalidateStyleOf } from "./invalidation.ts";
@@ -3464,10 +3464,13 @@ export const CSS = {
   registerProperty(descriptor: { name: string; syntax?: string; inherits?: boolean; initialValue?: string }): void {
     const name = descriptor.name;
     if (customPropertyName(name) === null) throw new Error("SyntaxError: '" + name + "' is not a custom property name");
-    if (registeredProperty(name) !== null) throw new Error("InvalidModificationError: '" + name + "' is already registered");
+    // Only a script's own registration blocks a second one: an @property rule's yields to it,
+    // since a registerProperty() registration takes precedence over every rule (CSS Properties
+    // and Values API 1, §2.1).
+    if (scriptRegistered(name)) throw new Error("InvalidModificationError: '" + name + "' is already registered");
     const syntax = descriptor.syntax === undefined ? "*" : descriptor.syntax;
     const initial = descriptor.initialValue === undefined ? null : descriptor.initialValue;
-    registerCustomProperty(name, syntax, descriptor.inherits === true, initial);
+    registerScriptProperty(name, syntax, descriptor.inherits === true, initial);
     invalidateStyle();
   },
 };
