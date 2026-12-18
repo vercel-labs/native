@@ -23,6 +23,9 @@ const HANDLERS: Handler[] = [tableProperty, boxProperty, flexProperty, bordersPr
 
 /** Compiles one declaration into numeric declarations. Returns null on success or a warning. */
 export function compileProperty(prop: string, value: string, out: Decl[], fonts?: FontContext, loc?: Loc, content?: ContentContext): string | null {
+  // The old webkit spelling of background-clip, which gradient-text utilities set beside the
+  // standard one: it compiles to the same property.
+  if (prop === "-webkit-background-clip") prop = "background-clip";
   for (const handle of HANDLERS) {
     const result = handle(prop, value, out, fonts, loc, content);
     if (result === undefined) continue;

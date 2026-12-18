@@ -16,8 +16,10 @@ import { positionRows } from "../shared/css/position.ts";
 import { evalExpr } from "../shared/css/length-exprs.ts";
 import { document, Element } from "./dom.ts";
 import type { Node } from "./dom.ts";
-import { viewport } from "./layout/box-model.ts";
+import { borderBottom, borderLeft, borderPx, borderRight, borderTop, clipMargin, clipsX, clipsY, isReplaced, propagatesBodyOverflow, viewport } from "./layout/box-model.ts";
 import { rootFontSize } from "./root-size.ts";
+import { insetRadii } from "./radius.ts";
+import type { Radii } from "./radius.ts";
 import { hostClipPush, hostClipPushRound, hostClipPushEllipse, hostClipPushShape } from "./host.ts";
 
 /**
@@ -65,6 +67,80 @@ export function pushClipRect(el: Node, x: number, y: number, w: number, h: numbe
 /** Whether the element clips its painting to a `clip-path` shape. */
 export function hasClipPath(el: Node): boolean {
   return el.sv[P.P_CLIP_PATH] >= 0;
+}
+
+/** How far a clip that covers one axis only reaches along the other. */
+export const UNCLIPPED = 1e7;
+
+/**
+ * The radii of a rounded box grown by a margin on each axis, the way an outer shadow's spread
+ * grows its corners: each corner's radius grows by the same margin in the same direction.
+ */
+export function grownRadii(r: Radii, dx: number, dy: number): Radii {
+  return [
+    Math.max(0, r[0] + dx), Math.max(0, r[1] + dy), Math.max(0, r[2] + dx), Math.max(0, r[3] + dy),
+    Math.max(0, r[4] + dx), Math.max(0, r[5] + dy), Math.max(0, r[6] + dx), Math.max(0, r[7] + dy),
+  ];
+}
+
+/** The margin a clip grows by along one axis: only `overflow: clip` takes one. */
+export function clipGrowth(el: Node, axis: number): number {
+  return el.sv[axis] === P.OV_CLIP ? clipMargin(el)[1] : 0;
+}
+
+/**
+ * The box content is clipped to: the visual box overflow-clip-margin names (the padding box
+ * unless one is named), in page coordinates and before the clip margin grows it. The insets that
+ * led to it from the border box come along, for the radii of the rounded clip edge. The box only
+ * counts when an axis clips with `overflow: clip` — a scroller's box clips at its padding box
+ * whatever the value says. A replaced element's image lives in its content box, so its default
+ * clip is there.
+ */
+export function overflowClipBox(el: Node, x: number, y: number): number[] {
+  const bl = borderPx(borderLeft(el));
+  const bt = borderPx(borderTop(el));
+  // A table's captions sit inside its element box but outside its border box, and they are not
+  // clipped by its overflow: the clip is the table's own box, without the caption space.
+  const by = y + el.boxTop;
+  const bh = Math.max(0, el.h - el.boxTop - el.boxBottom);
+  const clipAxis = el.sv[P.P_OVERFLOW_X] === P.OV_CLIP || el.sv[P.P_OVERFLOW_Y] === P.OV_CLIP;
+  const named = clipAxis ? clipMargin(el)[0] : P.OCM_PADDING_BOX;
+  if (named === P.OCM_BORDER_BOX) return [x, by, el.w, bh, 0, 0, 0, 0];
+  if (named === P.OCM_CONTENT_BOX || isReplaced(el)) {
+    const insetL = Math.max(0, el.contentX);
+    const insetT = Math.max(0, el.contentY);
+    const insetR = Math.max(0, el.w - el.contentX - el.contentW);
+    const insetB = Math.max(0, bh - el.contentY - el.contentH);
+    return [x + el.contentX, by + el.contentY, el.contentW, el.contentH, insetL, insetT, insetR, insetB];
+  }
+  const br = borderPx(borderRight(el));
+  const bb = borderPx(borderBottom(el));
+  return [x + bl, by + bt, el.w - bl - br, bh - bt - bb, bl, bt, br, bb];
+}
+
+/**
+ * The rectangle and corner radii `[x, y, w, h, radii]` a box clips its own content to when
+ * overflow or paint containment clips it, or null when neither axis clips.
+ */
+export function contentOverflowClip(el: Node, x: number, y: number, radii: Radii): [number, number, number, number, Radii] | null {
+  const propagate = propagatesBodyOverflow(el);
+  const clipX = clipsX(el) && !propagate;
+  const clipY = clipsY(el) && !propagate;
+  if (!clipX && !clipY) return null;
+  // Only `overflow: clip` takes a clip margin, and it takes it on that axis alone; the other
+  // axis of a one-axis clip stays unbounded (`overflow-x: clip` with `overflow-y: visible`).
+  const gx = clipGrowth(el, P.P_OVERFLOW_X);
+  const gy = clipGrowth(el, P.P_OVERFLOW_Y);
+  const f = overflowClipBox(el, x, y);
+  if (!(clipX && clipY)) {
+    return [clipX ? f[0] - gx : -UNCLIPPED, clipY ? f[1] - gy : -UNCLIPPED,
+      clipX ? f[2] + 2 * gx : 2 * UNCLIPPED, clipY ? f[3] + 2 * gy : 2 * UNCLIPPED,
+      [0, 0, 0, 0, 0, 0, 0, 0]];
+  }
+  // The clip edge's corners grow with the margin, as an outer shadow's spread would.
+  const fr = insetRadii(radii, f[4], f[5], f[6], f[7]);
+  return [f[0] - gx, f[1] - gy, f[2] + 2 * gx, f[3] + 2 * gy,
+    gx !== 0 || gy !== 0 ? grownRadii(fr, gx, gy) : fr];
 }
 
 /** A shape length in px: a percentage against `ref`, or a length against the element's font. */
