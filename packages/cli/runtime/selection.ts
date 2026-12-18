@@ -6,7 +6,7 @@
 // counted in its parent element's stream, since the owner a fragment records is that element.
 
 import type { Node } from "./dom.ts";
-import { Element, Event, document, dispatch, materializeText, trusted, selectionState, selectionStreamRange, textOwnersBetween, textStreamIndex } from "./dom.ts";
+import { Element, Event, document, dispatch, materializeTextForRead, trusted, selectionState, selectionStreamRange, textOwnersBetween, textStreamIndex } from "./dom.ts";
 import { FRAG_TEXT, absolutePosition } from "./layout.ts";
 import { textWidth } from "./layout/text.ts";
 import { clipsX, clipsY, display } from "./layout/box-model.ts";
@@ -133,16 +133,10 @@ function sourceAt(el: Element, offset: number): TextPosition {
     // text as its own gets the #text child a browser has: Range and Selection read an element's
     // offset as a child index, so a point made against the element's characters would mean
     // something else the moment any code materializes the element (firstChild, textContent).
-    if (node.ownText !== "" && node.pseudoKind === P.PE_NONE) {
-      materializeText(node);
-      // A node materialize makes has no layout text until the next style pass; the point made
-      // in this frame still needs the characters. Resolve the child now, and only when the
-      // element still parents it: ownTextNode is the node a materialize made once, and
-      // textContent replaces that child with a detached former node.
-      for (const kid of node.kids) {
-        if (kid.isTextNode && kid.parentNode === node && kid.layoutText !== kid.ownText) kid.layoutText = kid.ownText;
-      }
-    }
+    // The child it gets is styled and laid out here, exactly as a read of its children styles the
+    // run it makes (dom.ts materializeTextForRead): a bare materialize left the text with no
+    // style, so the element's box collapsed to nothing until some later pass restyled it.
+    if (node.ownText !== "" && node.pseudoKind === P.PE_NONE) materializeTextForRead(node);
     const own = node.ownText;
     if (own !== "") {
       if (rest < own.length) return { el: node, offset: rest };

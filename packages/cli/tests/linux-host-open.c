@@ -27,6 +27,7 @@ double host_view_width(void);
 double host_view_height(void);
 double host_backing_scale(void);
 void host_window_close(int32_t id);
+int32_t host_test_gpu_raster_clip_box(int *ox, int *oy, int *ow, int *oh);
 int linux_window_x11_available(void);
 
 int main(int argc, char **argv) {
@@ -93,6 +94,16 @@ int main(int argc, char **argv) {
         ok = 0;
       }
       free(px);
+    }
+    // The fallback raster's clips intersect: a text run starting at x=4 under clips at x=4 and
+    // x=14 may only paint from x=14 on. Only a build with the Vulkan rasterizer has the probe.
+    if (getenv("NATIVE_GPU_RASTER") != NULL) {
+      int ox = 0, oy = 0, ow = 0, oh = 0;
+      int got = host_test_gpu_raster_clip_box(&ox, &oy, &ow, &oh);
+      if (!got || ox < 14) {
+        printf("FAIL host-open %s fallback clips do not intersect (x=%d w=%d)\n", mode, ox, ow);
+        ok = 0;
+      }
     }
     // The plain host_snapshot entry has the same duty; a run of the runtime can use either.
     if (argc > 3) {

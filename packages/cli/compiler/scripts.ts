@@ -767,6 +767,9 @@ export function namedAccess(text: string, ids: string[]): string {
 export interface ScriptStatement {
   text: string;
   decl: boolean;
+  /** Where the statement starts in the script's text, so a copy of it can be reported against
+   *  the line the script wrote. */
+  at: number;
 }
 
 /** The next word after `i`, for the tokens that continue a statement past its closing brace. */
@@ -916,10 +919,11 @@ export function scriptStatements(text: string): ScriptStatement[] {
   let start = -1;
   const push = (end: number): void => {
     if (start < 0) return;
-    const s = text.slice(start, end).trim();
+    const at = start;
+    const s = text.slice(at, end).trim();
     start = -1;
     if (s === "") return;
-    out.push({ text: s, decl: isDeclaration(s) });
+    out.push({ text: s, decl: isDeclaration(s), at });
   };
   const begin = (at: number): void => {
     if (start < 0) start = at;

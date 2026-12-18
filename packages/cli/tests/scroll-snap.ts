@@ -82,7 +82,13 @@ body { font: 16px/1 monospace; }
   <div id="leaving" class="area snap" style="left: 0; top: 0"></div>
   <div class="area snap" style="left: 0; top: 500px"></div>
 </div>
+<div id="unalign" class="scroller" style="scroll-snap-type: y proximity">
+  <div class="space"></div>
+  <div id="unalignArea" class="area snap" style="left: 0; top: 200px"></div>
+</div>
 <button id="move" style="position: fixed; left: 600px; top: 0">move</button>
+<button id="strip" style="position: fixed; left: 600px; top: 40px">strip</button>
+<button id="restore" style="position: fixed; left: 600px; top: 80px">restore</button>
 <script>
 const byId = (id) => document.getElementById(id);
 const read = (el) => [el.scrollLeft, el.scrollTop];
@@ -111,12 +117,22 @@ const movable = byId("movable");
 movable.scrollTop = 250; log.push(read(movable));
 const unsnap = byId("unsnap");
 unsnap.scrollTop = 200; log.push(read(unsnap));
+const unalign = byId("unalign");
+unalign.scrollTop = 200; log.push(read(unalign));
 byId("move").addEventListener("click", () => {
   const wander = byId("wander");
   wander.setAttribute("style", "left: 0; top: 350px; scroll-snap-align: start");
   // An area that moves after a scroll ended without snapping leaves the scroll where it is.
   const leaving = byId("leaving");
   leaving.setAttribute("style", "left: 0; top: 10px; scroll-snap-align: start");
+});
+// An area that stops aligning is no longer a snap area, so restoring its alignment starts a new
+// snap search rather than returning to the old target.
+byId("strip").addEventListener("click", () => {
+  byId("unalignArea").setAttribute("style", "left: 0; top: 400px; scroll-snap-align: none");
+});
+byId("restore").addEventListener("click", () => {
+  byId("unalignArea").setAttribute("style", "left: 0; top: 400px; scroll-snap-align: start");
 });
 console.log("script=" + JSON.stringify(log));
 </script>
@@ -166,6 +182,13 @@ step("frame 100");
 step("scrolltop #movable", "350");
 // The scroll ended outside the proximity threshold, so the area that moved does not drag it.
 step("scrolltop #unsnap", "200");
+// An area that stopped aligning is not a target, so restoring its alignment does not drag the
+// scroll to the area's new place.
+step("click #strip");
+step("frame 100");
+step("click #restore");
+step("frame 100");
+step("scrolltop #unalign", "200");
 
 const lines = run(steps);
 const script = lines[0].startsWith("script=") ? (JSON.parse(lines[0].slice(7)) as number[][]) : null;
@@ -190,6 +213,7 @@ const rows = [
   ["scrollLeft alone", "450 lands on 400, top stays", [400, 200]],
   ["stored target", "250 lands on 200", [0, 200]],
   ["outside the proximity threshold", "200 stays", [0, 200]],
+  ["removed alignment", "200 stays on 200", [0, 200]],
 ] as [string, string, number[]][];
 check(`script line`, script !== null, script === null ? JSON.stringify(lines[0]) : "");
 for (let i = 0; i < rows.length; i++) {
