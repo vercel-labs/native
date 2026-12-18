@@ -8,6 +8,7 @@
 // interval the server named.
 
 import { plainBytes } from "./bytes.ts";
+import { registerNetwork } from "./net-registry.ts";
 import { fetch, Headers, Response } from "./fetch.ts";
 import { Event, MessageEvent } from "./dom.ts";
 import type { EventListener, EventListenerObject, EventListenerOrEventListenerObject } from "./dom.ts";
@@ -213,3 +214,5 @@ export class EventSource {
     this.dispatchEvent(new MessageEvent(type, { data, origin: this.origin, lastEventId: id }));
   }
 }
+
+registerNetwork("EventSource", EventSource);

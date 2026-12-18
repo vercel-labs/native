@@ -50,6 +50,12 @@ function plan(flags: string[] = []): Plan {
 const smoke = plan();
 const unit = smoke.unit;
 const allTests = unit.flatMap((shard) => shard.tests.split(" "));
+// tests/examples.ts belongs to the examples lane; the unit matrix must never schedule it (its
+// builds take hours, and the planner would budget it as an unrecorded 180 s test).
+check("the unit matrix leaves examples.ts to the examples lane",
+  smoke.unit.every((shard) => !shard.tests.split(" ").includes("examples.ts")),
+  smoke.unit.find((shard) => shard.tests.includes("examples.ts"))?.tests ?? "named");
+
 check("every test runs in exactly one shard", new Set(allTests).size === allTests.length && allTests.length > 100,
   `${allTests.length} files`);
 check("no unit shard runs past its ninety-minute budget",
@@ -69,16 +75,22 @@ check("the smoke shards are sized from its pages",
   smoke.wpt.shards === Math.ceil(smoke.wpt.pages / smoke.wpt.perShard),
   `${smoke.wpt.pages} pages, ${smoke.wpt.shards} shards of ${smoke.wpt.perShard}`);
 check("the smoke matrix has one entry a shard", JSON.parse(smoke.wpt_matrix).length === Number(smoke.wpt_shards));
-// The planner's list has to be the runner's: its default directories and the extended set a
-// full run adds, so a directory the runner knows is never dropped from either lane.
+// The smoke lane runs the default set; the weekly run adds the extended html areas. Both lists
+// have to be the runner's, so a directory the runner knows is never dropped by mistake.
 const dirs = smoke.wpt_dirs.split(" ");
-const runnerDirs = [...new Set([...DEFAULT_DIRS, ...EXTENDED_DIRS])].sort();
-check("the run names every directory the runner covers", dirs.join(" ") === runnerDirs.join(" "),
+const defaultDirs = [...new Set(DEFAULT_DIRS)].sort();
+check("the smoke names every directory of the default set", dirs.join(" ") === defaultDirs.join(" "),
   `${dirs.length} directories`);
-check("the html suites are in it",
-  ["html/semantics", "html/syntax", "html/rendering", "html/webappapis"].every((dir) => dirs.includes(dir)));
+check("the smoke leaves the extended html areas to the full run",
+  ["html/semantics", "html/syntax", "html/rendering"].every((dir) => !dirs.includes(dir)));
 
 const full = plan(["--full"]);
+const fullDirs = full.wpt_dirs.split(" ");
+const runnerDirs = [...new Set([...DEFAULT_DIRS, ...EXTENDED_DIRS])].sort();
+check("the full run names every directory the runner covers", fullDirs.join(" ") === runnerDirs.join(" "),
+  `${fullDirs.length} directories`);
+check("the html suites are in the full run",
+  ["html/semantics", "html/syntax", "html/rendering", "html/webappapis"].every((dir) => fullDirs.includes(dir)));
 check("the nightly takes the whole set", full.wpt.smoke === "" && full.wpt.pages > smoke.wpt.pages,
   `${full.wpt.pages} pages against ${smoke.wpt.pages}`);
 // The full run's last shards take more pages rather than the matrix growing past its limit.

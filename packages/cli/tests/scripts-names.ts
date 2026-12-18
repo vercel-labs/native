@@ -490,6 +490,61 @@ check("windowAliases reads self and globalThis",
 const commentAlias = windowAliases("// window.commented = 1;\n/* window.quoted = 1; */", new Set<string>(), new Set<string>());
 check("windowAliases skips a name a comment writes", commentAlias === "", JSON.stringify(commentAlias));
 // A `/` after a property named `of` divides, so the operand is still code.
+const arrowExpression = windowAliases("(function(root){ const f = root => root.hidden = 1; root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores an expression-bodied arrow's shadowing parameter",
+  !arrowExpression.includes("hidden") && arrowExpression.includes("var real = window.real;"), JSON.stringify(arrowExpression));
+const objectMethod = windowAliases("(function(root){ const o = { m(root) { root.hidden = 1; } }; root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores an object method's shadowing parameter",
+  !objectMethod.includes("hidden") && objectMethod.includes("var real = window.real;"), JSON.stringify(objectMethod));
+const accessor = windowAliases("(function(root){ const o = { set value(root) { root.hidden = 1; } }; root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a setter's shadowing parameter",
+  !accessor.includes("hidden") && accessor.includes("var real = window.real;"), JSON.stringify(accessor));
+const classMethod = windowAliases("(function(root){ class C { m(root) { root.hidden = 1; } } root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a class method's shadowing parameter",
+  !classMethod.includes("hidden") && classMethod.includes("var real = window.real;"), JSON.stringify(classMethod));
+const loopBinding = windowAliases("(function(root){ for (const root of [1]) { root.hidden = 1; } root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a for-of binding of the parameter's name",
+  !loopBinding.includes("hidden") && loopBinding.includes("var real = window.real;"), JSON.stringify(loopBinding));
+const closureWrite = windowAliases("(function(root){ function inner() { root.fromClosure = 1; } root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases keeps a nested function's write to the IIFE parameter",
+  closureWrite.includes("var fromClosure = window.fromClosure;") && closureWrite.includes("var real = window.real;"), JSON.stringify(closureWrite));
+
+const arrowBare = windowAliases("(function(root){ const f = root => { root.hidden = 1; }; root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores an unparenthesized arrow's shadowing parameter",
+  !arrowBare.includes("hidden") && arrowBare.includes("var real = window.real;"), JSON.stringify(arrowBare));
+const arrowParens = windowAliases("(function(root){ const f = (root) => { root.hidden = 1; }; root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a parenthesized arrow's shadowing parameter",
+  !arrowParens.includes("hidden") && arrowParens.includes("var real = window.real;"), JSON.stringify(arrowParens));
+const destructured = windowAliases("(function(root){ function inner({root}) { root.hidden = 1; } root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a destructured shadowing parameter",
+  !destructured.includes("hidden") && destructured.includes("var real = window.real;"), JSON.stringify(destructured));
+const caught = windowAliases("(function(root){ try { throw {}; } catch (root) { root.hidden = 1; } root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a catch clause's shadowing parameter",
+  !caught.includes("hidden") && caught.includes("var real = window.real;"), JSON.stringify(caught));
+const outerArrow = windowAliases("((root) => { root.helper = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases reads a write through an arrow IIFE's window parameter",
+  outerArrow.includes("var helper = window.helper;"), JSON.stringify(outerArrow));
+const outerArrowBare = windowAliases("(root => { root.helper = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases reads a write through an unparenthesized arrow IIFE",
+  outerArrowBare.includes("var helper = window.helper;"), JSON.stringify(outerArrowBare));
+
+const adjacentFunction = windowAliases("(function(root){ function inner(root){root.hidden = 1;} root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a shadowing write that starts right after the brace",
+  !adjacentFunction.includes("hidden") && adjacentFunction.includes("var real = window.real;"), JSON.stringify(adjacentFunction));
+
+const shadowedFunction = windowAliases("(function(root){ function inner(root){ root.hidden = 1; } root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a write to a shadowing function parameter",
+  !shadowedFunction.includes("hidden") && shadowedFunction.includes("var real = window.real;"), JSON.stringify(shadowedFunction));
+const shadowedBlock = windowAliases("(function(root){ { let root = {}; root.hidden = 1; } root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a write to a block-scoped shadow",
+  !shadowedBlock.includes("hidden") && shadowedBlock.includes("var real = window.real;"), JSON.stringify(shadowedBlock));
+
+const iifeAlias = windowAliases("(function(root){\n  root.harness = async function() {};\n})(window);\n", new Set<string>(), new Set<string>());
+check("windowAliases reads a write through an IIFE's window parameter",
+  iifeAlias.includes("var harness = window.harness;"), JSON.stringify(iifeAlias));
+const notWindow = windowAliases("(function(root){ root.harness = 1; })(obj);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a parameter called with something else", notWindow === "", JSON.stringify(notWindow));
+
 const memberDivision = windowAliases("obj.of / (window.sharedAlias = 2) / 3", new Set<string>(), new Set<string>());
 check("windowAliases reads a name written after a division by a property named of",
   memberDivision === "var sharedAlias = window.sharedAlias;\n", JSON.stringify(memberDivision));
@@ -807,29 +862,39 @@ hoists("a leading byte order mark does not shift the scan",
   "\uFEFFfunction f() { \"use strict\"; strictOnly = 1; } after = 1;", ["after"]);
 
 // Every bracket is matched once, so a script scans in time linear in its length. Brackets nested
-// as deep as the script is long make a rescan from each bracket quadratic: four times the text
-// would take sixteen times as long, where one pass takes about four.
+// as deep as the script is long make a rescan from each bracket quadratic: twice the text would
+// take four times as long, where one pass takes about two.
+//
+// The property is the growth rate, not a wall time: a single small/large pair at this size sits at
+// the timer's noise floor, and one scheduling hiccup on a loaded runner turns a linear scan into a
+// "failure". Each sample here times two scans (well above the timer's resolution), the median of
+// three samples is taken, and the check reads the ratio from each size to twice it. A linear scan
+// sits near two, a quadratic one near four; one noisy sample cannot move the median past the bound.
 {
   const nested = (depth: number): string =>
     `deep = ${"[(".repeat(depth)}0${")]".repeat(depth)};\nafter = 1;\n`;
-  const time = (text: string): number => {
-    let best = Infinity;
-    for (let run = 0; run < 3; run++) {
+  const scan = (text: string): number => {
+    const samples: number[] = [];
+    for (let sample = 0; sample < 3; sample++) {
       const start = performance.now();
-      implicitGlobals(text, new Set<string>(), new Set<string>());
-      best = Math.min(best, performance.now() - start);
+      for (let run = 0; run < 2; run++) implicitGlobals(text, new Set<string>(), new Set<string>());
+      samples.push(performance.now() - start);
     }
-    return best;
+    samples.sort((a, b) => a - b);
+    return samples[1];
   };
-  const small = nested(5000);
-  const large = nested(20000);
-  time(small);
-  const smallMs = time(small);
-  const largeMs = time(large);
+  const depths = [5000, 10000, 20000, 40000];
+  const texts = depths.map(nested);
+  // Warm the parser and the JIT before the ratios are read.
+  implicitGlobals(texts[0], new Set<string>(), new Set<string>());
+  const ms = texts.map(scan);
+  const ratios = ms.slice(1).map((t, i) => t / Math.max(ms[i], 0.001));
+  const median = [...ratios].sort((a, b) => a - b)[Math.floor(ratios.length / 2)];
+  const large = texts[texts.length - 1];
   check("a deeply nested script's writes are found",
     JSON.stringify(globalsOf(large)) === '["after","deep"]', JSON.stringify(globalsOf(large)));
-  check("the scan grows linearly with deeply nested brackets", largeMs < Math.max(smallMs, 1) * 8,
-    `${smallMs.toFixed(1)} ms for ${small.length} bytes, ${largeMs.toFixed(1)} ms for ${large.length} bytes`);
+  check("the scan grows linearly with deeply nested brackets", median < 2.7,
+    `median x${median.toFixed(2)} per doubling (${ratios.map((r) => r.toFixed(2)).join(", ")}) at ${depths.join("/")} levels: ${ms.map((t) => t.toFixed(1)).join("/")} ms`);
 }
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);

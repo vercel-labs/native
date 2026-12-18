@@ -166,6 +166,10 @@ void comp_walk_set_mask_max(int n);
  */
 int comp_walk_grouped(const CompCmdSource *src, void *ctx, double scale, CompWalk *walk);
 
+/** Whether a page the nested walk cannot split falls back to the grouped walk
+ *  (NATIVE_COMPOSITOR_GROUPED=0 turns that off, to measure the difference). */
+int compositor_grouped_fallback(void);
+
 /** Why the last walk answered 0: 1 a rotated clip, 2 the clip budget, 3 the state budget, 4 a
  *  shaped clip, 5 a filter or blend group, 6 a pop with nothing open, 7 an opacity group over
  *  several chunks, 8 a mask or projection, 9 an unclosed state; 0 when the walk succeeded. */

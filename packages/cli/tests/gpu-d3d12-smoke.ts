@@ -69,24 +69,42 @@ try {
     console.log(`# gpu-d3d12-smoke: cross-compiled for x86_64-windows-gnu; the run needs Windows`);
   } else {
     const requireDebug = process.env.NATIVE_D3D12_REQUIRE_DEBUG === "1";
-    const runs: { label: string; args: string[] }[] = [
-      { label: "hardware", args: [] },
-      { label: "WARP", args: ["--warp"] },
-    ];
-    for (const run of runs) {
-      // The debug layer is the hardware gate's check, not the WARP lane's: a runner that has
-      // the SDK layers installed breaks a WARP-only run (process exit 2173) before it can report.
-      // Only NATIVE_D3D12_REQUIRE_DEBUG=1 turns the layer on here.
-      const result = spawnSync(exe, [...run.args, ...(requireDebug ? ["--require-debug"] : [])], {
-        encoding: "utf8",
-        timeout: 300000,
-        env: { ...process.env, NATIVE_D3D12_DEBUG: requireDebug ? "1" : "0", NATIVE_D3D12_BREAK: "0" },
-      });
-      process.stdout.write(result.stdout ?? "");
-      process.stderr.write(result.stderr ?? "");
-      check(`the D3D12 smoke test passes on ${run.label}`,
-            result.status === 0,
-            result.error !== undefined ? result.error.message : `exit ${result.status}`);
+    // A fresh LOCALAPPDATA keeps the first run's pipeline cache out of the user's own: the
+    // second hardware run must read the blobs the first one wrote, and a WARP-only CI run loads
+    // the cache the run before it wrote because WARP is the only adapter it ever sees.
+    const psoDir = mkdtempSync(join(tmpdir(), "native-pso-cache-"));
+    try {
+      const run = (label: string, args: string[], cache: string): string => {
+        const result = spawnSync(exe, [...args, `--pso-cache=${cache}`,
+                                      ...(requireDebug ? ["--require-debug"] : [])], {
+          encoding: "utf8",
+          timeout: 300000,
+          // The debug layer is the hardware gate's check, not the WARP lane's: a runner with the
+          // SDK layers breaks a WARP-only run (exit 2173) before it can report. Only
+          // NATIVE_D3D12_REQUIRE_DEBUG=1 turns it on here.
+          env: { ...process.env, NATIVE_D3D12_DEBUG: requireDebug ? "1" : "0",
+                 NATIVE_D3D12_BREAK: "0", LOCALAPPDATA: psoDir },
+        });
+        process.stdout.write(result.stdout ?? "");
+        process.stderr.write(result.stderr ?? "");
+        check(`the D3D12 smoke test passes on ${label}`,
+              result.status === 0,
+              result.error !== undefined ? result.error.message : `exit ${result.status}`);
+        return result.stdout ?? "";
+      };
+      // The first run may fall back to WARP on its own, so read the adapter it reported rather
+      // than assuming NATIVE_GPU_WARP alone decided it: a host with no usable GPU makes the
+      // third (--warp) run the same adapter as the first two, and its cache is already warm.
+      const first = run("first run", [], "create");
+      const firstIsWarp = /info driver=warp\b/.test(first);
+      run(`${firstIsWarp ? "WARP" : "hardware"}, warm pipeline cache`, [], "load");
+      run("WARP", ["--warp"], firstIsWarp ? "load" : "create");
+    } finally {
+      try {
+        rmSync(psoDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+      } catch {
+        // A file still open is harmless in the temp directory.
+      }
     }
   }
 } finally {

@@ -854,3 +854,14 @@ int comp_compose_chunks(CompFrame *f, CompBackend *b, const int *tex) {
   return drawn;
 }
 
+
+/** Whether a page the nested walk can't split falls back to the grouped walk. On by default;
+ *  NATIVE_COMPOSITOR_GROUPED=0 keeps the old flat replay, for measuring the difference. */
+int compositor_grouped_fallback(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *env = getenv("NATIVE_COMPOSITOR_GROUPED");
+    on = !(env != NULL && env[0] == '0' && env[1] == 0);
+  }
+  return on;
+}
