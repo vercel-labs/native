@@ -2281,6 +2281,17 @@ function adoptInto(parent: Node, child: Node): void {
   if (child.ownerDocument !== doc) adoptOwner(child, doc);
 }
 
+/**
+ * The child before `parent.kids[at]` that the DOM shows (generated boxes skipped), as the inserted
+ * node's previousSibling getter answers once adoptInto has made the parent's text a child. Read
+ * from the list here because a getter read on a node checks the instance's own properties first,
+ * which builds a view of the whole node on each call.
+ */
+function previousRealKid(parent: Node, at: number): Node | null {
+  for (let i = at - 1; i >= 0; i--) if (parent.kids[i].pseudoKind === P.PE_NONE) return parent.kids[i];
+  return null;
+}
+
 /** Appends a node whose insertion into `parent` has been checked. A fragment isn't inserted:
  *  its children are, in order, leaving it empty. */
 function appendChecked(parent: Node, node: Node): void {
@@ -2290,7 +2301,7 @@ function appendChecked(parent: Node, node: Node): void {
   }
   adoptInto(parent, node);
   parent.kids.push(node);
-  noteChildList(parent, [node], [], node.previousSibling, null);
+  noteChildList(parent, [node], [], previousRealKid(parent, parent.kids.length - 1), null);
   // A <style> in what was added has a sheet to parse, and one added to a <style> is its text.
   refreshAdded(node);
   // What a detached tree holds has no box to style yet: the insertion that puts it in the
@@ -3401,8 +3412,9 @@ export class Node extends EventTarget {
       return node;
     }
     adoptInto(this, node);
-    this.kids.splice(this.kids.indexOf(before), 0, node);
-    noteChildList(this, [node], [], node.previousSibling, before);
+    const at = this.kids.indexOf(before);
+    this.kids.splice(at, 0, node);
+    noteChildList(this, [node], [], previousRealKid(this, at), before);
     refreshAdded(node);
     if (!this.isConnected) return node;
     // A sheet element joining the page changes the cascade for everything its rules reach; a pass
@@ -4845,7 +4857,9 @@ export class Element extends Node {
   namespaceURI: string | null = "http://www.w3.org/1999/xhtml";
   /** The namespace prefix the element was made with, or null when it has none. */
   prefix: string | null = null;
-  protected idValue: string;
+  /** The id the `id` getter answers. Selector matching reads it here: a getter read on an element
+   *  checks the instance's own properties first, which builds a view of the whole element. */
+  idValue: string;
   readonly classList: DOMTokenList = makeClassList(this);
   /** The element's focusgroup tokens, as the `focusgroup` attribute spells them. */
   readonly focusGroup: DOMTokenList = makeFocusGroupList(this);
