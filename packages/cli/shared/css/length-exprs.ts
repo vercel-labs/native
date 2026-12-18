@@ -58,7 +58,9 @@ function numberText(n: number): string {
 function leafText(v: number, u: number): string {
   if (u === P.U_AUTO) return "auto";
   if (u === P.U_NONE) return numberText(v);
-  return numberText(v) + (u < UNIT_TEXT.length ? UNIT_TEXT[u] : "px");
+  // A leaf that carries an expression's id stands for that expression.
+  if (u === P.U_EXPR) return exprText(v);
+  return numberText(v) + (UNIT_TEXT[u] ?? "px");
 }
 
 /** The expression's CSS text, for serializing a value that carries it. */
@@ -84,8 +86,51 @@ function argIds(row: readonly number[]): number[] {
   return [row[1]];
 }
 
+/** A math function's argument as CSS text. An argument is a whole <calc-sum>, so a sum is written
+ *  bare there, the calc() around it dropped (CSS Values 4 §10.8, §10.13). */
+function argText(id: number): string {
+  const row = exprRows.row(id);
+  if (row === null) return "";
+  if (row[0] !== EXPR_SUM) return rowText(row);
+  // The sum's terms in canonical order: nested sums flattened, then a number, a percentage, the
+  // dimensions by unit, and anything else in the order written (CSS Values 4 §10.13).
+  const terms: number[] = [];
+  const flatten = (r: readonly number[]): void => {
+    for (let k = 0; k < r[1]; k++) {
+      const t = exprRows.row(r[2 + k]);
+      if (t !== null && t[0] === EXPR_SUM) flatten(t);
+      else terms.push(r[2 + k]);
+    }
+  };
+  flatten(row);
+  const rank = (tid: number): [number, string] => {
+    const t = exprRows.row(tid);
+    if (t === null || t[0] !== EXPR_LEAF || t[2] === P.U_EXPR || t[2] === P.U_AUTO) return [3, ""];
+    if (t[2] === P.U_NONE) return [0, ""];
+    if (t[2] === P.U_PCT) return [1, ""];
+    return [2, UNIT_TEXT[t[2]] ?? "px"];
+  };
+  const sorted = terms.map((tid, at) => ({ tid, at, r: rank(tid) })).sort((a, b) =>
+    a.r[0] - b.r[0] || (a.r[1] < b.r[1] ? -1 : a.r[1] > b.r[1] ? 1 : 0) || a.at - b.at);
+  return sumText([EXPR_SUM, sorted.length, ...sorted.map((s) => s.tid)]);
+}
+
 function callText(name: string, ids: number[]): string {
-  return name + "(" + ids.map((id) => exprText(id)).join(", ") + ")";
+  return name + "(" + ids.map((id) => argText(id)).join(", ") + ")";
+}
+
+/** A sum row's terms, a negative one written with a minus as calc() serializes it. */
+function sumText(row: readonly number[]): string {
+  let s = "";
+  for (let k = 0; k < row[1]; k++) {
+    const id = row[2 + k];
+    const leaf = exprRows.row(id);
+    const negative = leaf !== null && leaf[0] === EXPR_LEAF && leaf[2] !== P.U_EXPR && leaf[1] < 0;
+    const text = negative ? exprText(id).slice(1) : exprText(id);
+    if (k === 0) s = negative ? "-" + text : text;
+    else s += negative ? " - " + text : " + " + text;
+  }
+  return s;
 }
 
 function rowText(row: readonly number[]): string {
@@ -93,7 +138,7 @@ function rowText(row: readonly number[]): string {
   if (op === EXPR_LEAF) return leafText(row[1], row[2]);
   if (op === EXPR_ROUND) {
     const strategy = ["nearest", "up", "down", "to-zero"][row[1]];
-    return `round(${strategy}, ${exprText(row[2])}, ${exprText(row[3])})`;
+    return `round(${strategy}, ${argText(row[2])}, ${argText(row[3])})`;
   }
   if (op === EXPR_MOD) return callText("mod", [row[1], row[2]]);
   if (op === EXPR_REM) return callText("rem", [row[1], row[2]]);
@@ -103,23 +148,11 @@ function rowText(row: readonly number[]): string {
     const names = ["", "", "", "", "", "", "", "", "", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow", "sqrt", "hypot", "log", "exp", "abs", "sign"];
     return callText(names[op], argIds(row));
   }
-  if (op === EXPR_CLAMP) return `clamp(${exprText(row[2])}, ${exprText(row[3])}, ${exprText(row[4])})`;
+  if (op === EXPR_CLAMP) return `clamp(${argText(row[2])}, ${argText(row[3])}, ${argText(row[4])})`;
   if (op === EXPR_SCALE) return `calc(${exprText(row[1])} * ${numberText(row[2])})`;
+  if (op === EXPR_SUM) return `calc(${sumText(row)})`;
   const parts: string[] = [];
-  for (let k = 0; k < row[1]; k++) parts.push(exprText(row[2 + k]));
-  if (op === EXPR_SUM) {
-    // A negative term is written with a minus, as calc() serializes it.
-    let s = "";
-    for (let k = 0; k < row[1]; k++) {
-      const id = row[2 + k];
-      const leaf = exprRows.row(id);
-      const negative = leaf !== null && leaf[0] === EXPR_LEAF && leaf[1] < 0;
-      const text = negative ? exprText(id).slice(1) : exprText(id);
-      if (k === 0) s = negative ? "-" + text : text;
-      else s += negative ? " - " + text : " + " + text;
-    }
-    return `calc(${s})`;
-  }
+  for (let k = 0; k < row[1]; k++) parts.push(argText(row[2 + k]));
   return (op === EXPR_MIN ? "min(" : "max(") + parts.join(", ") + ")";
 }
 
@@ -130,7 +163,7 @@ export const exprRows: RowTable = new RowTable();
 export function exprHasPercent(id: number): boolean {
   const row = exprRows.row(id);
   if (row === null) return false;
-  if (row[0] === EXPR_LEAF) return row[2] === P.U_PCT;
+  if (row[0] === EXPR_LEAF) return row[2] === P.U_PCT || (row[2] === P.U_EXPR && exprHasPercent(row[1]));
   for (const id of argIds(row)) if (exprHasPercent(id)) return true;
   return false;
 }
@@ -139,7 +172,7 @@ export function exprHasPercent(id: number): boolean {
 export function exprHasCq(id: number): boolean {
   const row = exprRows.row(id);
   if (row === null) return false;
-  if (row[0] === EXPR_LEAF) return row[2] >= P.U_CQW && row[2] <= P.U_CQMAX;
+  if (row[0] === EXPR_LEAF) return (row[2] >= P.U_CQW && row[2] <= P.U_CQMAX) || (row[2] === P.U_EXPR && exprHasCq(row[1]));
   for (const id of argIds(row)) if (exprHasCq(id)) return true;
   return false;
 }
@@ -171,6 +204,8 @@ function evalRow(row: readonly number[], base: number, vw: number, vh: number, f
     if (u === P.U_CQMIN) return (v / 100) * Math.min(cqw, cqh);
     if (u === P.U_CQMAX) return (v / 100) * Math.max(cqw, cqh);
     if (u === P.U_AUTO) return NaN;
+    // A leaf that carries an expression's id is that expression, not a length of that many px.
+    if (u === P.U_EXPR) return evalExpr(v, base, vw, vh, fontSize, cqw, cqh, rem, lh);
     if (u === P.U_DEG) return (v * Math.PI) / 180; // a trig argument wants radians
     return v;
   }
