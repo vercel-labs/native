@@ -24,8 +24,8 @@ import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { isReplaced, len as boxLen, zeroIfNaN } from "./layout/box-model.ts";
 import { containingBlock } from "./layout/positioned.ts";
 import {
-  computeStyles, computeStylesDetached, featureSpec, logicalPhysicalProp, paletteName,
-  registerFeatureSpec, registerPaletteName, registerVariationSpec, tables, variationSpec,
+  computePseudoStyle, computeStyles, computeStylesDetached, featureSpec, logicalPhysicalProp,
+  paletteName, registerFeatureSpec, registerPaletteName, registerVariationSpec, tables, variationSpec,
 } from "./style.ts";
 import { inlineImageId } from "./images.ts";
 import { backgroundAxisText, bg, registerGradient, registerRow, rowOf } from "./background.ts";
@@ -718,6 +718,7 @@ export function valueText(p: number, v: number, u: number, currentColor: number,
     case P.P_TEXT_ALIGN: return keyword(TEXT_ALIGN_NAMES, v);
     case P.P_TEXT_JUSTIFY: return keyword(TEXT_JUSTIFY_NAMES, v);
     case P.P_DIRECTION: return keyword(DIRECTION_NAMES, v);
+    case P.P_UNICODE_BIDI: return keyword(P.UNICODE_BIDI_NAMES, v);
     case P.P_TEXT_ORIENTATION: return keyword(TEXT_ORIENTATION_NAMES, v);
     case P.P_TEXT_ALIGN_LAST: return v === 0 ? "auto" : keyword(TEXT_ALIGN_NAMES, v - 1);
     case P.P_FONT_PALETTE:
@@ -2250,6 +2251,9 @@ export class StyleDeclaration {
   get writingMode(): string { return this.getPropertyValue('writing-mode'); }
   set writingMode(value: string) { this.setProperty('writing-mode', value); }
 
+  get unicodeBidi(): string { return this.getPropertyValue('unicode-bidi'); }
+  set unicodeBidi(value: string) { this.setProperty('unicode-bidi', value); }
+
   get textTransform(): string { return this.getPropertyValue('text-transform'); }
   set textTransform(value: string) { this.setProperty('text-transform', value); }
 
@@ -3197,6 +3201,10 @@ export function getComputedStyle(el: Element, pseudo: any = ""): CSSStyleDeclara
   if (kind !== P.PE_NONE) {
     const box = pseudoBox(el, kind);
     if (box !== null) return styleView(box.computedStyle);
+    // A pseudo-element whose box the cascade didn't make still cascades its rules: --before and
+    // after boxes are made only for content, so a read computes the style on a box of its own.
+    const made = computePseudoStyle(el, kind);
+    if (made !== null) return styleView(made.computedStyle);
   }
   return styleView(el.computedStyle);
 }
