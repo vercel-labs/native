@@ -938,7 +938,8 @@ function groupChanged(group: GroupRule): void {
  * around it: the @media conditions joined, each @container condition kept to be tested against
  * its own container, and a rule under any @supports block whose condition doesn't hold stays out
  * of the list, as its rules never cascade (CSS Conditional 3 §2, §6; CSS Conditional 5 §2).
- * Counter styles are collected wherever they sit.
+ * Counter styles are collected where they sit, and only while the blocks around them let them
+ * apply: one inside a false @supports block is in the CSSOM but installs nothing.
  */
 function flattenRules(list: readonly Facade[], media: string, containers: string[], live: boolean,
   out: SheetRule[], counters: CounterRule[]): void {
@@ -953,7 +954,7 @@ function flattenRules(list: readonly Facade[], media: string, containers: string
       inner.push(f.condition);
       flattenRules(f.cssRules, media, inner, live, out, counters);
     } else if (f instanceof CSSCounterStyleRule) {
-      counters.push(f.rule);
+      if (live) counters.push(f.rule);
     } else if (f instanceof CSSPropertyRule) {
       continue;
     } else {
@@ -1441,7 +1442,14 @@ function blankComments(src: string): string {
  */
 function parseTree(src: string, sheet: CSSStyleSheet | null, parent: GroupRule | null, keepEmpty: boolean): Facade[] {
   const out: Facade[] = [];
-  parseBlock(blankComments(src), 0, sheet, parent, out, -1, keepEmpty);
+  // What `src` writes sits inside `parent`, so a block the text can't reach keeps the rules it
+  // holds out of the page's tables too, as a rule of a false @supports never applies
+  // (CSS Conditional 3 §4).
+  let live = true;
+  for (let p = parent; p !== null; p = p.parentRule) {
+    if (p instanceof CSSSupportsRule && !p.holds) live = false;
+  }
+  parseBlock(blankComments(src), 0, sheet, parent, out, -1, keepEmpty, live);
   return out;
 }
 
@@ -1735,9 +1743,11 @@ function containerPreludeText(text: string): string | null {
  * Parses one block of a sheet's text into rule facades appended to `out`, each inside `parent`.
  * `offset` is where `src` starts in the sheet's text, so every rule knows its place there. A
  * `@layer` block isn't a rule of its own here: its rules join the list it sits in, in its layer.
+ * `live` is false under a @supports block whose condition doesn't hold: the rules stay in the
+ * CSSOM, but the tables they fill (`@keyframes`) must not hear about them.
  */
 function parseBlock(src: string, offset: number, sheet: CSSStyleSheet | null, parent: GroupRule | null,
-  out: Facade[], layer: number, keepEmpty: boolean): void {
+  out: Facade[], layer: number, keepEmpty: boolean, live: boolean): void {
   let i = 0;
   while (i < src.length) {
     while (i < src.length && /\s/.test(src[i])) i++;
@@ -1765,6 +1775,10 @@ function parseBlock(src: string, offset: number, sheet: CSSStyleSheet | null, pa
         const close = findClose(src, open);
         const body = src.slice(open + 1, close);
         let group: GroupRule | null = null;
+        // A @supports block whose condition doesn't hold keeps the rules inside it out of the
+        // tables they fill; a @media or @container condition is asked again when a rule is
+        // matched, so it says nothing about that here.
+        let innerLive = live;
         if (name === "media") {
           const mediaRule = new CSSMediaRule();
           mediaRule.media.items = splitMediaQueries(prelude);
@@ -1777,6 +1791,7 @@ function parseBlock(src: string, offset: number, sheet: CSSStyleSheet | null, pa
             const supportsRule = new CSSSupportsRule();
             supportsRule.condition = condition;
             supportsRule.holds = supportsHolds(condition);
+            innerLive = live && supportsRule.holds;
             group = supportsRule;
           }
         } else {
@@ -1792,7 +1807,7 @@ function parseBlock(src: string, offset: number, sheet: CSSStyleSheet | null, pa
           group.parentStyleSheet = sheet;
           group.parentRule = parent;
           group.pos = offset + i;
-          parseBlock(body, offset + open + 1, sheet, group, group.cssRules, layer, keepEmpty);
+          parseBlock(body, offset + open + 1, sheet, group, group.cssRules, layer, keepEmpty, innerLive);
           out.push(group);
         }
         i = close + 1;
@@ -1807,7 +1822,7 @@ function parseBlock(src: string, offset: number, sheet: CSSStyleSheet | null, pa
           const close = findClose(src, open);
           const inner = layerName === "" ? runtimeLayers.anonymous(layer) : runtimeLayers.declare(layer, layerName);
           runtimeLayerOrder = null;
-          parseBlock(src.slice(open + 1, close), offset + open + 1, sheet, parent, out, inner, keepEmpty);
+          parseBlock(src.slice(open + 1, close), offset + open + 1, sheet, parent, out, inner, keepEmpty, live);
           i = close + 1;
           continue;
         }
@@ -1848,7 +1863,7 @@ function parseBlock(src: string, offset: number, sheet: CSSStyleSheet | null, pa
           const raw = src.slice(i + (m === null ? 1 : m[0].length), open).trim();
           const kfName = raw.length >= 2 && (raw[0] === '"' || raw[0] === "'") && raw[raw.length - 1] === raw[0]
             ? raw.slice(1, -1) : raw;
-          if (kfName !== "") registerKeyframes(kfName, src.slice(open + 1, close));
+          if (kfName !== "" && live) registerKeyframes(kfName, src.slice(open + 1, close));
           i = close + 1;
           continue;
         }

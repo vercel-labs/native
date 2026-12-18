@@ -2,6 +2,8 @@
 // condition it was written with and the rules inside it. Its rules are listed whether or not the
 // condition holds, and they cascade only when it does (CSS Conditional 3 §4, §6). insertRule()
 // takes a whole `@supports` or `@container` block as one rule, and an empty rule is still a rule.
+// A rule inside a block that doesn't hold reaches no table either: its `@keyframes` defines no
+// animation and its `@counter-style` installs no style.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -10,8 +12,15 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 const PAGE = `<!doctype html>
-<html><head><title>supports-rule-cssom</title></head><body>
+<html><head><title>supports-rule-cssom</title><style>
+body { margin: 0; font: 13px monospace; }
+.marker { list-style-position: inside; margin: 0; padding: 0; }
+</style></head><body>
 <div id="a">a</div><div id="b">b</div>
+<div id="dead"></div><div id="alive"></div>
+<ul id="hiddenlist" class="marker"><li><span id="hs">h</span></li></ul>
+<ul id="plainlist" class="marker"><li><span id="ps">p</span></li></ul>
+<ul id="shownlist" class="marker"><li><span id="ss">s</span></li></ul>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -50,6 +59,37 @@ log("container " + query.type + " " + JSON.stringify(query.containerName) + " " 
   " " + query.cssRules.length);
 log("conditions " + query.conditions.length + " " + JSON.stringify(query.conditions[1].name) + " " +
   JSON.stringify(query.conditions[1].query));
+
+// A @keyframes inside a block whose condition doesn't hold defines no animation, so the
+// animation-name that names it moves nothing; the one inside a block that holds still animates.
+const frames = document.createElement("style");
+frames.textContent = "@supports (width: -1px) { @keyframes ghostFrames { from { opacity: 0 } to { opacity: 0 } } }" +
+  "@supports (width: 0px) { @keyframes realFrames { from { opacity: 0 } 50% { opacity: 0.4 } to { opacity: 1 } } }";
+document.head.appendChild(frames);
+const animate = (id: string, name: string): HTMLElement => {
+  const el = document.getElementById(id) as HTMLElement;
+  el.style.animationName = name;
+  el.style.animationDuration = "100s";
+  el.style.animationDelay = "-50s";
+  el.style.animationTimingFunction = "linear";
+  return el;
+};
+const ghostFrames = animate("dead", "ghostFrames");
+const realFrames = animate("alive", "realFrames");
+log("keyframes " + getComputedStyle(ghostFrames).opacity + " " + getComputedStyle(realFrames).opacity);
+
+// A @counter-style inside a block whose condition doesn't hold installs no style, so the
+// list-style-type that names it falls back to a short built-in marker; one inside a block that
+// holds is installed, and its wide marker pushes the item's text along.
+const styles = document.createElement("style");
+styles.textContent = "@supports (width: -1px) { @counter-style hidden { system: cyclic; symbols: \\"MMMM\\"; suffix: \\" \\"; } }" +
+  "@supports (width: 0px) { @counter-style shown { system: cyclic; symbols: \\"MMMM\\"; suffix: \\" \\"; } }";
+document.head.appendChild(styles);
+(document.getElementById("hiddenlist") as HTMLElement).style.listStyleType = "hidden";
+(document.getElementById("shownlist") as HTMLElement).style.listStyleType = "shown";
+const start = (id: string): number => (document.getElementById(id) as HTMLElement).getBoundingClientRect().left;
+log("markers " + (start("hs") < start("ss") - 10) + " " + (start("ss") > start("ps") + 10) + " " +
+  (Math.abs(start("hs") - start("ps")) < 10));
 `;
 
 const EXPECTED_LOG = [
@@ -67,6 +107,12 @@ const EXPECTED_LOG = [
   // CONTAINER_RULE (20), with no single name or query for a list of two conditions.
   'container 20 "" "" 1',
   'conditions 2 "Sidebar" "(height > 5px)"',
+  // Halfway through: the @keyframes inside the block that holds animates the opacity, and the one
+  // inside the block that doesn't leaves it at 1.
+  "keyframes 1 0.4",
+  // The hidden style names nothing, so its item's text starts where the plain list's does; the
+  // shown style's wide marker pushes its own item's text along.
+  "markers true true true",
 ];
 
 let failed = 0;
