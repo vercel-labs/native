@@ -24,7 +24,8 @@ import { hasVar, stripComments, substituteVars, wideKeyword } from "../shared/cs
 import { fitsSyntax } from "../shared/css/syntax.ts";
 import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
 import { textRunDependence } from "./text-runs.ts";
-import { animatedCustoms, animatedFontSize, elementMoves, forgetAnimationState, noteComputed } from "./animation.ts";
+import { animatedCustoms, animatedFontSize, animatedLineHeight, elementMoves, forgetAnimationState, noteComputed } from "./animation.ts";
+import { computeTrackListLh } from "./grid.ts";
 import { rootFontSize } from "./root-size.ts";
 import { INITIAL_V, INITIAL_U, INHERITS } from "./initial-values.ts";
 import { incremental, invalidateStyle, invalidateStyleOf, noteLayoutInputs, noteQueriedContainer, queriedContainers, textVersion, setRestyleRootFor, setSubtreeRestyleCheck, startUnsupportedCount, takeIdentityChange } from "./invalidation.ts";
@@ -3045,12 +3046,15 @@ function computeStyleCoreInner(el: Node, parent: Node | null): PrepassNode | nul
     sv[P.P_LINE_HEIGHT] = sv[P.P_LINE_HEIGHT] * parentLh;
     su[P.P_LINE_HEIGHT] = P.U_PX;
   }
-  const lhPx = lineHeightPx(el);
+  const lhPx = usedLineHeightPx(el, size);
   for (let p = 0; p < P.PROP_COUNT; p++) {
     if (su[p] === P.U_LH) {
       sv[p] = sv[p] * lhPx;
       su[p] = P.U_PX;
     }
+  }
+  for (let p = P.P_GRID_TEMPLATE_COLUMNS; p <= P.P_GRID_AUTO_ROWS; p++) {
+    if (su[p] === P.U_LIST && sv[p] >= 0) sv[p] = computeTrackListLh(sv[p], lhPx);
   }
   // A border with no style, or a hidden one, has no used width: it isn't drawn and takes no
   // room. The declared width is kept in the cascade, so setting a style later brings it back.
@@ -4889,6 +4893,27 @@ export function lineHeightPx(el: Node): number {
   return u === P.U_NONE ? el.sv[P.P_LINE_HEIGHT] * el.sv[P.P_FONT_SIZE] : el.sv[P.P_LINE_HEIGHT];
 }
 
+/**
+ * The line height an lh length resolves against: the one the element's animations and transitions
+ * show while one moves line-height, and its computed line height otherwise (CSS Values 4 §6.1.1).
+ * `size` is the font size this pass resolved, which a number line height multiplies.
+ */
+function usedLineHeightPx(el: Node, size: number): number {
+  if (el instanceof Element) {
+    const shown = animatedLineHeight(el);
+    if (shown !== null) {
+      const v = shown[0];
+      const u = shown[1];
+      if (u === P.U_NORMAL) return normalLineHeight(size, fontKey(el));
+      if (u === P.U_NONE || u === P.U_EM) return v * size;
+      if (u === P.U_REM) return v * rootFontSize();
+      if (u === P.U_PCT) return (v / 100) * size;
+      return v;
+    }
+  }
+  return lineHeightPx(el);
+}
+
 /** Whether the element's text runs right to left. */
 export function isRtl(el: Node): boolean {
   return el.sv[P.P_DIRECTION] === P.DIR_RTL;
@@ -5569,9 +5594,12 @@ export function containerBasis(el: Node, block: boolean): number {
  * An expression evaluated for `el`: one that uses a cq unit measures the element's containers, and
  * the others leave those at their default, the viewport, which is what CSS uses when there is no
  * container. Reading a container's size here records it for containerStale, as cqLength does.
+ * `lh` resolves an lh leaf. It defaults to the stored line-height value, which is the length itself
+ * only for a px line height: a caller that works the value out at layout time, where a `normal` or
+ * a number line height has one too (CSS Values 4 §6.1.1), passes that length instead.
  */
-export function exprLength(el: Node, id: number, base: number, fontSize: number): number {
-  const rem = rootFontSize(), lh = el.sv[P.P_LINE_HEIGHT];
+export function exprLength(el: Node, id: number, base: number, fontSize: number, lh: number = el.sv[P.P_LINE_HEIGHT]): number {
+  const rem = rootFontSize();
   if (!exprHasCq(id)) return evalExpr(id, base, viewport.w, viewport.h, fontSize, viewport.w, viewport.h, rem, lh);
   return evalExpr(id, base, viewport.w, viewport.h, fontSize, cqLength(el, false), cqLength(el, true), rem, lh);
 }

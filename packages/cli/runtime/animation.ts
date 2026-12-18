@@ -848,6 +848,60 @@ export function animatedFontSize(el: Element): number {
 }
 
 /**
+ * The line height the element's animations and transitions show right now, as a value and its
+ * unit, or null when none moves one. A style pass asks this before it resolves an lh length, which
+ * measures the line height the element shows rather than the one the cascade names (CSS Values 4
+ * §6.1.1).
+ */
+export function animatedLineHeight(el: Element): number[] | null {
+  const st = states.get(el);
+  if (st === undefined) return null;
+  let shown: number[] | null = null;
+  const apply = (a: KeyframeRun): void => {
+    if (finished(a) || a.props.indexOf(P.P_LINE_HEIGHT) < 0) return;
+    // An !important declaration beats a CSS animation.
+    if (el.impProps.indexOf(P.P_LINE_HEIGHT) >= 0) return;
+    const t = progressNow(a);
+    if (t < 0) return;
+    const v = keyframeValue(a, P.P_LINE_HEIGHT, t, el.sv[P.P_COLOR], el);
+    if (v !== null) shown = composedLineHeight(a, v, st, el);
+  };
+  for (const a of st.anims) {
+    if (a !== null) apply(a);
+  }
+  for (const a of st.script) apply(a);
+  // A running transition moves the line height too. It comes last because a transition wins over
+  // an animation in the cascade, as it does for the font size.
+  for (const t of st.trans) {
+    if (t.p === P.P_LINE_HEIGHT) shown = transitionValue(el, t);
+  }
+  return shown;
+}
+
+/**
+ * The line height one of a run's keyframes shows once its composite is applied. An additive
+ * keyframe adds its own value to the one the cascade gives the element and an accumulating one adds
+ * it once per iteration the run has been through, so an lh length measures that sum and not the
+ * keyframe's contribution alone (CSS Values 4 §6.1.1; CSS Animations 2 §5.4). Em and rem resolve
+ * first, so the sum is a length, and a keyframe whose unit differs from the cascaded one replaces
+ * the value instead, as `applyKeyframes` does for the computed value itself.
+ */
+function composedLineHeight(a: KeyframeRun, value: readonly number[], st: AnimState, el: Element): number[] {
+  let v = value[0];
+  let u = value[1];
+  if (u === P.U_EM) {
+    v = v * el.sv[P.P_FONT_SIZE];
+    u = P.U_PX;
+  } else if (u === P.U_REM) {
+    v = v * rootFontSize();
+    u = P.U_PX;
+  }
+  if (value[2] === AC_REPLACE || st.baseU[P.P_LINE_HEIGHT] !== u) return [v, u];
+  const copies = value[2] === AC_ACCUMULATE ? (a.lastIter < 0 ? 1 : a.lastIter + 1) : 1;
+  return [st.base[P.P_LINE_HEIGHT] + v * copies, u];
+}
+
+/**
  * The progress a run shows right now, or -1 when it shows nothing: outside its active phase,
  * which only a fill that reaches there can make visible.
  */
@@ -1090,11 +1144,13 @@ export function noteComputed(el: Element): void {
           break;
         }
       }
-      // This pass resolved the element's em lengths against the font size the cascade names; an
-      // animation moving the font size only arrived after that, so the next pass has the right
-      // base to ask animatedFontSize for.
+      // This pass resolved the element's em and lh lengths against the font size and line height
+      // the cascade names; an animation moving either only arrived after that, so the next pass
+      // has the right values to ask animatedFontSize and animatedLineHeight for.
       for (const a of st.anims) {
-        if (a !== null && a.props.indexOf(P.P_FONT_SIZE) >= 0) dirty.style = true;
+        if (a !== null && (a.props.indexOf(P.P_FONT_SIZE) >= 0 || a.props.indexOf(P.P_LINE_HEIGHT) >= 0)) {
+          dirty.style = true;
+        }
       }
     }
     return;
@@ -1134,6 +1190,7 @@ export function noteComputed(el: Element): void {
     return;
   }
   let emStarted = false;
+  let lhStarted = false;
   if (st.settled) {
     const props = items(el, P.P_TRANSITION_PROPERTY);
     const durs = items(el, P.P_TRANSITION_DURATION);
@@ -1193,11 +1250,15 @@ export function noteComputed(el: Element): void {
       // transitionrun goes out as soon as the transition exists, delay included.
       queue("transitionrun", el, P.PROPERTY_NAMES[p], "", 0);
       if (p === P.P_FONT_SIZE) emStarted = true;
+      // A line height an lh length measures has a transition now, whose first frame shows the
+      // value it comes from rather than the one just computed.
+      if (p === P.P_LINE_HEIGHT) lhStarted = true;
     }
   }
-  // This pass measured the element's em lengths against the size the cascade names; a font-size
-  // transition that just started shows another size, so one more pass resolves them against it.
-  if (emStarted) dirty.style = true;
+  // This pass measured the element's em lengths against the size the cascade names, and its lh
+  // lengths against the cascaded line height; a transition that just started shows another value
+  // for either, so one more pass resolves them against it.
+  if (emStarted || lhStarted) dirty.style = true;
   // The cascade is the baseline now, and computeStyles has just rewritten every value, so the
   // previous frame's overrides are gone from sv/su.
   copyBase(el, st);
