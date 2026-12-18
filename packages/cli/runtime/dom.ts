@@ -1,5 +1,6 @@
 import { svgDetach } from "./svg-detach.ts";
 import { autoLayerDetach } from "./auto-layer-detach.ts";
+import { ownDetach } from "./own-detach.ts";
 import { textRunDependence } from "./text-runs.ts";
 // The DOM subset native supports. Anything not declared here is a type error at build time,
 // which is how unsupported DOM APIs get reported.
@@ -3450,6 +3451,8 @@ export class Node extends EventTarget {
     if (wasConnected && CUSTOM_DEFS > 0) disconnectedSubtree(child);
     if (wasConnected && svgDetach.fn !== null) svgDetach.fn(child);
     if (wasConnected && autoLayerDetach.fn !== null) autoLayerDetach.fn(child);
+    // The painter's record of where each box painted goes with the boxes that leave the page.
+    if (wasConnected && ownDetach.fn !== null) ownDetach.fn(child);
     // A transition doesn't survive the element leaving the document: it is canceled there.
     if (wasConnected) cancelTransitionOnDetach(child);
     noteStructureChange(this);
@@ -3554,6 +3557,7 @@ export class Node extends EventTarget {
     if (wasConnected && CUSTOM_DEFS > 0) for (const c of removed) disconnectedSubtree(c);
     if (wasConnected && svgDetach.fn !== null) for (const c of removed) svgDetach.fn(c);
     if (wasConnected && autoLayerDetach.fn !== null) for (const c of removed) autoLayerDetach.fn(c);
+    if (wasConnected && ownDetach.fn !== null) for (const c of removed) ownDetach.fn(c);
     // One childList record carries both sides: replace all is a single mutation, as a browser
     // reports it (removedChildren and addedChildren together), so inserting the new nodes one by
     // one through appendChild would report one record per node instead.
