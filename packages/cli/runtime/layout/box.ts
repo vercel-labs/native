@@ -102,16 +102,19 @@ export function verticalContentWidth(el: Node, cbW: number, cbH: number, ownH: n
  * block size the box takes at the inline size it names.
  */
 export function fitHeight(el: Node, h: number, cbW: number, cbH: number): number {
-  const adj = el.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : padV(el, cbW);
   const uMax = el.su[P.P_MAX_HEIGHT];
   const uMin = el.su[P.P_MIN_HEIGHT];
+  // `h` and both bounds are border-box heights: an intrinsic keyword names the size the box takes
+  // around its content, with its padding and border inside that size whatever the box sizing is
+  // (CSS Box Sizing 3 §3), so the bounds compare against `h` as it stands. Only the lengths
+  // clampH reads are content-box sizes, and it adds the padding and border back itself.
   const max = isIntrinsicSize(uMax) ? intrinsicBlockH(el, uMax, cbW, cbH) : NaN;
   const min = isIntrinsicSize(uMin) ? intrinsicBlockH(el, uMin, cbW, cbH) : NaN;
-  if (!Number.isNaN(max) && h > max + adj) h = max + adj;
+  if (!Number.isNaN(max) && h > max) h = max;
   h = clampH(el, h, cbW, cbH);
   // An intrinsic minimum is applied after the clamp, so a minimum bigger than the maximum wins,
   // as it does for any other size (CSS Sizing 3 §5.2).
-  if (!Number.isNaN(min) && h < min + adj) h = min + adj;
+  if (!Number.isNaN(min) && h < min) h = min;
   return h;
 }
 
