@@ -3112,6 +3112,12 @@ function computeStyleCoreInner(el: Node, parent: Node | null): PrepassNode | nul
     if (el.pseudoKind === P.PE_NONE) syncScrollMarkers(el);
   }
   el.wasInline = false;
+  // CSS Display 3 §2.7-2.8: the root element's display type is always blockified, and its
+  // `contents` computes to `block`: the root's principal box exists whichever display its rule
+  // names, and it sits in the block flow.
+  if (!el.isTextNode && el.pseudoKind === P.PE_NONE && el === document.documentElement) {
+    sv[P.P_DISPLAY] = rootDisplay(sv[P.P_DISPLAY]);
+  }
   // CSS Position 4: an element in the top layer is positioned there whatever its style says, so
   // a static or relative position computes to absolute.
   if (!el.isTextNode && el.pseudoKind === P.PE_NONE && isInTopLayer(el) &&
@@ -4755,11 +4761,21 @@ function blockified(d: number): number {
 }
 
 /** The block-level form of an inline-level display, keeping what its inside layout is:
- * inline-block and inline fall to block, inline-flex to flex, inline-table to table. A browser's
- * style adjustment gives this to a scroll marker group, which is always block-level. */
+ * inline-block and inline fall to block, inline-flex to flex, inline-table to table. CSS Display 3
+ * asks for it on a scroll marker group and on the root element, which are always block-level. */
 function blockEquivalent(d: number): number {
   return d === P.D_INLINE_TABLE ? P.D_TABLE : d === P.D_INLINE_FLEX ? P.D_FLEX
     : d === P.D_INLINE_GRID ? P.D_GRID : d === P.D_INLINE_GRID_LANES ? P.D_GRID_LANES : P.D_BLOCK;
+}
+
+/** CSS Display 3 §2.7-2.8: the root element's display type is always blockified, and a `display`
+ * of `contents` computes to `block` on it. Blockification changes the outer display type only, so
+ * inline-flex, inline-grid and inline-table keep the inside layout they name; a layout-internal
+ * table display becomes a block container, as does `inline-block`, which loses its flow-root;
+ * `none` still generates no box. */
+function rootDisplay(d: number): number {
+  if (d === P.D_CONTENTS || (d >= P.D_TABLE_ROW_GROUP && d <= P.D_TABLE_CAPTION)) return P.D_BLOCK;
+  return isInlineLevelDisplay(d) || d === P.D_INLINE_TABLE ? blockEquivalent(d) : d;
 }
 
 /** A flex container: `flex`, or `inline-flex`, which is also inline-level. */
