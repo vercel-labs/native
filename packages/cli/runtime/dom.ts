@@ -2881,6 +2881,14 @@ export class Node extends EventTarget {
   clampEllipsis = false;
   lines: string[] = [];
   lineWidths: number[] = [];
+  /**
+   * How far align-content moves the lines above along the box's block axis, from the content edge
+   * their layout put them at. A box's own text leaves no fragments to move, so the offset the
+   * alignment works out lives here and every reader that places the lines adds it: the paint, the
+   * rects a range reports, the caret and the baselines. It is the frame's block offset, the one
+   * `shiftContent` gives the fragments and child boxes.
+   */
+  lineShift = 0;
   /** The first line's `text-indent`, which shifts it and narrows it in the content box. */
   textIndent = 0;
 
@@ -15949,10 +15957,11 @@ function ownTextRects(parent: Node, node: Node, from: number, to: number): DOMRe
     if (vturn) {
       // The font box sits inside the line box by the upper leading, on the block-start side here,
       // and the block offset is measured from that side whichever way the frame's block axis runs.
-      const v = i * lh + fontBoxLeading(holder);
+      const v = i * lh + fontBoxLeading(holder) + holder.lineShift;
       out.push(frameRect(holder, origin, holder.contentY + x0, blockStart + v, x1 - x0, fontBoxHeight(holder)));
     } else {
-      out.push(new DOMRect(origin[0] + x0, origin[1] + holder.contentY + i * lh + fontBoxLeading(holder),
+      out.push(new DOMRect(origin[0] + x0,
+        origin[1] + holder.contentY + holder.lineShift + i * lh + fontBoxLeading(holder),
         x1 - x0, fontBoxHeight(holder)));
     }
   }

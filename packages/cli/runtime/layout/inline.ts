@@ -1540,8 +1540,9 @@ export function atomicBaseline(c: Node, cbW: number): number {
   if (c instanceof HTMLInputElement) return mt + c.contentY + (c.contentH - lineHeightPx(c)) / 2 + baselineOffset(c);
   if (c.lines.length > 0) {
     const lh = lineHeightPx(c);
-    const center = c.tagName === "BUTTON" ? Math.max(0, (c.contentH - c.lines.length * lh) / 2) : 0;
-    return mt + c.contentY + center + (c.lines.length - 1) * lh + baselineOffset(c);
+    const center = c.tagName === "BUTTON" && c.sv[P.P_ALIGN_CONTENT] === P.AC_NORMAL
+      ? Math.max(0, (c.contentH - c.lines.length * lh) / 2) : 0;
+    return mt + c.contentY + c.lineShift + center + (c.lines.length - 1) * lh + baselineOffset(c);
   }
   if (c.lineBaseline.length > 0) {
     // A block box is aligned on its last line box; a grid or flex container on the baseline its

@@ -539,6 +539,7 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
     // children replaced it) must not keep painting the old lines.
     if (el.lines.length > 0) el.lines = [];
     if (el.lineWidths.length > 0) el.lineWidths = [];
+    el.lineShift = 0;
     if (el instanceof HTMLInputElement) {
       el.lines = [];
       // A drawn control takes its own height: the box a checkbox and a radio are, the strip a range
@@ -707,7 +708,12 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
   // one, which the content's own axes hold where the flow was swapped.
   if (blockContainer) {
     const dy = alignContentOffset(el, contentH, swap ? el.contentW : el.contentH);
-    if (dy !== 0) shiftContent(el, dy);
+    if (dy !== 0) {
+      shiftContent(el, dy);
+      // A box whose own text fills it has no fragments for shiftContent to move, so the lines
+      // carry the offset themselves (see Node.lineShift).
+      el.lineShift = dy;
+    }
   }
 
   const rel = relativeOffset(el, cbW, cbH);

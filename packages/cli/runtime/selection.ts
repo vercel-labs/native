@@ -67,7 +67,8 @@ export function textPointAt(x: number, y: number): TextPosition | null {
     // A box that holds only text lays it out in lines of its own rather than fragments: the
     // lines carry the same geometry, one line box per element line.
     if (el.lines.length > 0) {
-      const oy = at()[1] + el.contentY;
+      // The lines sit where align-content placed them, down the box's block axis.
+      const oy = at()[1] + el.contentY + el.lineShift;
       const ox = at()[0] + el.contentX;
       const lh = lineHeightPx(el);
       // A first line whose ::first-line font re-broke it takes that font's line height.
@@ -246,7 +247,7 @@ function rectInBlock(block: Element, a: number, b: number): number[] | null {
     const firstH = block.firstLineStyle !== null ? lineHeightPx(block.firstLineStyle) : lh;
     const start = blockStreamStart(block);
     let at = 0;
-    let y = origin[1] + block.contentY;
+    let y = origin[1] + block.contentY + block.lineShift;
     for (let i = 0; i < block.lines.length; i++) {
       const h = i === 0 ? firstH : lh;
       if (start + at + block.lines[i].length > a && start + at < b) {
