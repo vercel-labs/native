@@ -195,6 +195,25 @@ check("an unreadable later additive-symbols keeps the earlier pairs and its reco
     JSON.stringify([{ value: 10, symbol: "X" }]) &&
   additiveText(recorded("system: additive; additive-symbols: 10 X; additive-symbols: 1X;")) === "10 X");
 
+// One unreadable entry makes the whole value invalid (§3.2: an invalid descriptor is dropped), so
+// a value that is part readable is not partly applied over a valid earlier declaration.
+const mixedBody =
+  "system: additive; additive-symbols: 10 X, 5 V, 1 I; additive-symbols: 10 Y, 5V;";
+const mixed = row("mixed", mixedBody);
+check("a later additive-symbols with one bad entry keeps every earlier pair",
+  JSON.stringify(mixed.additive) === JSON.stringify([
+    { value: 10, symbol: "X" }, { value: 5, symbol: "V" }, { value: 1, symbol: "I" },
+  ]), JSON.stringify(mixed.additive));
+check("a style still formats with the pairs a mixed value left alone",
+  formatCounter(mixed, 11, lookup) === "XI" && formatCounter(mixed, 6, lookup) === "VI",
+  `${formatCounter(mixed, 11, lookup)} / ${formatCounter(mixed, 6, lookup)}`);
+check("a mixed value is not the recorded additive-symbols",
+  additiveText(recorded(mixedBody)) === "10 X, 5 V, 1 I", String(additiveText(recorded(mixedBody))));
+check("a bad entry before a readable one is not partly applied either",
+  JSON.stringify(
+    row("mixed2", "system: additive; additive-symbols: 10 X, 1 I; additive-symbols: 5V, 10 Y;").additive,
+  ) === JSON.stringify([{ value: 10, symbol: "X" }, { value: 1, symbol: "I" }]));
+
 // --- CSSOM setters: an invalid value leaves the previous one in place
 const base0 = recorded("system: cyclic; symbols: A B;");
 const set12 = setCounterDescriptor("rec", base0, "range", "1 2");
@@ -209,6 +228,12 @@ check("setting an empty range removes it",
   set12 !== null && rangeText(setCounterDescriptor("rec", set12, "range", "")) === "auto");
 check("a value that smuggles another declaration is ignored",
   setCounterDescriptor("rec", base0, "suffix", '"!"; system: fixed') === null);
+const add0 = recorded("system: additive; additive-symbols: 10 X, 1 I;");
+check("setting a partly unreadable additive-symbols is ignored",
+  setCounterDescriptor("rec", add0, "additive-symbols", "10 Y, 5V") === null);
+check("setting a readable additive-symbols records it",
+  additiveText(setCounterDescriptor("rec", add0, "additive-symbols", "10 Y, 5 V") ?? []) ===
+    "10 Y, 5 V");
 
 // --- escapes: an escaped `(` outside a string is a symbol, not the start of a function, so the
 // compiler must still end the declaration at the `;` after it.

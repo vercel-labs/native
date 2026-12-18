@@ -274,8 +274,11 @@ export function parseCounterStyle(name: string, body: string, warn?: (why: strin
           }
           pairs.push({ value: parseInt(m[1], 10), symbol: sym[0] });
         }
-        // A value with no readable pair is not a valid value, so the earlier declaration stands.
-        if (unreadable && pairs.length === 0) break;
+        // The list is one value: an unreadable entry makes the whole value invalid, so the
+        // declaration is dropped and the earlier pairs stand. Committing only the readable
+        // entries would replace a valid earlier declaration with a partial list that also
+        // disagrees with the text CSSOM would report.
+        if (unreadable) break;
         // A browser wants the pairs in descending order of value; the formatter walks them down.
         pairs.sort((a, b) => b.value - a.value);
         style.additive = pairs;
