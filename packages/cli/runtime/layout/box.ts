@@ -556,7 +556,7 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
       // rows and is as tall as the rows it shows.
       if (el.isListBox) {
         const f = flow === undefined ? new Flow(new FloatCtx(), plL, ptL) : flow;
-        layoutBlock(el, inlineAvail, basis, plL, ptL, f);
+        layoutBlock(el, inlineAvail, basis, plL, ptL, f, cbW, cbH);
         h = el.listRows * lineHeightPx(el);
         blockFlow = true;
       } else {
@@ -592,7 +592,7 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
       blockFlow = true;
     } else {
       const f = flow === undefined ? new Flow(new FloatCtx(), plL, ptL) : flow;
-      h = layoutBlock(el, inlineAvail, basis, plL, ptL, f);
+      h = layoutBlock(el, inlineAvail, basis, plL, ptL, f, cbW, cbH);
       blockFlow = true;
     }
     return h;

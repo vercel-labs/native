@@ -2,7 +2,7 @@
 
 import * as P from "../../shared/props.ts";
 import { Element, Node, boxKids, hasLineFragment } from "../dom.ts";
-import { layoutBox } from "./box.ts";
+import { fitHeight, layoutBox } from "./box.ts";
 import { allChildren, aspectRatio, blockEndBorder, blockStartBorder, borderBottom, borderLeft, borderRight, borderTop, clampW, display, inlineStartBorder, isBfcRoot, isButtonBox, isFloat, isOutOfFlow, isReplaced, len, marginH, padH, padV, place, sizeUnit, specW, zeroIfNaN } from "./box-model.ts";
 import { clearBottom, FloatBox, FloatCtx, floatBottom, floatFitY, floatSides, Flow, floatSlot, lineFitY } from "./floats.ts";
 import { breakLines, floatLineTop, isBlankPieces, isCollapsibleRun, isNoLineBoxRun, layoutInlinePieces, measurePieces, piecesClearFloat, placeAbsOfBlankRun, Piece, splitFlow } from "./inline.ts";
@@ -49,8 +49,11 @@ function fieldsetLegend(el: Node): Node | null {
  * collapse into the largest positive one plus the most negative one. The first child's top
  * margin escapes through this box's top edge (and the last child's bottom margin through its
  * bottom edge) when no border, padding or definite height separates them, so it collapses with
- * the margin above (below) the box itself. A box with no height of its own collapses through
- * its own margins, leaving the margins around it to collapse together.
+ * the margin above (below) the box itself. A min-height or max-height does not separate them: the
+ * box's computed height stays auto, and only a used height a minimum raises above the content
+ * keeps the margin inside (CSS 2.2 8.3.1). A box with no height of its own collapses through
+ * its own margins, leaving the margins around it to collapse together, unless a non-zero
+ * min-height keeps its two margins apart.
  */
 /** The lines a box's flow has laid out, its block descendants' included. */
 function flowLines(el: Node): number {
@@ -126,7 +129,18 @@ function absStaticWidth(box: Node, innerW: number): number {
   return outer + marginH(box, innerW);
 }
 
-export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number, pt: number, flow?: Flow): number {
+/** Whether min-height gives this box a used height above the content it laid out, so its content
+ * box ends below the last child's border edge and the child's bottom margin cannot reach the
+ * bottom edge to collapse through it. A max-height never answers true: it only caps the height
+ * the content gives the box, and the margin collapses out of the capped box just as it would
+ * without the cap (CSS 2.2 8.3.1). */
+function raisesHeight(el: Node, contentH: number, cbW: number, cbH: number): boolean {
+  const borderH = contentH + padV(el, cbW);
+  return fitHeight(el, borderH, cbW, cbH) > borderH;
+}
+
+export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number, pt: number, flow?: Flow,
+  cbW = innerW, cbH = innerH): number {
   // A fieldset's rendered legend sits in its top border, out of the flow its content runs in:
   // what it adds beyond that border pushes the content down.
   const legend = fieldsetLegend(el);
@@ -147,11 +161,12 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
   const openTop = !isBfcRoot(el) && blockStartBorder(el) === 0 &&
     zeroIfNaN(len(el, P.P_PADDING_TOP, innerW)) === 0;
   // A preferred aspect ratio gives an auto height a definite size from the width, so it closes the
-  // bottom edge as a specified height does: the last child's margin stays inside the box.
+  // bottom edge as a specified height does: the last child's margin stays inside the box. A
+  // min-height or max-height does not close it: the box's computed height stays auto, so the
+  // child's bottom margin still adjoins it (CSS 2.2 8.3.1; margin-collapse-037, -038).
   const openBottom = !isBfcRoot(el) && !(aspectRatio(el) > 0) && blockEndBorder(el) === 0 &&
     zeroIfNaN(len(el, P.P_PADDING_BOTTOM, innerW)) === 0 &&
-    Number.isNaN(len(el, P.P_HEIGHT, innerH)) && Number.isNaN(len(el, P.P_MAX_HEIGHT, innerH)) &&
-    zeroIfNaN(len(el, P.P_MIN_HEIGHT, innerH)) === 0;
+    Number.isNaN(len(el, P.P_HEIGHT, innerH));
   // The margin waiting to be placed, as the largest positive and most negative part.
   let pendP = 0;
   let pendN = 0;
@@ -751,13 +766,19 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
   }
   if (leading) {
     // Everything collapsed through, so the margin is at both edges of this box at once: it
-    // escapes upward, and downward too when nothing separates it from the bottom edge.
+    // escapes upward, and downward too when nothing separates it from the bottom edge. A
+    // non-zero minimum that gives the box a height of its own keeps its two edges apart
+    // (CSS 2.2 8.3.1): the margin stays inside that height instead of collapsing with the
+    // box's own bottom margin.
     addEscape(true, pendP, pendN);
-    if (openBottom) addEscape(false, pendP, pendN);
+    if (openBottom && !raisesHeight(el, y, cbW, cbH)) addEscape(false, pendP, pendN);
   } else if (openBottom) {
     // A margin that a cleared box brought inside stays inside: it does not collapse with the
     // bottom margin of this box (CSS 2.1 8.3.1).
     if (fixedPend) y += pendP + pendN;
+    // A minimum taller than the content leaves space below the last child, so the child's margin
+    // no longer meets the bottom edge; it stays inside, as it does for a stated height.
+    else if (raisesHeight(el, y, cbW, cbH)) y += pendP + pendN;
     else addEscape(false, pendP, pendN);
   } else {
     y += pendP + pendN;
