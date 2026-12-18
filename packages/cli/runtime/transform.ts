@@ -294,10 +294,42 @@ export function toLocalPoint(el: Node, px: number, py: number, x: number, y: num
   return [x + lx * inv.a + ly * inv.c + inv.e, y + lx * inv.b + ly * inv.d + inv.f];
 }
 
-/** The element's computed transform, as a matrix. */
+/**
+ * Whether a 4x4 matrix is a 2D matrix: it leaves the z axis alone, so it maps the element's plane
+ * onto itself and holds six numbers rather than sixteen.
+ */
+function is2d(m: Matrix4): boolean {
+  return m[2] === 0 && m[3] === 0 && m[6] === 0 && m[7] === 0 && m[8] === 0 && m[9] === 0 &&
+    m[10] === 1 && m[11] === 0 && m[14] === 0 && m[15] === 1;
+}
+
+/** A number as a serialized matrix writes it: six decimals at most, and never -0. */
+function matrixNum(n: number): string {
+  const v = Math.round(n * 1000000) / 1000000;
+  return String(v === 0 ? 0 : v);
+}
+
+/** A 4x4 matrix as one matrix3d() function: its sixteen entries, column by column. */
+function matrix3dText(m: Matrix4): string {
+  let out = "";
+  for (let i = 0; i < 16; i++) out += (i === 0 ? "" : ", ") + matrixNum(m[i]);
+  return `matrix3d(${out})`;
+}
+
+/**
+ * The resolved value of `transform`: the matrix of the `transform` list alone, serialized as CSS
+ * Transforms Level 2 § 2.1 says — post-multiplying the list into a 4x4 matrix, then one matrix()
+ * when that is a 2D matrix and one matrix3d() otherwise. It is `none` when the list holds no
+ * function. The individual `translate`, `rotate` and `scale` properties compose outside the list
+ * and are not resolved values of `transform`, as CSS Transforms Level 2 § 5 says of each.
+ */
 export function transformCss(el: Node): string {
-  const m = localMatrix(el);
-  return m === null ? "none" : matrixText(m);
+  const list = listRow(el, P.P_TRANSFORM);
+  if (list === null) return "none";
+  const m = listMatrix4(list, contextOf(el, listUsesFontUnits(list)));
+  if (m === null) return "none";
+  if (!is2d(m)) return matrix3dText(m);
+  return matrixText({ a: m[0], b: m[1], c: m[4], d: m[5], e: m[12], f: m[13] });
 }
 
 /** The element's computed transform-origin, resolved to pixels. */
