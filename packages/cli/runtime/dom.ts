@@ -4803,9 +4803,6 @@ function makeFocusGroupList(el: Element): FocusGroupTokenList {
 /** The namespace an SVG element carries. */
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 
-
-
-
 /** Whether a box is rendered: nothing above it, or on it, says display: none or hides its
  *  contents with content-visibility. A picker can't open for a field the page doesn't draw. */
 function isBeingRendered(el: Element): boolean {
