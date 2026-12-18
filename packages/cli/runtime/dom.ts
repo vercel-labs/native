@@ -46,7 +46,7 @@ import { ROW_GROUP, ROW_OPTION, closeSelectPopup, openSelectPopup, selectPopupSe
 import type { SelectPopupRow } from "./select-popup.ts";
 import { isQuirks } from "./quirk.ts";
 import { decodedImageNow, imageId, imageSizeById, resolveImageSource, whenImageReady } from "./images.ts";
-import { borderBottom, borderTop, display, isReplaced, len, scriptScrollsX, scriptScrollsY, zeroIfNaN, padV } from "./layout/box-model.ts";
+import { blockEndBorder, blockStartBorder, display, isReplaced, len, scriptScrollsX, scriptScrollsY, zeroIfNaN, padV } from "./layout/box-model.ts";
 import { appendedSubtreeStylesAlone, restyleForState, fontBoxHeight, fontBoxLeading, computeStyles, fontKey, lineAlign, lineHeightPx, selectorMatches, usedWritingMode } from "./style.ts";
 import { letterSpacingPx, spacingPx, textWidth, wordSpacingPx } from "./layout/text.ts";
 import { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, invalidatePaintOf, markFullPaint, markPaintDirty, markPaintRectsScrolled, stateUsage, textVersion, LAYOUT_SELF, boxChanges, markLayoutDirty, noteBoxKindChanged, noteClassChange, noteOtherIdentityChange, noteStructureChange } from "./invalidation.ts";
@@ -2915,6 +2915,9 @@ export class Node extends EventTarget {
   fragTop: number[] = [];
   fragW: number[] = [];
   fragLine: number[] = [];
+  /** Each fragment's x where the line placed it, before any relative positioning moved it: the
+   *  flow position an inline box's containing block is measured from (CSS Position 3 §2.1). */
+  fragFlowX: number[] = [];
   lineBaseline: number[] = [];
   /** The block-axis middle of each line box: a line running down the page is aligned on its
    *  middle rather than on a font baseline, and this is where that middle is. */
@@ -2930,6 +2933,7 @@ export class Node extends EventTarget {
     if (this.fragTop.length > 0) this.fragTop = [];
     if (this.fragW.length > 0) this.fragW = [];
     if (this.fragLine.length > 0) this.fragLine = [];
+    if (this.fragFlowX.length > 0) this.fragFlowX = [];
     if (this.lineBaseline.length > 0) this.lineBaseline = [];
     if (this.lineCentral.length > 0) this.lineCentral = [];
   }
@@ -6081,6 +6085,10 @@ export class Element extends Node {
    * box paints one rect, its border box.
    */
   getClientRects(): DOMRect[] {
+    // A read forces the pending style and layout, as getBoundingClientRect() does: an inline
+    // box's rects come from the fragments its line box placed, which a mutation since the last
+    // frame has moved.
+    flushLayoutHook();
     if (isUnrendered(this)) return [];
     if (isInlineBox(this)) return inlineClientRects(this);
     return [this.getBoundingClientRect()];
@@ -15015,8 +15023,10 @@ function fragmentRect(holder: Node, i: number, j: number, style: Element, origin
   // A fragment's top is the top of its line-height box, so the font box starts below it by the
   // upper leading. The border box starts above that by the padding and border, and is as tall
   // as the font box and those make it.
-  const above = zeroIfNaN(len(style, P.P_PADDING_TOP, base)) + borderTop(style);
-  const below = zeroIfNaN(len(style, P.P_PADDING_BOTTOM, base)) + borderBottom(style);
+  // In a turned frame the block axis runs across the page, so these are the block-start and
+  // block-end borders, as the padding beside them already is.
+  const above = zeroIfNaN(len(style, P.P_PADDING_TOP, base)) + blockStartBorder(style);
+  const below = zeroIfNaN(len(style, P.P_PADDING_BOTTOM, base)) + blockEndBorder(style);
   return frameRect(holder, origin, left, holder.fragTop[i] + fontBoxLeading(style) - above,
     right - left, fontBoxHeight(style) + above + below);
 }

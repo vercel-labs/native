@@ -1420,7 +1420,7 @@ export function prettyLines(pieces: Piece[], avail: number, lines: Line[], inden
  * or an atomic box (an inline-block, an image, a table) that the inline boxes around it span.
  */
 function addFragment(el: Node, kind: number, style: Node, owner: Node, text: string,
-  x: number, top: number, w: number, line: number): void {
+  x: number, top: number, w: number, line: number, flowX: number = x): void {
   el.fragKind.push(kind);
   el.fragStyle.push(style);
   el.fragOwner.push(owner);
@@ -1429,6 +1429,7 @@ function addFragment(el: Node, kind: number, style: Node, owner: Node, text: str
   el.fragTop.push(top);
   el.fragW.push(w);
   el.fragLine.push(line);
+  el.fragFlowX.push(flowX);
 }
 
 export function measurePieces(pieces: Piece[], cbW: number, layoutAtomics: boolean, cbH: number = NaN): void {
@@ -2095,7 +2096,7 @@ function placeLines(el: Node, lines: Line[], innerW: number, pl: number, top: nu
         c.y += around[1];
         // The line's inline boxes span the atomic box, so it counts as a fragment of them.
         addFragment(el, FRAG_EDGE, c, c, "", x + around[0],
-          boxTop + (it.a - baselineOffset(c)) + around[1], item.w, lineIndex);
+          boxTop + (it.a - baselineOffset(c)) + around[1], item.w, lineIndex, x);
         continue;
       }
       // An inline box moved by relative positioning takes its fragments with it, and so do the
@@ -2114,7 +2115,7 @@ function placeLines(el: Node, lines: Line[], innerW: number, pl: number, top: nu
       }
       addFragment(el, item.kind === K_TEXT ? FRAG_TEXT : FRAG_EDGE, item.style, item.owner,
         item.kind === K_TEXT ? item.text : item.kind === K_OPEN ? "<" : ">",
-        x + rel[0], boxTop + rel[1], adv, lineIndex);
+        x + rel[0], boxTop + rel[1], adv, lineIndex, x);
       shift += adv - item.w;
     }
     out.push(y);
@@ -2205,6 +2206,7 @@ export function layoutInlinePieces(el: Node, pieces: Piece[], innerW: number, pl
   const nTop = el.fragTop.length;
   const nW = el.fragW.length;
   const nLine = el.fragLine.length;
+  const nFlowX = el.fragFlowX.length;
   let used = 0;
   // The widths the floats leave depend on where the lines land, which depends on the widths, so
   // a run beside floats settles over several passes: pushing a line below them changes the room
@@ -2219,6 +2221,7 @@ export function layoutInlinePieces(el: Node, pieces: Piece[], innerW: number, pl
       while (el.fragTop.length > nTop) el.fragTop.pop();
       while (el.fragW.length > nW) el.fragW.pop();
       while (el.fragLine.length > nLine) el.fragLine.pop();
+      while (el.fragFlowX.length > nFlowX) el.fragFlowX.pop();
       while (el.lineBaseline.length > nLine) el.lineBaseline.pop();
       while (el.lineCentral.length > nLine) el.lineCentral.pop();
     }
@@ -2319,7 +2322,8 @@ export function elideOverflowText(el: Node, innerW: number, pl: number): void {
 /** Where a run's fragments and line baselines begin, so laying it out can be undone. */
 function fragMark(el: Node): number[] {
   return [el.fragKind.length, el.fragStyle.length, el.fragOwner.length, el.fragText.length,
-    el.fragX.length, el.fragTop.length, el.fragW.length, el.fragLine.length, el.lineBaseline.length];
+    el.fragX.length, el.fragTop.length, el.fragW.length, el.fragLine.length, el.lineBaseline.length,
+    el.fragFlowX.length];
 }
 
 function fragRollback(el: Node, m: number[]): void {
@@ -2333,6 +2337,7 @@ function fragRollback(el: Node, m: number[]): void {
   while (el.fragLine.length > m[7]) el.fragLine.pop();
   while (el.lineBaseline.length > m[8]) el.lineBaseline.pop();
   while (el.lineCentral.length > el.lineBaseline.length) el.lineCentral.pop();
+  while (el.fragFlowX.length > m[9]) el.fragFlowX.pop();
 }
 
 /**
