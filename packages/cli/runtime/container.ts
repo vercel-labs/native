@@ -38,8 +38,13 @@ const READS_INLINE = 4;
 const READS_BLOCK = 8;
 const READS_BOTH = 16;
 
-/** True when the rule's `@container` condition holds for `el`'s ancestor containers. */
-export function containerMatches(el: Node, query: string, names: string[]): boolean {
+/**
+ * True when the rule's `@container` condition holds for `el`'s containers. `self` says `el` holds
+ * the box the rule styles: a generated box sits inside the element that makes it, so that element
+ * is the innermost container the box's query searches, where an element's own query starts at its
+ * parent.
+ */
+export function containerMatches(el: Node, query: string, names: string[], self = false): boolean {
   const text = query.trim();
   if (text === "") return true;
   // Each item of a comma separated list carries a name of its own, so the list goes to
@@ -49,15 +54,15 @@ export function containerMatches(el: Node, query: string, names: string[]): bool
     // One bad name makes the whole rule invalid, as a browser drops it at parse time, so no item
     // of the list may match on its own.
     for (const part of list) if (!validName(splitName(part.trim()).name)) return false;
-    return evaluate(text, el, names, "", 0) === TRUE;
+    return evaluate(text, el, names, "", 0, self) === TRUE;
   }
   const item = splitName(text);
   if (!validName(item.name)) return false;
   if (item.cond === "") {
-    // A bare name asks only that an ancestor be a container with that name.
-    return item.name !== "" && findContainer(el, names, item.name, 0) !== null;
+    // A bare name asks only that a container be called that.
+    return item.name !== "" && findContainer(el, names, item.name, 0, self) !== null;
   }
-  return evaluate(item.cond, el, names, item.name, axesIn(item.cond)) === TRUE;
+  return evaluate(item.cond, el, names, item.name, axesIn(item.cond), self) === TRUE;
 }
 
 /** Whether a word read off a prelude can be a `<container-name>`: an ident, and no keyword. */
@@ -133,7 +138,7 @@ function splitName(text: string): { name: string; cond: string } {
 }
 
 /** The condition, evaluated top down: a comma list is an `or`, then `and`, then `not`. */
-function evaluate(text: string, el: Node, names: string[], name: string, axes: number): number {
+function evaluate(text: string, el: Node, names: string[], name: string, axes: number, self: boolean): number {
   const s = stripParens(text.trim());
   if (s === "") return UNKNOWN;
   const commas = splitCommas(s);
@@ -144,21 +149,21 @@ function evaluate(text: string, el: Node, names: string[], name: string, axes: n
     for (const part of commas) {
       const item = splitName(part.trim());
       if (item.cond === "") continue;
-      const r = evaluate(item.cond, el, names, item.name, axes | axesIn(item.cond));
+      const r = evaluate(item.cond, el, names, item.name, axes | axesIn(item.cond), self);
       if (r === TRUE) state = TRUE;
       else if (r === UNKNOWN && state === FALSE) state = UNKNOWN;
     }
     return state;
   }
   const ors = splitKeyword(s, "or");
-  if (ors !== null) return combine(ors, el, names, name, axes, true);
+  if (ors !== null) return combine(ors, el, names, name, axes, true, self);
   const ands = splitKeyword(s, "and");
-  if (ands !== null) return combine(ands, el, names, name, axes, false);
+  if (ands !== null) return combine(ands, el, names, name, axes, false, self);
   if (s.toLowerCase().startsWith("not ")) {
-    const r = evaluate(s.slice(4), el, names, name, axes);
+    const r = evaluate(s.slice(4), el, names, name, axes, self);
     return r === TRUE ? FALSE : r === FALSE ? TRUE : UNKNOWN;
   }
-  return feature(s, el, names, name, axes);
+  return feature(s, el, names, name, axes, self);
 }
 
 /** Drops one pair of parentheses, but only when the pair covers the whole text. */
@@ -219,10 +224,11 @@ function splitKeyword(s: string, word: string): string[] | null {
   return parts;
 }
 
-function combine(parts: string[], el: Node, names: string[], name: string, axes: number, or: boolean): number {
+function combine(parts: string[], el: Node, names: string[], name: string, axes: number, or: boolean,
+  self: boolean): number {
   let unknown = false;
   for (const part of parts) {
-    const r = evaluate(part, el, names, name, axes);
+    const r = evaluate(part, el, names, name, axes, self);
     if (or) {
       if (r === TRUE) return TRUE;
     } else if (r === FALSE) return FALSE;
@@ -346,15 +352,15 @@ function colonAt(s: string): number {
 }
 
 /** One feature of a condition, like `(width > 400px)` or `style(--theme: dark)`. */
-function feature(s: string, el: Node, names: string[], name: string, axes: number): number {
+function feature(s: string, el: Node, names: string[], name: string, axes: number, self: boolean): number {
   const low = s.toLowerCase();
-  if (low.startsWith("style(") && s[s.length - 1] === ")") return styleFeature(s.slice(6, s.length - 1), el, names, name, axes);
+  if (low.startsWith("style(") && s[s.length - 1] === ")") return styleFeature(s.slice(6, s.length - 1), el, names, name, axes, self);
   // A size feature written alone, as `(inline-size)`, asks only that the container reads that
   // axis: it has no value to compare against.
   const bare = stripParens(s).trim().toLowerCase();
   if ((bare === "width" || bare === "height" || bare === "inline-size" || bare === "block-size") &&
     colonAt(s) < 0 && comparisons(s) === null) {
-    const found = findContainer(el, names, name, axes);
+    const found = findContainer(el, names, name, axes, self);
     return found === null ? UNKNOWN : TRUE;
   }
   // The comparisons the feature makes, with the feature itself on the left of each.
@@ -390,7 +396,7 @@ function feature(s: string, el: Node, names: string[], name: string, axes: numbe
     wanted.push(raw.startsWith("min-") ? OPS_GE : raw.startsWith("max-") ? OPS_LE : OPS_EQ);
     values.push(s.slice(colon + 1).trim());
   }
-  const container = findContainer(el, names, name, axes);
+  const container = findContainer(el, names, name, axes, self);
   if (container === null) return UNKNOWN;
   const w = container.contentW;
   const h = container.contentH;
@@ -581,13 +587,13 @@ function lengthPxValue(text: string, container: Node): number {
 }
 
 /** `style(--x: value)` tests the query container's computed custom property. */
-function styleFeature(text: string, el: Node, names: string[], name: string, axes: number): number {
+function styleFeature(text: string, el: Node, names: string[], name: string, axes: number, self: boolean): number {
   const colon = colonAt(text);
   const prop = (colon < 0 ? text : text.slice(0, colon)).trim();
   if (!prop.startsWith("--")) return UNKNOWN;
   // The same container the condition's size features pick, when it reads any; the nearest
   // element when the query is a style query alone.
-  const container = findContainer(el, names, name, axes);
+  const container = findContainer(el, names, name, axes, self);
   if (container === null) return UNKNOWN;
   const props = container.cprops;
   const have = props === null ? undefined : props.get(prop);
@@ -649,13 +655,14 @@ function squash(s: string): string {
 }
 
 /**
- * The nearest ancestor `el` can query: a container matching the name the query gives (when it
+ * The nearest container `el` can query: a container matching the name the query gives (when it
  * gives one) and eligible for every feature of the condition. A size query is answered on the
  * axes the container's `container-type` contains, and a logical feature reads the physical axis
- * the container's own writing mode puts it on.
+ * the container's own writing mode puts it on. `self` makes `el` the first candidate, for the box
+ * a pseudo-element's query styles, which sits inside the element that makes it.
  */
-function findContainer(el: Node, names: string[], name: string, axes: number): Node | null {
-  for (let p = el.parentElement; p !== null; p = p.parentElement) {
+function findContainer(el: Node, names: string[], name: string, axes: number, self: boolean): Node | null {
+  for (let p = self ? el : el.parentElement; p !== null; p = p.parentElement) {
     // Every element is a query container for container style queries; one that answers a size
     // feature needs a `container-type` for the axis that feature reads.
     if (axes !== 0 && !containsAxes(p, axes)) continue;
