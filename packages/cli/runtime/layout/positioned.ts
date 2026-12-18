@@ -435,7 +435,7 @@ export function placeOutOfFlow(el: Node): void {
     h = pinned;
   }
 
-  layoutBox(el, cbW, cbH, w, Number.isNaN(h) ? NaN : fitHeight(el, h, cbW, cbH), false);
+  layoutBox(el, cbW, cbH, w, Number.isNaN(h) ? NaN : fitHeight(el, h, cbW, cbH, w), false);
   // A fixed box with no transformed ancestor is anchored to the viewport: the page's scrolling
   // moves everything else past it, so painting never adds an ancestor's scroll offset.
   el.fixedViewport = el.sv[P.P_POSITION] === P.POS_FIXED && cb === null;
