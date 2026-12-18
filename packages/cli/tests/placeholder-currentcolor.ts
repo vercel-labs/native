@@ -38,11 +38,8 @@ button, input, select, optgroup, textarea, ::file-selector-button {
     }
   }
 }
-/* A generated box that sets its own colour: only the color property itself takes the field's
-   colour, so its currentColor border is its own #c81e1e, not the field's #111111. This rule is on
-   its own page because a bare ::placeholder rule (the preflight's form) is the one a class- or
-   id-qualified origin selector did not override in the compiled sheet. */
-::placeholder { color: #c81e1e !important; border-style: solid; border-width: 1px; border-color: currentcolor; }
+/* A generated box that sets its own colour is checked on OWN_PAGE: an !important colour here
+   would win the cascade over the preflight's color-mix() and leave nothing of it to check. */
 </style></head><body>
 <input id="a" placeholder="Plain placeholder">
 <input id="b" placeholder="Second placeholder">
