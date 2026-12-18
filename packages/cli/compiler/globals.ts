@@ -14,6 +14,7 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
       "Blob",
       "CDATASection",
       "CSSMediaRule",
+      "CSSNestedDeclarations",
       "CSSRule",
       "CSSStyleSheet",
       "CharacterData",

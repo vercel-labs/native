@@ -796,6 +796,7 @@ export class Window extends EventTarget {
   readonly HTMLStyleElement = domIface.HTMLStyleElement;
   readonly MediaList = domIface.MediaList;
   readonly CSSMediaRule = domIface.CSSMediaRule;
+  readonly CSSNestedDeclarations = domIface.CSSNestedDeclarations;
   readonly HTMLSummaryElement = domIface.HTMLSummaryElement;
   readonly HTMLTableCaptionElement = domIface.HTMLTableCaptionElement;
   readonly HTMLTableCellElement = domIface.HTMLTableCellElement;

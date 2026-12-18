@@ -47,7 +47,7 @@ import { listCss, lengthText as sharedLengthText, originRows, transformRows } fr
 import { hasTransform, individualCss, originCss, transformCss } from "./transform.ts";
 import { LAYER_TRANSFORM, willChangeBits } from "./layers.ts";
 import { promoteTransformLayer } from "./compositor.ts";
-import { getSheetContent, setSheetFonts } from "./sheets.ts";
+import { getSheetContent, setSheetFonts, setSheetSupports } from "./sheets.ts";
 import { setHintFonts } from "./hints.ts";
 import { ANIMATION_LONGHANDS, TRANSITION_LONGHANDS, animRows, animValueText, itemText, valueList } from "../shared/css/anim.ts";
 
@@ -180,6 +180,8 @@ const fonts: FontContext = new RuntimeFonts();
 // Runtime style sheets and presentation-attribute hints parse their values with the same font and
 // image contexts inline styles use.
 setSheetFonts(fonts);
+// A runtime sheet decides its @supports blocks with the same test CSS.supports() makes.
+setSheetSupports(supportsCondition);
 setHintFonts(fonts);
 
 // ---------------------------------------------------------------------------
