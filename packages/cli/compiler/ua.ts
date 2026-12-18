@@ -79,7 +79,11 @@ tbody { display: table-row-group; }
 tfoot { display: table-footer-group; }
 tr { display: table-row; }
 td, th { display: table-cell; padding: 1px; }
-th { font-weight: 700; text-align: center; }
+/* A header cell is centred only while the alignment it would inherit is still the initial one; a
+   table that sets its own text-align carries it into its headers (HTML, Rendering, Tables, which
+   asks for exactly that conditional rule). The runtime resolves -internal-center as the cell's
+   style is computed. */
+th { font-weight: 700; text-align: -internal-center; }
 span, a, strong, b, em, i, code, small, label, br, s, del, u, mark, sub, sup, kbd, abbr, time, img, embed, object, canvas, svg,
 bdi, bdo, wbr, var, samp, cite, dfn, q, data, ins, ruby, rt, output, font, big, tt, strike, acronym, nobr, map, audio, video { display: inline; }
 /* A replaced element paints its image in its content box and clips it there, as browsers do with
