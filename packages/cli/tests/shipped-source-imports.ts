@@ -8,7 +8,7 @@
 //   npm test
 
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, posix } from "node:path";
+import { dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -32,6 +32,14 @@ function published(path: string): boolean {
   const parts = path.split("/");
   for (let i = 1; i <= parts.length; i++) if (shipped.has(parts.slice(0, i).join("/"))) return true;
   return false;
+}
+
+/** Resolves a relative specifier against the file that imports it, as a package-relative path.
+ *  `files` names package paths with "/" separators on every host, so the separator a join puts in
+ *  is converted back: on Windows it is "\\", and `published` splits on "/" only, which would read
+ *  every relative import in the package as unpublished there. */
+function targetPath(file: string, spec: string, joinPath: typeof join = join): string {
+  return posix.normalize(joinPath(posix.dirname(file), spec).split("\\").join("/"));
 }
 
 /** Every .ts file under a directory, as package-relative paths. */
@@ -66,7 +74,7 @@ for (const file of files) {
   for (const spec of specifiers(readFileSync(join(ROOT, file), "utf8"))) {
     if (!spec.startsWith(".")) continue;
     imports++;
-    const target = posix.normalize(join(posix.dirname(file), spec));
+    const target = targetPath(file, spec);
     if (!published(target)) unpublished.push(`${file} imports ${spec}`);
     let exists = true;
     try {
@@ -81,6 +89,18 @@ check("the shipped sources were read", files.length > 0, `${files.length} files,
 check("every relative import names a file in the package", unpublished.length === 0,
   unpublished.slice(0, 8).join("; "));
 check("every relative import names a file that exists", missing.length === 0, missing.slice(0, 8).join("; "));
+
+// A host whose join separates with "\\" (Windows) has to resolve the same package path, or the
+// check above reads every relative import as unpublished there and fails the build.
+if (files.length > 0) {
+  const sample = files.find((file) => file.includes("/")) ?? files[0]!;
+  const spec = `./${posix.basename(sample)}`;
+  let windowsJoin = "";
+  const windows = targetPath(sample, spec, (dir, child) => (windowsJoin = win32.join(dir, child)));
+  check("a Windows host resolves the same package path",
+    windowsJoin !== "" && windows === targetPath(sample, spec) && published(windows),
+    `${sample} + ${spec} resolved to ${JSON.stringify(windows)}`);
+}
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
