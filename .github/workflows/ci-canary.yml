@@ -50,6 +50,7 @@ jobs:
             libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
             libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
             libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core \
+            libx11-6 libxcb1 libxcb-xkb1 libxkbcommon0 libxkbcommon-x11-0 \
             libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers
           sudo apt-get clean
       - name: Check the committed shader headers
@@ -143,7 +144,8 @@ jobs:
             build-essential clang lld pkg-config \
             libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
             libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
-            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core \
+            libx11-6 libxcb1 libxcb-xkb1 libxkbcommon0 libxkbcommon-x11-0
           sudo apt-get clean
       - run: pnpm install --frozen-lockfile
       - name: Read the compiler version
@@ -209,7 +211,8 @@ jobs:
             build-essential clang lld pkg-config \
             libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
             libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
-            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core \
+            libx11-6 libxcb1 libxcb-xkb1 libxkbcommon0 libxkbcommon-x11-0
           sudo apt-get clean
       - run: pnpm install --frozen-lockfile
       - name: Restore the WPT checkout

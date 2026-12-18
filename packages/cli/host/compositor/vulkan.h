@@ -79,6 +79,15 @@ void comp_vulkan_present_resize(CompBackend *backend, int width, int height);
 void comp_vulkan_present_stats(CompBackend *backend, unsigned long long *presented,
                                unsigned long long *dropped);
 
+/** Draws one premultiplied solid rectangle into the open pass, clipped to `clip` (NULL for the
+ *  whole pass). The GPU rasterizer's quad encoder uses it: the colour goes to the shader as the
+ *  tint, so the value blended is the one the scene lowered, not a re-derived straight colour. */
+void comp_vulkan_draw_solid(CompBackend *backend, CompRect rect, const CompRect *clip,
+                            const float premultiplied[4]);
+
+/** A texture's device-pixel size; answers 0 when the id is not a live texture. */
+int comp_vulkan_texture_size(CompBackend *backend, int tex, int *w, int *h);
+
 #ifdef __cplusplus
 }
 #endif
