@@ -1291,6 +1291,9 @@ export class DOMTokenList {
    *  styled box yet — insertion works its subtree's style out then — so it asks for nothing. */
   private changed(): void {
     this.nameSet = null;
+    // The list is the class attribute's value: an element whose list gained a token carries the
+    // attribute, and one that lost its last token carries none.
+    if (this.owner !== null) this.owner.recordSlotAttribute("class");
     if (this.owner === null) invalidateStyle();
     else if (this.owner.isConnected) invalidateStyleOf(this.owner);
     // An element created by script keeps the rules it matched when it was made. A class it gains
@@ -1483,17 +1486,22 @@ export class FocusGroupTokenList extends DOMTokenList {
 // ---------------------------------------------------------------------------
 // Attributes
 
-/** One attribute: its name and the text it holds. */
+/** One attribute: its qualified name, the namespace parts, and the value it holds. */
 export class Attr {
   get [Symbol.toStringTag](): string { return "Attr"; }
   readonly name: string;
   readonly localName: string;
   readonly namespaceURI: string | null;
   readonly prefix: string | null;
-  readonly ownerElement: Element | null;
+  /** The element the attribute is an attribute of, or null when it is detached. */
+  ownerElement: Element | null;
   /** The document that made this attribute node; null for one made by the page's own tree. */
   ownerDoc: Document | null = null;
-  value: string;
+  /**
+   * The value the node holds. An attribute the element carries keeps it here too, except for id,
+   * class, style and hidden, whose value the element's own slot holds (see attributeValue()).
+   */
+  held: string;
 
   constructor(name: string, value: string, owner: Element | null, namespaceURI: string | null = null,
     prefix: string | null = null, localName: string = "") {
@@ -1502,7 +1510,7 @@ export class Attr {
     this.ownerElement = owner;
     this.namespaceURI = namespaceURI;
     this.prefix = prefix;
-    this.value = value;
+    this.held = value;
   }
   get ownerDocument(): Document | null {
     return this.ownerDoc !== null ? this.ownerDoc : document;
@@ -1513,13 +1521,27 @@ export class Attr {
   get nodeName(): string {
     return this.name;
   }
+  /** The value, as the element holds it while the node is attached (DOM Standard §4.9.2). */
+  get value(): string {
+    const el = this.ownerElement;
+    return el === null ? this.held : el.attributeValue(this);
+  }
+  set value(value: string) {
+    const el = this.ownerElement;
+    const text = value === null || value === undefined ? "" : String(value);
+    if (el === null) {
+      this.held = text;
+      return;
+    }
+    el.changeAttributeValue(this, text);
+  }
   get nodeValue(): string {
     return this.value;
   }
   set nodeValue(value: string) {
     this.value = value;
   }
-  /** A copy of the attribute node, namespaces included. */
+  /** A copy of the attribute node, namespaces included, with the value the node has now. */
   cloneNode(_deep: boolean = false): Attr {
     const copy = new Attr(this.name, this.value, null, this.namespaceURI, this.prefix, this.localName);
     copy.ownerDoc = this.ownerDoc;
@@ -1535,41 +1557,206 @@ export class Attr {
 }
 
 /**
- * An element's attributes, as `el.attributes` hands them out: a list of Attr that can also be
- * looked up by name. Reading the list takes a fresh copy of the element's attributes; the
- * setNamedItem and removeNamedItem methods change the element itself.
+ * An element's attributes as `el.attributes` hands them out: the DOM Standard's NamedNodeMap, a
+ * live view of the element's attribute list that answers by index (`map[0]`, `map.item(0)`) and by
+ * qualified name (`map.id`, `map.getNamedItem("id")`). The declared type is an interface rather
+ * than a class because scriptc keeps a Proxy's traps only in an untyped value, an interface or
+ * object type, or a dictionary: the value behind `attributes` is the native Proxy attributesView()
+ * makes (see below), which is never an instance of a class.
  */
-export class NamedNodeMap extends Array<Attr> {
-  get [Symbol.toStringTag](): string { return "NamedNodeMap"; }
-  private readonly owner: Element;
+export interface NamedNodeMap extends Array<Attr> {
+  readonly length: number;
+  item(index: number): Attr | null;
+  getNamedItem(qualifiedName: string): Attr | null;
+  getNamedItemNS(namespace: any, localName: string): Attr | null;
+  setNamedItem(attr: Attr): Attr | null;
+  setNamedItemNS(attr: Attr): Attr | null;
+  removeNamedItem(qualifiedName: string): Attr;
+  removeNamedItemNS(namespace: any, localName: string): Attr;
+  /** The named properties: an attribute by its qualified name. */
+  [qualifiedName: string]: any;
+}
 
-  constructor(owner: Element) {
-    super();
-    this.owner = owner;
-    for (const name of owner.attributeNames()) {
-      const attr = owner.getAttributeNode(name);
-      if (attr !== null) this.push(attr);
-    }
-  }
+/** The interface object of the NamedNodeMap interface (§4.9.1), exposed like NodeList: the class
+ *  the view answers to. */
+class NamedNodeMapCtor extends Array<Attr> {
+  get [Symbol.toStringTag](): string { return "NamedNodeMap"; }
   item(index: number): Attr | null {
     return index >= 0 && index < this.length ? this[index] : null;
   }
-  getNamedItem(name: string): Attr | null {
-    for (const attr of this) if (attr.name === name) return attr;
+  getNamedItem(qualifiedName: string): Attr | null {
+    for (const a of this) if (a.name === qualifiedName) return a;
+    return null;
+  }
+  getNamedItemNS(namespace: any, localName: string): Attr | null {
+    const ns = namespace === null || namespace === undefined || namespace === "" ? null : String(namespace);
+    for (const a of this) if (a.namespaceURI === ns && a.localName === localName) return a;
     return null;
   }
   setNamedItem(attr: Attr): Attr | null {
     const old = this.getNamedItem(attr.name);
-    this.owner.setAttribute(attr.name, attr.value);
+    if (old !== null) this[this.indexOf(old)] = attr;
+    else this.push(attr);
     return old;
   }
-  removeNamedItem(name: string): Attr {
-    const old = this.getNamedItem(name);
-    if (old === null) throw new Error("NotFoundError: no attribute named " + name);
-    this.owner.removeAttribute(name);
+  setNamedItemNS(attr: Attr): Attr | null {
+    const old = this.getNamedItemNS(attr.namespaceURI, attr.localName);
+    if (old === null) {
+      this.push(attr);
+      return null;
+    }
+    this[this.indexOf(old)] = attr;
+    return old;
+  }
+  removeNamedItem(qualifiedName: string): Attr {
+    const old = this.getNamedItem(qualifiedName);
+    if (old === null) throw new Error("NotFoundError: no attribute named " + qualifiedName);
+    this.splice(this.indexOf(old), 1);
+    return old;
+  }
+  removeNamedItemNS(namespace: any, localName: string): Attr {
+    const old = this.getNamedItemNS(namespace, localName);
+    if (old === null) throw new Error("NotFoundError: no attribute named " + localName);
+    this.splice(this.indexOf(old), 1);
     return old;
   }
 }
+
+export const NamedNodeMap: any = NamedNodeMapCtor;
+
+/** The index a property key names in the map, or -1 when it names none. */
+function mapIndexKey(key: string): number {
+  if (!/^(0|[1-9][0-9]*)$/.test(key)) return -1;
+  return Number(key);
+}
+
+/** The live NamedNodeMap of an element's attributes, made once and kept on the element. */
+export function attributesView(el: Element): any {
+  const view: any = new Proxy({} as any, {
+    get(_t: any, key: string): any {
+      if (typeof key !== "string") return undefined;
+      const at = mapIndexKey(key);
+      if (at >= 0) {
+        const attr = el.attributeAt(at);
+        return attr === null ? undefined : attr;
+      }
+      if (key === "length") return el.attributeCount();
+      if (key === "item") return (index: number) => el.attributeAt(index);
+      if (key === "getNamedItem") return (name: string) => el.getAttributeNode(name);
+      if (key === "getNamedItemNS") return (namespace: any, localName: any) => el.getAttributeNodeNS(namespace, localName);
+      if (key === "setNamedItem") return (attr: Attr) => el.setAttributeNode(attr);
+      if (key === "setNamedItemNS") return (attr: Attr) => el.setAttributeNodeNS(attr);
+      if (key === "removeNamedItem") return (name: string) => el.removeNamedItem(name);
+      if (key === "removeNamedItemNS") return (namespace: any, localName: any) => el.removeNamedItemNS(namespace, localName);
+      if (key === "toString") return () => "[object NamedNodeMap]";
+      if (key === "constructor") return NamedNodeMap;
+      // A named property: the attribute whose qualified name is key, when the map is one whose
+      // supported property names include it.
+      const named = el.attributeNamedItem(key);
+      return named === null ? undefined : named;
+    },
+    set(_t: any, _key: string, _value: any): any {
+      // A NamedNodeMap has no settable named properties: an assignment lands on the view only.
+      return true;
+    },
+    has(_t: any, key: string): any {
+      if (typeof key !== "string") return false;
+      if (mapIndexKey(key) >= 0) return mapIndexKey(key) < el.attributeCount();
+      if (key === "length" || key === "item" || key === "getNamedItem" || key === "toString" ||
+        key === "getNamedItemNS" || key === "setNamedItem" || key === "setNamedItemNS" ||
+        key === "removeNamedItem" || key === "removeNamedItemNS") return true;
+      return el.attributeNamedItem(key) !== null;
+    },
+    ownKeys(): any {
+      return el.attributeOwnKeys();
+    },
+    getOwnPropertyDescriptor(_t: any, key: string): any {
+      if (typeof key !== "string") return undefined;
+      const at = mapIndexKey(key);
+      if (at >= 0) {
+        const attr = el.attributeAt(at);
+        if (attr === null) return undefined;
+        return { value: attr, writable: false, enumerable: true, configurable: true };
+      }
+      const named = el.attributeNamedItem(key);
+      if (named !== null) {
+        // LegacyUnenumerableNamedProperties: a named property is not enumerated by for..in.
+        return { value: named, writable: false, enumerable: false, configurable: true };
+      }
+      if (key === "length") return { value: el.attributeCount(), writable: false, enumerable: false, configurable: true };
+      if (key === "item" || key === "getNamedItem" || key === "toString" || key === "getNamedItemNS" ||
+        key === "setNamedItem" || key === "setNamedItemNS" || key === "removeNamedItem" ||
+        key === "removeNamedItemNS") {
+        return { value: (view as any)[key], writable: true, enumerable: false, configurable: true };
+      }
+      return undefined;
+    },
+    deleteProperty(_t: any, _key: string): any {
+      return true;
+    },
+  });
+  return view;
+}
+
+/** The XML namespace the xml prefix always names (DOM Standard §1.4). */
+const XML_NAMESPACE = "http://www.w3.org/XML/1998/namespace";
+/** The XMLNS namespace the xmlns prefix and name always name (DOM Standard §1.4). */
+const XMLNS_NAMESPACE = "http://www.w3.org/2000/xmlns/";
+
+/**
+ * Whether a string is a valid attribute local name: not empty, and free of ASCII whitespace, NULL,
+ * "/", "=" and ">" (DOM Standard §1.4, "name validation").
+ */
+function validAttributeLocalName(name: string): boolean {
+  return name.length > 0 && !/[ \t\n\r\f\u0000\/=>]/.test(name);
+}
+
+/**
+ * Whether a string is a valid namespace prefix: not empty, and free of ASCII whitespace, NULL, "/"
+ * and ">" (DOM Standard §1.4, "name validation").
+ */
+function validNamespacePrefix(prefix: string): boolean {
+  return prefix.length > 0 && !/[ \t\n\r\f\u0000\/>]/.test(prefix);
+}
+
+/** The three parts of a qualified name, once it has been validated. */
+interface QualifiedName {
+  namespace: string | null;
+  prefix: string | null;
+  localName: string;
+}
+
+/**
+ * Validate and extract namespace and qualifiedName for an attribute (DOM Standard §1.4): "" names
+ * no namespace, the part before the first ":" is the prefix, and the caller's method name goes in
+ * the message the exception carries.
+ */
+function attributeNameParts(method: string, namespace: any, qualifiedName: string): QualifiedName {
+  const ns = namespace === null || namespace === undefined || namespace === "" ? null : String(namespace);
+  const colon = qualifiedName.indexOf(":");
+  const prefix = colon >= 0 ? qualifiedName.slice(0, colon) : null;
+  const local = colon >= 0 ? qualifiedName.slice(colon + 1) : qualifiedName;
+  if (prefix !== null && !validNamespacePrefix(prefix)) {
+    throw new Error("InvalidCharacterError: Failed to execute '" + method + "' on Element: '" + qualifiedName + "' is not a valid qualified name.");
+  }
+  if (!validAttributeLocalName(local)) {
+    throw new Error("InvalidCharacterError: Failed to execute '" + method + "' on Element: '" + qualifiedName + "' is not a valid qualified name.");
+  }
+  if (prefix !== null && ns === null) {
+    throw new Error("NamespaceError: Failed to execute '" + method + "' on Element: A prefix needs a namespace.");
+  }
+  if (prefix === "xml" && ns !== XML_NAMESPACE) {
+    throw new Error("NamespaceError: Failed to execute '" + method + "' on Element: The xml prefix needs the XML namespace.");
+  }
+  if ((qualifiedName === "xmlns" || prefix === "xmlns") && ns !== XMLNS_NAMESPACE) {
+    throw new Error("NamespaceError: Failed to execute '" + method + "' on Element: The xmlns prefix and name need the XMLNS namespace.");
+  }
+  if (ns === XMLNS_NAMESPACE && qualifiedName !== "xmlns" && prefix !== "xmlns") {
+    throw new Error("NamespaceError: Failed to execute '" + method + "' on Element: The XMLNS namespace needs the xmlns prefix or name.");
+  }
+  return { namespace: ns, prefix: prefix, localName: local };
+}
+
 
 // ---------------------------------------------------------------------------
 // MutationObserver
@@ -2054,7 +2241,7 @@ export function makeDataset(el: Element): any {
     },
     ownKeys(): any {
       const out: string[] = [];
-      for (const name of el.attrMap.keys()) {
+      for (const name of el.getAttributeNames()) {
         const key = datasetKey(name);
         if (key !== null) out.push(key);
       }
@@ -2473,10 +2660,16 @@ export class Node extends EventTarget {
    * style sets a colour of its own, or only inherits the field's.
    */
   declaredProps: Uint8Array | null = null;
-  /** Every attribute name in the order it was first set, for the attributes list's order. */
-  attrOrder: string[] = [];
+  /**
+   * The element's attribute list: its attribute nodes in the order it got them (DOM Standard
+   * §4.9). A node stays in the list while the element carries it, and the four slot attributes
+   * (id, class, style and hidden) are in it too, their values living in the slots below.
+   */
+  attrList: Attr[] = [];
   /** The element's attributes that carry a namespace, keyed namespace|localName. */
   nsAttrs: Map<string, Attr> | null = null;
+  /** The live NamedNodeMap `attributes` hands out, made on the first read. */
+  attrView: any = null;
   /** The ::marker rules a dynamic element's selector table matched, kept for its marker box. */
   markerRules: readonly number[] = [];
   /** Build-time resolved file for an <img src>; "" for a broken or missing image. */
@@ -4899,10 +5092,11 @@ export class Element extends Node {
     return Promise.resolve();
   }
   /**
-   * The attributes other than id, class, style and hidden, which have slots of their own. This
-   * is the storage; `attributes` is the Attr list a script reads.
+   * The attributes other than id, class, style and hidden, which have slots of their own, keyed by
+   * qualified name. This is an index into the attribute list (`attrList`), which holds the nodes
+   * and their values.
    */
-  readonly attrMap: Map<string, string> = new Map();
+  readonly attrMap: Map<string, Attr> = new Map();
   /**
    * The class this element was made from, when it is a custom element, and which of the class's
    * callbacks it has. Null for an element of a built-in class, which is most of them.
@@ -4974,6 +5168,8 @@ export class Element extends Node {
   setStyleText(text: string): void {
     if (this.styleDecl === null) this.styleDecl = new StyleDeclaration(this, false);
     this.styleDecl.setBlock(text);
+    // An element with inline declarations carries a style attribute, in the list like any other.
+    this.recordSlotAttribute("style");
   }
 
   /** The read-only view getComputedStyle() hands out, kept per element. */
@@ -5063,16 +5259,13 @@ export class Element extends Node {
     copy.namespaceURI = this.namespaceURI;
     copy.prefix = this.prefix;
     copy.owner = this.owner;
-    // Copied without a report: a browser makes the copy's attributes silently too.
+    // Copied without a report: cloning an element reports no attribute changes. The copy's
+    // attribute list is made from this one's, so it lists the same attributes in the same order.
+    copy.attrList = [];
+    copy.attrMap.clear();
+    copy.nsAttrs = null;
+    for (const a of this.attrList) copy.appendCopiedAttribute(a);
     copy.classList.setValue(this.classList.value);
-    for (const name of this.attrOrder) copy.attrOrder.push(name);
-    for (const [name, value] of this.attrMap) copy.attrMap.set(name, value);
-    if (this.nsAttrs !== null) {
-      copy.nsAttrs = new Map();
-      for (const [key, attr] of this.nsAttrs) {
-        copy.nsAttrs.set(key, new Attr(attr.name, attr.value, copy, attr.namespaceURI, attr.prefix, attr.localName));
-      }
-    }
     if (this.styleDecl !== null && this.styleDecl.present) copy.setStyleText(this.styleDecl.cssText);
     copy.hiddenFlag = this.hiddenFlag;
     copy.imagePath = this.imagePath;
@@ -5104,8 +5297,9 @@ export class Element extends Node {
   }
   set className(value: any) {
     const old = this.classList.value === "" ? null : this.classList.value;
-    if (value !== null && value !== undefined && String(value) !== "") this.noteAttrOrder("class");
     this.classList.setValue(value);
+    // A class the element now carries is an attribute of the element's list from here on.
+    this.recordSlotAttribute("class");
     noteAttribute(this, "class", old);
   }
 
@@ -5406,47 +5600,143 @@ export class Element extends Node {
   }
 
   /**
-   * The element's attributes as a list of Attr, in the order a browser lists them: id, class,
-   * style and hidden first, then the rest in the order they were set.
+   * The element's attributes as a live NamedNodeMap: the Attr nodes it carries, in the order it
+   * got them, by index and by qualified name (DOM Standard §4.9.1).
    */
   get attributes(): NamedNodeMap {
-    return new NamedNodeMap(this);
+    if (this.attrView === null) this.attrView = attributesView(this);
+    return this.attrView;
   }
 
-  /**
-   * Every attribute name the element carries, in the order they were first set: a browser lists
-   * attributes in the order the element got them, whatever storage a special one lives in.
-   */
-  attributeNames(): string[] {
+  /** Whether the element carries any attribute at all (DOM Standard §4.9). */
+  hasAttributes(): boolean {
+    return this.attributeCount() > 0;
+  }
+
+  /** The qualified names of the attributes the element carries, in order; they may repeat. */
+  getAttributeNames(): string[] {
     const out: string[] = [];
-    for (const name of this.attrOrder) if (this.getAttribute(name) !== null) out.push(name);
+    for (const a of this.attrList) if (this.attrCarried(a)) out.push(a.name);
     return out;
   }
 
   /**
-   * Records an attribute that is set through a slot of its own (the id, say), after the slot
-   * holds its value: `attributes` lists it in the order the element got it.
+   * Every attribute name the element carries, in the order the element got the attributes: the
+   * attribute list is ordered by when each attribute was set, whatever storage a special one lives
+   * in. A qualified name can appear twice, once per namespace (§4.9, getAttributeNames()).
    */
-  recordSlotAttribute(name: string): void {
-    if (this.getAttribute(name) !== null && this.attrOrder.indexOf(name) < 0) this.attrOrder.push(name);
+  attributeNames(): string[] {
+    return this.getAttributeNames();
   }
 
-  /** Takes another element's attribute order, for the copies an upgrade makes. */
-  copyAttributeOrder(from: Element): void {
-    for (const name of from.attributeNames()) if (this.attrOrder.indexOf(name) < 0) this.attrOrder.push(name);
+  /** How many attributes the element carries: the attribute list's size. */
+  attributeCount(): number {
+    let n = 0;
+    for (const a of this.attrList) if (this.attrCarried(a)) n++;
+    return n;
   }
 
-  /** Records that an attribute was first set, for the order `attributes` lists them in. */
-  private noteAttrOrder(key: string): void {
-    if (this.getAttribute(key) === null && this.attrOrder.indexOf(key) < 0) this.attrOrder.push(key);
+  /** The attribute node at index in the element's attribute list, or null past its end. */
+  attributeAt(index: number): Attr | null {
+    if (index < 0) return null;
+    let n = 0;
+    for (const a of this.attrList) {
+      if (!this.attrCarried(a)) continue;
+      if (n === index) return a;
+      n++;
+    }
+    return null;
   }
 
   /**
-   * The name an attribute is stored under: HTML and SVG elements read and write attribute names
-   * case-insensitively, while XML elements of another namespace keep the case they were given.
-   * SVG's names are case-sensitive in a browser, but the build's HTML parser lowercases every
-   * name it reads, and the SVG paint reads them back that way, so a name a script sets reaches
-   * the same attribute as one written in the markup.
+   * Whether the element's attribute list holds this node now. A node the element gave up is not
+   * in it, and neither is one of the slots whose value the element cleared: `el.id = ""` leaves no
+   * id attribute behind, the way the runtime has always had it.
+   */
+  private attrCarried(a: Attr): boolean {
+    if (a.ownerElement !== this) return false;
+    if (a.namespaceURI !== null) return true;
+    if (a.localName === "id" || a.localName === "class" || a.localName === "hidden" || a.localName === "style") {
+      return this.slotHolds(a.localName);
+    }
+    return true;
+  }
+
+  /** Whether the slot of id, class, hidden or style holds an attribute for the element. */
+  private slotHolds(name: string): boolean {
+    if (name === "id") return this.idValue !== "";
+    if (name === "class") return this.classList.value !== "";
+    if (name === "hidden") return this.hiddenFlag;
+    if (name === "style") return this.styleDecl !== null && this.styleDecl.present;
+    return false;
+  }
+
+  /** Whether the element is in the HTML namespace of an HTML document, where names are lowercase. */
+  private htmlInHtmlDocument(): boolean {
+    if (this.namespaceURI !== "http://www.w3.org/1999/xhtml") return false;
+    const doc = this.ownerDocument;
+    return doc === null || doc.contentType === "text/html";
+  }
+
+  /**
+   * The names the map's named properties answer to: the qualified names of the attributes, each
+   * once, and only all-lowercase ones for an HTML element in an HTML document (DOM Standard
+   * §4.9.1, "supported property names").
+   */
+  attributeNamedNames(): string[] {
+    const lower = this.htmlInHtmlDocument();
+    const out: string[] = [];
+    for (const a of this.attrList) {
+      if (!this.attrCarried(a)) continue;
+      const name = a.name;
+      if (lower && /[A-Z]/.test(name)) continue;
+      if (out.indexOf(name) < 0) out.push(name);
+    }
+    return out;
+  }
+
+  /** The attribute a named property of `attributes` answers with, or null for no such property. */
+  attributeNamedItem(key: string): Attr | null {
+    for (const name of this.attributeNamedNames()) {
+      if (name !== key) continue;
+      for (const a of this.attrList) {
+        if (this.attrCarried(a) && a.name === key) return a;
+      }
+    }
+    return null;
+  }
+
+  /** The map's own property keys: the indices, then the named properties. */
+  attributeOwnKeys(): string[] {
+    const out: string[] = [];
+    const n = this.attributeCount();
+    for (let i = 0; i < n; i++) out.push(String(i));
+    for (const name of this.attributeNamedNames()) out.push(name);
+    return out;
+  }
+
+  /** Records an attribute that is set through a slot of its own (the id, say), now that it is. */
+  recordSlotAttribute(name: string): void {
+    for (const a of this.attrList) {
+      if (a.ownerElement === this && a.namespaceURI === null && a.localName === name) return;
+    }
+    // An empty slot holds no attribute: `el.id = ""` leaves none behind to list.
+    if (!this.slotHolds(name)) return;
+    this.attrList.push(new Attr(name, "", this));
+  }
+
+  /** Takes another element's attribute list, for the copies an upgrade makes. */
+  copyAttributeOrder(from: Element): void {
+    for (const a of from.attrList) this.appendCopiedAttribute(a);
+  }
+
+  /**
+   * The name an attribute is looked up by in setAttribute, getAttribute, removeAttribute and
+   * toggleAttribute: HTML and SVG elements read and write attribute names case-insensitively,
+   * while XML elements of another namespace keep the case they were given. SVG's attribute names
+   * are case-sensitive, but the build's HTML parser lowercases every name it reads, and the SVG
+   * paint reads them back that way, so a name a script sets reaches the same attribute as one
+   * written in the markup.
    */
   private attrKey(name: any): string {
     const text = String(name);
@@ -5454,51 +5744,202 @@ export class Element extends Node {
     return ns === "http://www.w3.org/1999/xhtml" || ns === "http://www.w3.org/2000/svg" ? text.toLowerCase() : text;
   }
 
-  getAttribute(name: string): string | null {
-    const key = this.attrKey(name);
-    const own = this.nullNamespaceAttribute(key);
-    if (own !== null) return own;
-    // A namespaced attribute is reachable by its qualified name too, as a browser has it.
-    const namespaced = this.nsAttributeNamed(key);
-    return namespaced === null ? null : namespaced.value;
+  /**
+   * The first attribute in the element's attribute list whose qualified name is this one, whatever
+   * its namespace, as setAttribute, getAttribute and removeAttribute find it (DOM Standard §4.9,
+   * "get an attribute by name"). `carriedOnly` is false for a write that changes the attribute in
+   * place: the id, class, hidden and style slots keep a node whose slot is empty off the list, and
+   * that node is still the attribute for its name, so setting the name again changes it there
+   * instead of appending a second one.
+   */
+  private attributeByName(qname: string, carriedOnly: boolean = true): Attr | null {
+    for (const a of this.attrList) {
+      if (a.ownerElement === this && a.name === qname && (!carriedOnly || this.attrCarried(a))) return a;
+    }
+    return null;
   }
 
-  /** The value of the attribute with this name and no namespace, if the element has one. */
-  private nullNamespaceAttribute(key: string): string | null {
-    // id and class have no separate presence bit: an empty one counts as absent, so that
-    // [id] and [class] only match elements that actually carry one.
-    if (key === "id") return this.idValue === "" ? null : this.idValue;
-    if (key === "class") {
-      const v = this.classList.value;
-      return v === "" ? null : v;
+  /**
+   * The attribute with this namespace and local name, whatever its prefix (DOM Standard §4.9,
+   * "get an attribute by namespace and local name"). An empty namespace means no namespace, and a
+   * null-namespace lookup keeps the case it was given, unlike getAttribute. `carriedOnly` is
+   * false where attributeByName's is, for setting an attribute in place.
+   */
+  private attributeByNS(namespace: any, localName: string, carriedOnly: boolean = true): Attr | null {
+    const ns = namespace === null || namespace === undefined || namespace === "" ? null : String(namespace);
+    if (ns === null) {
+      for (const a of this.attrList) {
+        if (a.ownerElement !== this || a.namespaceURI !== null || a.localName !== localName) continue;
+        if (!carriedOnly || this.attrCarried(a)) return a;
+      }
+      return null;
     }
-    if (key === "hidden") return this.hiddenFlag ? "" : null;
-    if (key === "style") return this.styleDecl !== null && this.styleDecl.present ? this.styleDecl.cssText : null;
-    const v = this.attrMap.get(key);
-    return v === undefined ? null : v;
+    if (this.nsAttrs !== null) {
+      const found = this.nsAttrs.get(this.nsKey(ns, localName));
+      if (found !== undefined) return found;
+    }
+    return null;
   }
-  /** A renderer passes the property it was given, so a boolean like `disabled: true` arrives
-   *  as a boolean; the DOM stringifies it, as a browser does. */
-  /** The attribute node for a name, or null: a snapshot of the value the element holds. */
+
+  /** The value an attribute node holds: a slot's storage for the four slot attributes, else the
+   *  value the node itself holds. */
+  attributeValue(a: Attr): string {
+    if (a.namespaceURI === null) {
+      const local = a.localName;
+      if (local === "id") return this.idValue;
+      if (local === "class") return this.classList.value;
+      if (local === "hidden") return "";
+      if (local === "style") return this.styleDecl !== null && this.styleDecl.present ? this.styleDecl.cssText : "";
+    }
+    return a.held;
+  }
+
+  /**
+   * Changes the value of an attribute the element carries, reporting it the way every attribute
+   * write is reported: setAttribute, a NamedNodeMap's setNamedItem and `attr.value = …` all land
+   * here (DOM Standard §4.9, "change an attribute").
+   */
+  changeAttributeValue(a: Attr, text: string, previous?: string | null): void {
+    // A node that is joining the list has no old value: null, as "handle attribute changes" is
+    // given a null oldValue for an attribute that appears.
+    const old = previous === undefined ? this.attributeValue(a) : previous;
+    this.hintStale = true;
+    if (a.namespaceURI === null) {
+      const local = a.localName;
+      // id, class, hidden and style keep their value in a slot of the element; the setters below
+      // report the change and do the work the rest of the runtime expects of it.
+      if (local === "id") { this.id = text; return; }
+      if (local === "class") { this.className = text; return; }
+      if (local === "hidden") { this.hidden = true; return; }
+      if (local === "style") {
+        // A style change is an attribute change too, and style is kept off attrMap, so it reports
+        // itself here rather than through noteAttribute().
+        noteOtherIdentityChange(this);
+        this.setStyleText(text);
+        notifyAttribute(this, "style", old);
+        return;
+      }
+    }
+    if (old === text) return;
+    a.held = text;
+    noteAttribute(this, a.name, old);
+    noteOtherIdentityChange(this);
+    if (this.isConnected) invalidateStyleOf(this);
+    noteSheetAttr(this, a.name, text);
+    if (a.name === "for") refreshAllLabels();
+    if (a.name === "focusgroup") this.syncFocusGroup();
+    // Autofocus is the page's: a candidate in a document of its own — one DOMParser or
+    // createHTMLDocument made — is never the active document, so it is not queued.
+    if (a.name === "autofocus" && this.isConnected && this.ownerDocument === document) queueAutofocus(this);
+  }
+
+  /**
+   * Adds an attribute node with its value, and reports it as a new attribute: the change's old
+   * value is null, as "handle attribute changes" is given a null oldValue when an attribute
+   * appears (§4.9).
+   */
+  private addAttributeNode(a: Attr, text: string): void {
+    a.held = text;
+    this.appendAttrNode(a);
+    this.changeAttributeValue(a, text, null);
+  }
+
+  /** Puts an attribute node at the end of the element's attribute list (DOM Standard §4.9). */
+  private appendAttrNode(a: Attr): Attr {
+    a.ownerElement = this;
+    this.attrList.push(a);
+    if (a.namespaceURI === null) {
+      const local = a.localName;
+      // The four slots keep their value where the rest of the runtime reads it, so they are not
+      // indexed here: attributeByName and attributeAt find them in the list itself.
+      if (local !== "id" && local !== "class" && local !== "hidden" && local !== "style") this.attrMap.set(a.name, a);
+      return a;
+    }
+    if (this.nsAttrs === null) this.nsAttrs = new Map();
+    this.nsAttrs.set(this.nsKey(a.namespaceURI, a.localName), a);
+    return a;
+  }
+
+  /** Copies one of another element's attributes onto this one, at the end of the list. */
+  private appendCopiedAttribute(from: Attr): void {
+    // Copied without a report: cloning an element reports no attribute changes.
+    this.appendAttrNode(new Attr(from.name, from.held, null, from.namespaceURI, from.prefix, from.localName));
+  }
+
+  /**
+   * Drops an attribute node from the element's attribute list, leaving it detached. The node keeps
+   * the value it had on the element: an id, class or style attribute reads its value from the
+   * element's slot, which the caller clears once the node is off the list.
+   */
+  private detachAttrNode(a: Attr): void {
+    a.held = this.attributeValue(a);
+    const at = this.attrList.indexOf(a);
+    if (at >= 0) this.attrList.splice(at, 1);
+    if (a.namespaceURI === null) {
+      if (this.attrMap.get(a.name) === a) this.attrMap.delete(a.name);
+    } else if (this.nsAttrs !== null) {
+      const key = this.nsKey(a.namespaceURI, a.localName);
+      if (this.nsAttrs.get(key) === a) this.nsAttrs.delete(key);
+    }
+    a.ownerElement = null;
+  }
+
+  /** Removes one attribute node, reporting the removal (DOM Standard §4.9, "remove an attribute"). */
+  private removeAttrNode(a: Attr): void {
+    const old = this.attributeValue(a);
+    this.hintStale = true;
+    if (a.namespaceURI === null) {
+      const local = a.localName;
+      this.detachAttrNode(a);
+      if (local === "id") { this.id = ""; return; }
+      if (local === "class") { this.className = ""; return; }
+      if (local === "hidden") { this.hidden = false; return; }
+      if (local === "style") {
+        if (this.styleDecl !== null) {
+          noteOtherIdentityChange(this);
+          this.styleDecl.clear();
+          notifyAttribute(this, "style", old);
+        }
+        return;
+      }
+    } else {
+      this.detachAttrNode(a);
+    }
+    noteAttribute(this, a.name, old);
+    noteOtherIdentityChange(this);
+    if (this.isConnected) invalidateStyleOf(this);
+    noteSheetAttr(this, a.name, null);
+    if (a.name === "focusgroup") this.syncFocusGroup();
+  }
+
+  getAttribute(name: string): string | null {
+    const a = this.attributeByName(this.attrKey(name));
+    return a === null ? null : this.attributeValue(a);
+  }
+
+  /** The attribute node for a name, or null: the very node the element's attribute list holds. */
   getAttributeNode(name: string): Attr | null {
-    const key = this.attrKey(name);
-    const namespaced = this.nsAttributeNamed(key);
-    if (namespaced !== null) return namespaced;
-    const v = this.getAttribute(key);
-    return v === null ? null : new Attr(key, v, this);
+    return this.attributeByName(this.attrKey(name));
   }
-  /** Attaches an attribute node (one createAttribute made); returns the node it replaced. */
+
+  /**
+   * Attaches an attribute node: the node itself joins the element's attribute list, replacing the
+   * attribute with the same namespace and local name in place if there is one (DOM Standard §4.9,
+   * "set an attribute").
+   */
   setAttributeNode(attr: Attr): Attr | null {
-    const old = this.getAttributeNode(attr.name);
-    if (attr.namespaceURI !== null) this.setAttributeNS(attr.namespaceURI, attr.name, attr.value);
-    else this.setAttribute(attr.name, attr.value);
-    return old;
+    return this.setAttributeNodeGiven(attr);
   }
+
   /** Takes an attribute node off the element; returns the node it held. */
   removeAttributeNode(attr: Attr): Attr {
-    this.removeAttribute(attr.name);
+    if (this.attrList.indexOf(attr) < 0) {
+      throw new Error("NotFoundError: Failed to execute 'removeAttributeNode' on 'Element': The node provided is owned by another element.");
+    }
+    this.removeAttrNode(attr);
     return attr;
   }
+
   /** Reads the focusgroup attribute into the token list after a script changed the attribute. */
   syncFocusGroup(): void {
     const list = this.focusGroup as FocusGroupTokenList;
@@ -5506,181 +5947,180 @@ export class Element extends Node {
   }
 
   setAttribute(name: string, value: any): void {
-    const key = this.attrKey(name);
-    if (key === "") {
-      throw new Error("InvalidCharacterError: Failed to execute 'setAttribute' on 'Element': The name is empty.");
+    const qname = this.attrKey(name);
+    if (!validAttributeLocalName(qname)) {
+      throw new Error("InvalidCharacterError: Failed to execute 'setAttribute' on 'Element': '" + qname + "' is not a valid attribute name.");
     }
     const text = value === null || value === undefined ? "" : typeof value === "string" ? value : String(value);
     // Any attribute can be one a presentation hint reads (an SVG fill, a source of geometry
     // the painter draws), so the declarations the attributes stand for are read again.
     this.hintStale = true;
-    this.noteAttrOrder(key);
-    if (key === "id") this.id = text;
-    else if (key === "class") this.className = text;
-    else if (key === "hidden") this.hidden = true;
-    else if (key === "style") {
-      // A style change is an attribute change too, and style is kept off attrMap, so it reports
-      // itself here rather than through noteAttribute().
-      const old = this.getAttribute("style");
-      noteOtherIdentityChange(this);
-      this.setStyleText(text);
-      notifyAttribute(this, "style", old);
+    // setAttribute changes the first attribute whose qualified name matches, whatever namespace
+    // that attribute is in; only when there is none does it append a null-namespace one.
+    const found = this.attributeByName(qname, false);
+    if (found !== null) {
+      this.changeAttributeValue(found, text);
+      return;
     }
-    else {
-      // Attribute selectors can depend on any attribute, so the style must be recomputed.
-      const old = this.attrMap.get(key);
-      if (old !== text) {
-        this.attrMap.set(key, text);
-        noteAttribute(this, key, old === undefined ? null : old);
-        noteOtherIdentityChange(this);
-        if (this.isConnected) invalidateStyleOf(this);
-        noteSheetAttr(this, key, text);
-        if (key === "for") refreshAllLabels();
-        if (key === "focusgroup") this.syncFocusGroup();
-        // Autofocus is the page's: a candidate in a document of its own — one DOMParser or
-        // createHTMLDocument made — is never the active document, so it is not queued.
-        if (key === "autofocus" && this.isConnected && this.ownerDocument === document) queueAutofocus(this);
-      }
-    }
+    this.addAttributeNode(new Attr(qname, "", null), text);
   }
+
   removeAttribute(name: string): void {
-    const key = this.attrKey(name);
-    this.hintStale = true;
-    const at = this.attrOrder.indexOf(key);
-    if (at >= 0) this.attrOrder.splice(at, 1);
-    if (key === "id") this.id = "";
-    else if (key === "hidden") this.hidden = false;
-    else if (key === "class") this.className = "";
-    else if (key === "style") {
-      if (this.styleDecl !== null) {
-        const old = this.getAttribute("style");
-        noteOtherIdentityChange(this);
-        this.styleDecl.clear();
-        notifyAttribute(this, "style", old);
-      }
-    } else {
-      const old = this.attrMap.get(key);
-      if (this.attrMap.delete(key)) {
-        noteAttribute(this, key, old === undefined ? null : old);
-        noteOtherIdentityChange(this);
-        if (this.isConnected) invalidateStyleOf(this);
-        noteSheetAttr(this, key, null);
-        if (key === "focusgroup") this.syncFocusGroup();
-      }
-      const namespaced = this.nsAttributeNamed(key);
-      if (namespaced !== null && this.nsAttrs !== null) {
-        this.nsAttrs.delete(this.nsKey(namespaced.namespaceURI === null ? "" : namespaced.namespaceURI, namespaced.localName));
-        noteAttribute(this, namespaced.name, namespaced.value);
-        noteOtherIdentityChange(this);
-      }
-    }
+    const found = this.attributeByName(this.attrKey(name));
+    if (found !== null) this.removeAttrNode(found);
   }
+
   hasAttribute(name: string): boolean {
-    return this.getAttribute(this.attrKey(name)) !== null;
+    return this.attributeByName(this.attrKey(name)) !== null;
   }
 
   // --- Namespaced attributes ----------------------------------------------
   //
-  // An attribute set with a namespace keeps its qualified name in the ordinary store (so
-  // getAttribute and the selectors see it) and its namespace, prefix and local name in a map
-  // keyed by namespace and local name. Attributes set without one are the null-namespace ones.
+  // A qualified name is split into prefix and local name; an attribute is looked up by namespace
+  // and local name, so two prefixes of one namespace name the same attribute, which keeps the
+  // prefix it was created with.
 
   private nsKey(ns: string, local: string): string {
     return ns + "|" + local;
   }
 
-  setAttributeNS(namespace: string | null, qualifiedName: any, value: any): void {
-    const qname = String(qualifiedName);
-    if (qname === "") throw new Error("InvalidCharacterError: Failed to execute 'setAttributeNS' on 'Element': The name is empty.");
+  setAttributeNS(namespace: any, qualifiedName: any, value: any): void {
     const text = value === null || value === undefined ? "" : String(value);
-    // A null namespace is setAttribute's own table; a namespaced attribute lives beside it, so
-    // getAttributeNS and the `attributes` list keep the namespace, prefix and local name.
-    if (namespace === null || namespace === "") {
-      this.setAttribute(qname, text);
-      return;
-    }
-    const colon = qname.indexOf(":");
-    const prefix = colon > 0 ? qname.slice(0, colon) : null;
-    const local = colon > 0 ? qname.slice(colon + 1) : qname;
-    if (this.nsAttrs === null) this.nsAttrs = new Map();
-    const key = this.nsKey(namespace, local);
-    const old = this.nsAttrs.get(key);
-    if (this.attrOrder.indexOf(qname) < 0) this.attrOrder.push(qname);
-    this.nsAttrs.set(key, new Attr(qname, text, this, namespace, prefix, local));
+    const parts = attributeNameParts("setAttributeNS", namespace, String(qualifiedName));
+    const ns = parts.namespace;
+    const prefix = parts.prefix;
+    const local = parts.localName;
     this.hintStale = true;
-    noteAttribute(this, qname, old === undefined ? null : old.value);
-    noteOtherIdentityChange(this);
-  }
-
-  /** The namespaced attribute whose qualified name matches `key`, or null. */
-  private nsAttributeNamed(key: string): Attr | null {
-    if (this.nsAttrs === null) return null;
-    for (const attr of this.nsAttrs.values()) {
-      if (this.attrKey(attr.name) === key) return attr;
-    }
-    return null;
-  }
-
-  getAttributeNS(namespace: string | null, localName: any): string | null {
-    const local = String(localName);
-    const ns = namespace === null ? "" : namespace;
-    if (ns !== "") {
-      const a = this.nsAttrs === null ? undefined : this.nsAttrs.get(this.nsKey(ns, local));
-      return a === undefined ? null : a.value;
-    }
-    // A null-namespace name is matched exactly, unlike getAttribute's HTML lowercasing, and a
-    // namespaced attribute with the same local name doesn't answer for it.
-    if (this.attrKey(local) !== local) return null;
-    return this.nullNamespaceAttribute(local);
-  }
-
-  hasAttributeNS(namespace: string | null, localName: any): boolean {
-    return this.getAttributeNS(namespace, localName) !== null;
-  }
-
-  removeAttributeNS(namespace: string | null, localName: any): void {
-    const local = String(localName);
-    const ns = namespace === null ? "" : namespace;
-    if (ns === "") {
-      this.removeAttribute(local);
+    // "Set an attribute value": the attribute with this namespace and local name changes value,
+    // keeping the prefix it was created with, or a new one is appended.
+    const found = this.attributeByNS(ns, local, false);
+    if (found !== null) {
+      this.changeAttributeValue(found, text);
       return;
     }
-    if (this.nsAttrs === null) return;
-    const key = this.nsKey(ns, local);
-    const a = this.nsAttrs.get(key);
-    if (a === undefined) return;
-    const at = this.attrOrder.indexOf(a.name);
-    if (at >= 0) this.attrOrder.splice(at, 1);
-    this.nsAttrs.delete(key);
-    this.removeAttribute(a.name);
+    this.addAttributeNode(new Attr(prefix === null ? local : prefix + ":" + local, "", null, ns, prefix, local), text);
   }
 
-  getAttributeNodeNS(namespace: string | null, localName: any): Attr | null {
-    const local = String(localName);
-    const ns = namespace === null ? "" : namespace;
-    if (ns !== "") {
-      const a = this.nsAttrs === null ? undefined : this.nsAttrs.get(this.nsKey(ns, local));
-      return a === undefined ? null : a;
-    }
-    const v = this.getAttributeNS(null, local);
-    return v === null ? null : new Attr(local, v, this);
+  getAttributeNS(namespace: any, localName: any): string | null {
+    const a = this.attributeByNS(namespace, String(localName));
+    return a === null ? null : this.attributeValue(a);
   }
 
+  hasAttributeNS(namespace: any, localName: any): boolean {
+    return this.attributeByNS(namespace, String(localName)) !== null;
+  }
+
+  /** Removes the attribute with this namespace and local name, and no other (DOM Standard §4.9). */
+  removeAttributeNS(namespace: any, localName: any): void {
+    const found = this.attributeByNS(namespace, String(localName));
+    if (found !== null) this.removeAttrNode(found);
+  }
+
+  getAttributeNodeNS(namespace: any, localName: any): Attr | null {
+    return this.attributeByNS(namespace, String(localName));
+  }
+
+  /**
+   * Attaches an attribute node by its namespace and local name: the node replaces the attribute
+   * with the same namespace and local name where that attribute sits in the list, so the order of
+   * name lookups is the one the replaced attribute had (DOM Standard §4.9, "set an attribute").
+   */
   setAttributeNodeNS(attr: Attr): Attr | null {
-    const old = this.getAttributeNodeNS(attr.namespaceURI, attr.localName);
-    this.setAttributeNS(attr.namespaceURI, attr.name, attr.value);
+    return this.setAttributeNodeGiven(attr);
+  }
+
+  /** "Set an attribute" for both setAttributeNode and setAttributeNodeNS (DOM Standard §4.9). */
+  private setAttributeNodeGiven(attr: Attr): Attr | null {
+    const owner = attr.ownerElement;
+    if (owner !== null && owner !== this) {
+      throw new Error("InUseAttributeError: Failed to execute 'setAttributeNode' on 'Element': The node provided is already an attribute of another Element.");
+    }
+    const ns = attr.namespaceURI === null || attr.namespaceURI === "" ? null : attr.namespaceURI;
+    const old = this.attributeByNS(ns, attr.localName, false);
+    if (old === attr) return attr;
+    this.hintStale = true;
+    if (old === null) {
+      this.appendAttrNode(attr);
+      noteAttribute(this, attr.name, null);
+      noteOtherIdentityChange(this);
+      if (this.isConnected) invalidateStyleOf(this);
+      this.adoptSlotValue(attr);
+      return null;
+    }
+    // The replacement sits where the old attribute sat, and takes over its place in the indexes.
+    const at = this.attrList.indexOf(old);
+    const oldValue = this.attributeValue(old);
+    if (old.namespaceURI === null) {
+      if (this.attrMap.get(old.name) === old) this.attrMap.delete(old.name);
+    } else if (this.nsAttrs !== null) {
+      const key = this.nsKey(old.namespaceURI, old.localName);
+      if (this.nsAttrs.get(key) === old) this.nsAttrs.delete(key);
+    }
+    old.held = oldValue;
+    old.ownerElement = null;
+    attr.ownerElement = this;
+    if (at >= 0) this.attrList[at] = attr;
+    else this.attrList.push(attr);
+    if (attr.namespaceURI === null) {
+      const local = attr.localName;
+      if (local !== "id" && local !== "class" && local !== "hidden" && local !== "style") this.attrMap.set(attr.name, attr);
+    } else {
+      if (this.nsAttrs === null) this.nsAttrs = new Map();
+      this.nsAttrs.set(this.nsKey(attr.namespaceURI, attr.localName), attr);
+    }
+    noteAttribute(this, attr.name, oldValue);
+    noteOtherIdentityChange(this);
+    if (this.isConnected) invalidateStyleOf(this);
+    noteSheetAttr(this, old.name, null);
+    noteSheetAttr(this, attr.name, attr.held);
+    this.adoptSlotValue(attr);
     return old;
   }
+
+  /** Moves an attached node's value into the slot an id, class, style or hidden attribute uses. */
+  private adoptSlotValue(a: Attr): void {
+    if (a.namespaceURI !== null) return;
+    const local = a.localName;
+    if (local !== "id" && local !== "class" && local !== "hidden" && local !== "style") return;
+    const text = a.held;
+    a.held = "";
+    this.changeAttributeValue(a, text);
+  }
+
   toggleAttribute(name: string, force?: boolean): boolean {
-    const key = this.attrKey(name);
-    if (key === "") {
-      throw new Error("InvalidCharacterError: Failed to execute 'toggleAttribute' on 'Element': The name is empty.");
+    const qname = this.attrKey(name);
+    if (!validAttributeLocalName(qname)) {
+      throw new Error("InvalidCharacterError: Failed to execute 'toggleAttribute' on 'Element': '" + qname + "' is not a valid attribute name.");
     }
-    const has = this.hasAttribute(key);
-    const want = force === undefined ? !has : force;
-    if (want && !has) this.setAttribute(key, "");
-    else if (!want && has) this.removeAttribute(key);
-    return want;
+    const found = this.attributeByName(qname, false);
+    if (found === null) {
+      if (force !== undefined && force !== null && !force) return false;
+      this.addAttributeNode(new Attr(qname, "", null), "");
+      return true;
+    }
+    if (force !== undefined && force !== null && force) return true;
+    this.removeAttrNode(found);
+    return false;
+  }
+
+  /** removeNamedItem: the attribute with this qualified name, which must exist. */
+  removeNamedItem(name: string): Attr {
+    const found = this.attributeByName(this.attrKey(name));
+    if (found === null) {
+      throw new Error("NotFoundError: Failed to execute 'removeNamedItem' on 'NamedNodeMap': No item with name '" + name + "' was found.");
+    }
+    this.removeAttrNode(found);
+    return found;
+  }
+
+  /** removeNamedItemNS: the attribute with this namespace and local name, which must exist. */
+  removeNamedItemNS(namespace: any, localName: any): Attr {
+    const found = this.attributeByNS(namespace, String(localName));
+    if (found === null) {
+      throw new Error("NotFoundError: Failed to execute 'removeNamedItemNS' on 'NamedNodeMap': No item with name '" + String(localName) + "' was found.");
+    }
+    this.removeAttrNode(found);
+    return found;
   }
 
   // --- Markup --------------------------------------------------------------
@@ -6303,6 +6743,9 @@ export class Element extends Node {
     if (this.hiddenFlag === value) return;
     const old = this.hiddenFlag ? "" : null;
     this.hiddenFlag = value;
+    // A hidden element carries the hidden attribute: it is in the attribute list, first when the
+    // class sets it before anything else, as it would be had the parser set it.
+    if (value) this.recordSlotAttribute("hidden");
     noteAttribute(this, "hidden", old);
     // The used display is part of the style this element was given, so a pass has to read it
     // again: without one the box keeps the display it had, and so does getComputedStyle.
@@ -6316,7 +6759,7 @@ export class Element extends Node {
    * inside an inert subtree is inert too (see inertRoot()).
    */
   get inert(): boolean {
-    return this.attrMap.has("inert");
+    return this.hasAttribute("inert");
   }
   set inert(value: boolean) {
     setAttributeFlag(this, "inert", value);
@@ -6338,8 +6781,8 @@ export class Element extends Node {
    * element isn't a popover. A value that names neither is "manual", as a browser maps it.
    */
   get popover(): string | null {
-    const v = this.attrMap.get("popover");
-    if (v === undefined) return null;
+    const v = this.getAttribute("popover");
+    if (v === null) return null;
     const word = v.trim().toLowerCase();
     return word === "" || word === "auto" ? "auto" : "manual";
   }
@@ -6922,8 +7365,8 @@ export class HTMLImageElement extends HTMLElement {
 
   /** The width attribute, or the intrinsic width when it has none: what renderers upload with. */
   get width(): number {
-    const attr = this.attrMap.get("width");
-    if (attr !== undefined && attr !== "") {
+    const attr = this.getAttribute("width");
+    if (attr !== null && attr !== "") {
       const n = Number(attr);
       if (n === n) return n;
     }
@@ -6933,8 +7376,8 @@ export class HTMLImageElement extends HTMLElement {
     this.setAttribute("width", String(Math.max(0, Math.floor(value))));
   }
   get height(): number {
-    const attr = this.attrMap.get("height");
-    if (attr !== undefined && attr !== "") {
+    const attr = this.getAttribute("height");
+    if (attr !== null && attr !== "") {
       const n = Number(attr);
       if (n === n) return n;
     }
@@ -11260,14 +11703,7 @@ function upgradeOne(el: Element, ctor: CustomElementConstructor): Element | null
   made.tagName = el.tagName;
   made.namespaceURI = el.namespaceURI;
   // The element being replaced is the truth about its attributes, style and content, in the order
-  // it got them: the slot copies below and the order `attributes` lists them in.
-  for (const [name, value] of el.attrMap) made.attrMap.set(name, value);
-  if (el.nsAttrs !== null) {
-    made.nsAttrs = new Map();
-    for (const [key, attr] of el.nsAttrs) {
-      made.nsAttrs.set(key, new Attr(attr.name, attr.value, made, attr.namespaceURI, attr.prefix, attr.localName));
-    }
-  }
+  // it got them: the copies below take its attribute list over in that order, then the slots.
   made.copyAttributeOrder(el);
   made.id = el.id;
   made.classList.setValue(el.classList.value);
@@ -11297,7 +11733,7 @@ function upgradeOne(el: Element, ctor: CustomElementConstructor): Element | null
   }
   noteHooks(made, ctor);
   // A browser reports each attribute the element already has to the class that takes it over.
-  for (const attr of made.attributes) notifyAttribute(made, attr.name, null);
+  for (const name of made.attributeNames()) notifyAttribute(made, name, null);
   return made;
 }
 
@@ -11632,8 +12068,8 @@ function textDataMovesStyle(parent: Node): boolean {
     // `dir=auto` (and a <bdi>) takes its direction from the text below it, and :dir() sees that.
     if (a.nodeType === 1) {
       const el = a as Element;
-      const dir = el.attrMap.get("dir");
-      if ((dir !== undefined && dir.trim().toLowerCase() === "auto") || el.localName === "bdi") return true;
+      const dir = el.getAttribute("dir");
+      if ((dir !== null && dir.trim().toLowerCase() === "auto") || el.localName === "bdi") return true;
     }
   }
   return false;
@@ -11652,12 +12088,12 @@ export function langOf(el: Node | null): string {
   while (n !== null) {
     if (n instanceof Element) {
       // An empty lang attribute says the language is unknown, and it overrides an ancestor's.
-      const v = n.attrMap.get("lang");
-      if (v !== undefined) { val = v; break; }
+      const v = n.getAttribute("lang");
+      if (v !== null) { val = v; break; }
       // xml:lang names the language only in an XML document; in HTML it is an unknown attribute.
       if (document.xmlDocument) {
-        const x = n.attrMap.get("xml:lang");
-        if (x !== undefined) { val = x; break; }
+        const x = n.getAttribute("xml:lang");
+        if (x !== null) { val = x; break; }
       }
       // A slotted element's parent in the flat tree is the slot it was assigned to.
       if (shadowTrees > 0 && n.assignedSlot !== null) { n = n.assignedSlot; continue; }
@@ -16892,7 +17328,10 @@ export class Document extends Node {
     return a;
   }
   createAttributeNS(namespace: string | null, name: string): Attr {
-    const a = this.createAttribute(String(name).split(":").pop() as string);
+    const qname = String(name);
+    const parts = attributeNameParts("createAttributeNS", namespace, qname);
+    const a = new Attr(qname, "", null, parts.namespace, parts.prefix, parts.localName);
+    a.ownerDoc = this;
     return a;
   }
 
@@ -17485,8 +17924,14 @@ function markupOf(node: Node, opts: GetHTMLOptions | null = null): string {
   const style = el.getAttribute("style");
   if (style !== null) s += " style=\"" + escapeAttr(style) + "\"";
   if (el.hidden) s += " hidden=\"\"";
-  for (const entry of el.attrMap) s += " " + entry[0] + "=\"" + escapeAttr(entry[1]) + "\"";
-  if (el.nsAttrs !== null) for (const attr of el.nsAttrs.values()) s += " " + attr.name + "=\"" + escapeAttr(attr.value) + "\"";
+  // The rest of the attributes follow in the order the element got them, namespaced ones too; the
+  // four slots were written above.
+  for (const attr of el.attrList) {
+    if (attr.ownerElement !== el) continue;
+    if (attr.namespaceURI === null && (attr.localName === "id" || attr.localName === "class" ||
+      attr.localName === "style" || attr.localName === "hidden")) continue;
+    s += " " + attr.name + "=\"" + escapeAttr(attr.value) + "\"";
+  }
   s += ">";
   if (VOID_ELEMENTS.has(tag)) return s;
   const shadow = serializedRoot(el, opts);
@@ -18243,7 +18688,12 @@ function xmlAttrPairs(attrs: string): string[][] | null {
  * implied namespace (xlink:, xml:, xmlns) take that namespace, as the HTML parser's adjust
  * foreign attributes step does; on an HTML element every name is a null-namespace attribute.
  */
-function setParsedAttribute(el: Element, name: string, value: string): void {
+/**
+ * Sets one attribute the HTML parser read, on an element of any namespace: the parser knows the
+ * names the SVG, MathML and XMLNS namespaces claim, so a parsed `xlink:href` on an SVG element is
+ * the namespaced attribute the parsing rules make it, with its prefix.
+ */
+export function setParsedAttribute(el: Element, name: string, value: string): void {
   const ns = el.namespaceURI;
   if (ns === "http://www.w3.org/2000/svg" || ns === "http://www.w3.org/1998/Math/MathML") {
     if (name.startsWith("xlink:")) {
