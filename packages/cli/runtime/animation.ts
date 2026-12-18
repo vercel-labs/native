@@ -1386,32 +1386,32 @@ const outV: number[] = [];
 const outU: number[] = [];
 const outIndex = new Int32Array(P.PROP_COUNT);
 const outSeen = new Int32Array(P.PROP_COUNT);
-let outStamp = 0;
-let outCount = 0;
+const outState = { stamp: 0, count: 0 };
 
 function outBegin(): void {
-  outStamp++;
-  if (outStamp === 0x7fffffff) {
+  outState.stamp++;
+  if (outState.stamp === 0x7fffffff) {
     outSeen.fill(0);
-    outStamp = 1;
+    outState.stamp = 1;
   }
-  outCount = 0;
+  outState.count = 0;
 }
 
 /** Files a value: a later one for the same property replaces the earlier, as the cascade of runs does. */
 function addValue(p: number, v: number, u: number): void {
-  if (outSeen[p] === outStamp) {
+  if (outSeen[p] === outState.stamp) {
     const i = outIndex[p];
     outV[i] = v;
     outU[i] = u;
     return;
   }
-  outSeen[p] = outStamp;
-  outIndex[p] = outCount;
-  outP[outCount] = p;
-  outV[outCount] = v;
-  outU[outCount] = u;
-  outCount++;
+  const i = outState.count;
+  outSeen[p] = outState.stamp;
+  outIndex[p] = i;
+  outP[i] = p;
+  outV[i] = v;
+  outU[i] = u;
+  outState.count = i + 1;
 }
 
 /** The direction-adjusted progress of one iteration. */
@@ -1878,12 +1878,14 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
     }
     if (P.INHERITED.indexOf(p) >= 0) inherited = true;
   };
-  for (let i = 0; i < outCount; i++) {
+  const count = outState.count;
+  const stamp = outState.stamp;
+  for (let i = 0; i < count; i++) {
     const p = outP[i];
     if (el.sv[p] !== outV[i] || el.su[p] !== outU[i]) moved(p);
   }
   for (const p of st.props) {
-    if (outSeen[p] === outStamp) continue;
+    if (outSeen[p] === stamp) continue;
     if (el.sv[p] !== st.base[p] || el.su[p] !== st.baseU[p]) {
       el.sv[p] = st.base[p];
       el.su[p] = st.baseU[p];
@@ -1893,7 +1895,7 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
   st.props.length = 0;
   // An animated value can be a font setting, so the node's remembered run goes with it.
   el.featValid = false;
-  for (let i = 0; i < outCount; i++) {
+  for (let i = 0; i < count; i++) {
     const p = outP[i];
     el.sv[p] = outV[i];
     el.su[p] = outU[i];
