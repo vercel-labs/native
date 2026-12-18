@@ -10,7 +10,7 @@ import { svgViewBox } from "../svg.ts";
 import { cqUnitPx, exprLength, isFlexContainer, isGridContainer, isLanesContainer, isRtl, isVerticalText, usedWritingMode } from "../style.ts";
 import { viewport } from "../viewport.ts";
 import { isQuirks, quirkHeight } from "../quirk.ts";
-import { evalExpr } from "../../shared/css/length-exprs.ts";
+import { evalExpr, exprHasPercent } from "../../shared/css/length-exprs.ts";
 import { clipMarginRows } from "../../shared/css/properties/box.ts";
 import { contentMaxWidth, contentMinWidth, fontMetrics, textWidth } from "./text.ts";
 
@@ -126,6 +126,13 @@ export function lenPhys(el: Node, p: number, base: number): number {
   if (u === P.U_CH) return v * textWidth(el, "0");
   if (u === P.U_EXPR) return exprLength(el, v, base, el.sv[P.P_FONT_SIZE]);
   return NaN;
+}
+
+/** Whether a property's value needs a percentage base to resolve: a percentage, or a calc()
+ *  expression with a percentage anywhere in it, such as `calc(10px + 10%)` (CSS Values 10.1). */
+export function percentDependent(el: Node, p: number): boolean {
+  const u = el.su[p];
+  return u === P.U_PCT || (u === P.U_EXPR && exprHasPercent(el.sv[p]));
 }
 
 export function zeroIfNaN(n: number): number {
@@ -486,6 +493,29 @@ export function alignEdge(v: number): number {
   if (v === P.A_SELF_START || v === P.A_LEFT || v === P.A_FLEX_START) return P.A_START;
   if (v === P.A_SELF_END || v === P.A_RIGHT || v === P.A_FLEX_END) return P.A_END;
   return v;
+}
+
+/** A flex item's cross-axis alignment, with `normal` settling on `stretch` like flex's own default. */
+export function alignValue(parent: Node, child: Node): number {
+  const self = child.sv[P.P_ALIGN_SELF];
+  const mode = self === P.A_AUTO ? parent.sv[P.P_ALIGN_ITEMS] : self;
+  return mode === P.A_NORMAL ? P.A_STRETCH : mode;
+}
+
+/**
+ * Whether a flex item's cross size is the one its line gives it: `align-self` (or `align-items`)
+ * settles on `stretch`, the item's own cross size is auto, and neither cross-axis margin is auto,
+ * since auto margins take the line's free space instead of leaving the item to fill it (CSS
+ * Flexbox 8.1, 9.4 step 11, 9.8). A column's cross axis is the inline one — the item's width and
+ * its left and right margins — and a row's the block one, unless the item is written across the
+ * page and the axis it is asked about turns with it.
+ */
+export function stretchesAcrossLine(container: Node, c: Node, horizontal: boolean): boolean {
+  if (alignEdge(alignValue(container, c)) !== P.A_STRETCH) return false;
+  const size = horizontal ? P.P_WIDTH : P.P_HEIGHT;
+  const start = horizontal ? P.P_MARGIN_LEFT : P.P_MARGIN_TOP;
+  const end = horizontal ? P.P_MARGIN_RIGHT : P.P_MARGIN_BOTTOM;
+  return sizeUnit(c, size) === P.U_AUTO && sizeUnit(c, start) !== P.U_AUTO && sizeUnit(c, end) !== P.U_AUTO;
 }
 
 /** The packing a content-alignment value settles on: left and right are its start and end. */
