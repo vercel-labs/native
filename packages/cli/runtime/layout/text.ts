@@ -812,6 +812,16 @@ export function textWidth(el: Node, text: string): number {
 }
 
 /**
+ * The `ch` unit of an element's font: the advance of the "0" glyph on its own, which CSS Values 4
+ * §6.1.1 measures "in the absence of shaping". Letter and word spacing are added between
+ * characters as they are laid out, so they never enter a font-relative length: a `ch` taken from
+ * `textWidth` would grow with the tracking and move every threshold written in `ch`.
+ */
+export function chAdvance(el: Node): number {
+  return measure("0", el.sv[P.P_FONT_SIZE], fontKey(el));
+}
+
+/**
  * The text an element renders for `text`: `text-transform` changes how it is drawn and measured
  * without touching the DOM. `capitalize` uppercases the first letter of each word, which starts
  * after white space or punctuation (so "don't" keeps its apostrophe).

@@ -171,9 +171,13 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   the viewport units, or a `calc()`, `min()`, `max()` or `clamp()` of them), `@container` with a size query — `(width)`, `(height)`, `(inline-size)`, `(block-size)`,
   `(aspect-ratio)` and `(orientation: landscape/portrait)`, with `min-`/`max-` prefixes, the colon form, the `<`, `<=`, `>`, `>=` and `=` operators
   and the range form `400px < width < 800px`, and `and`, `or` and `not` combining them, and a top-level comma list standing for `or` — tested against the nearest ancestor
-  whose `container-type` measures the axis the query reads (`size` for both axes, `inline-size` only for the inline one), and a query that names
-  a container finds only one with that `container-name`; a query with no such ancestor doesn't apply, even under `not`. `container-type`,
-  `container-name` (a space-separated list) and the `container` shorthand (`<name> [ / <type> ]`) set that up; a container applies
+  whose `container-type` measures the axis the query reads (`size` for both axes, `inline-size` only for its own inline axis, which a vertical
+  writing mode turns upright, so `width` and `height` stay physical while `inline-size` and `block-size` follow the container's writing mode),
+  with a condition's value read against that container (px, its font's em, ex and ch, its line height for lh, the root's rem and rlh, the
+  viewport's vw, vh, vi and vb, the last two swapping in a vertical writing mode, its content box for the cq units, cqw and cqh
+  naming its width and height in either writing mode while cqi and cqb follow it, and a `calc()` of them),
+  and a query that names a container finds only one with that `container-name`; a query with no such ancestor doesn't apply, even under
+  `not`. `container-type`, `container-name` (a space-separated list) and the `container` shorthand (`<name> [ / <type> ]`) set that up; a container applies
   style containment and size containment (inline-size containment for `inline-size`, so its content sizes neither its intrinsic width nor,
   for `size`, its auto height), and answers `style(--x: value)` queries with its computed custom property. The `cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax`
   units measure the nearest container (its content box; the viewport when there is none, or for the block axis of an inline-size container),
