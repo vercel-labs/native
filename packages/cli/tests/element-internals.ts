@@ -31,7 +31,9 @@ class MyField extends HTMLElement {
     this.internals.setFormValue("42");
   }
 }
-customElements.define("my-field", MyField);
+// The definition's form-associated flag is what puts the element in its form, so a tag whose
+// internals submit a value is defined form-associated (HTML §4.13.3).
+customElements.define("my-field", MyField, { formAssociated: true });
 const f = document.getElementById("f") as HTMLFormElement;
 const field = document.querySelector("my-field") as MyField;
 log("has internals " + String(field.internals instanceof ElementInternals));

@@ -1299,7 +1299,7 @@ export class DOMTokenList {
     // as the id setter does for an id. A compiled element's rules already cover every class a
     // script can add, since the build keeps them all.
     if (this.owner !== null && this.owner.dynamic) this.owner.rulesStale = true;
-    if (liveHead !== null || optionCollections.size > 0) refreshLiveCollections();
+    if (hasLiveLists()) refreshLiveCollections();
     else refreshLabelsIfHeld();
   }
 
@@ -1754,7 +1754,7 @@ function noteChildList(target: Node, added: Node[], removed: Node[], previousSib
   for (const r of removed) if (holdsPositioned(r)) boxChanges.growthStale = true;
   // The live getElements* lists read the tree, which has just changed, and a labels list a
   // script kept names elements by where they are.
-  if (liveHead !== null || optionCollections.size > 0) refreshLiveCollections();
+  if (hasLiveLists()) refreshLiveCollections();
   else refreshLabelsIfHeld();
 }
 /** Whether a subtree holds a box incremental layout counts as positioned. */
@@ -1832,11 +1832,13 @@ function noteAttribute(target: Element, name: string, oldValue: string | null): 
   notifyAttribute(target, name, oldValue);
   // Only these attributes decide which lists an element belongs to or answers for.
   if (name === "id" || name === "class" || name === "name") {
-    if (liveHead !== null || optionCollections.size > 0) refreshLiveCollections();
+    if (hasLiveLists()) refreshLiveCollections();
     else refreshLabelsIfHeld();
-  } else if (name === "type" || name === "for") {
-    // An input's type decides whether it is labelable, and a label's for= names its control.
-    refreshLabelsIfHeld();
+  } else if (name === "type" || name === "for" || name === "form") {
+    // An input's type decides whether it is labelable, a label's for= names its control, and a
+    // form attribute names the form a control belongs to.
+    if (formControlLists.size > 0 && (name === "type" || name === "form")) refreshLiveCollections();
+    else refreshLabelsIfHeld();
   }
 }
 function noteCharacterData(target: Node, oldValue: string): void {
@@ -4232,9 +4234,15 @@ const HTML_NS = "http://www.w3.org/1999/xhtml";
 // `any` field is such a crossing, while a field typed with the class keeps the reference.
 let liveHead: HTMLCollection | null = null;
 
+/** Whether a page holds a list a mutation has to bring up to date. */
+function hasLiveLists(): boolean {
+  return liveHead !== null || optionCollections.size > 0 || formControlLists.size > 0;
+}
+
 function refreshLiveCollections(): void {
   refreshAllLabels();
   refreshOptionCollections();
+  refreshFormControlLists();
   let c: HTMLCollection | null = liveHead;
   while (c !== null) {
     fillCollection(c);
@@ -4255,6 +4263,8 @@ export function clearLiveCollections(): void {
   // A page's options collections are the page's too: the next page's selects make their own, and
   // a previous page's are not refreshed on its mutations.
   optionCollections.clear();
+  // A form's elements collection belongs to the page its form was in, for the same reason.
+  formControlLists.clear();
 }
 
 /**
@@ -6695,6 +6705,16 @@ export class HTMLElement extends Element {
   internalsObj: ElementInternals | null = null;
 
   /**
+   * Whether the element's tag has a form-associated custom element definition (HTML §4.13.3),
+   * recorded when the element became an instance of its class. It is the definition's flag, not
+   * anything the element does: a defined form-associated element takes part in its form, and is
+   * listed and labelable, from the moment it is built, whether or not it ever attaches internals.
+   * The internals it does attach are separate: they carry the value it submits and the
+   * constraints it fails.
+   */
+  formAssociatedFlag = false;
+
+  /**
    * The internals a form-associated custom element uses to say what it submits and which
    * constraints it fails. Only an element whose tag has a custom-element definition may have them,
    * and only once, as a browser's attachInternals() demands.
@@ -7449,20 +7469,23 @@ export class FormData {
 }
 
 /**
- * Adds the entries `form` would submit: every successful control it owns, in document order — a
+ * Adds the entries `form` would submit: every successful control it owns, in tree order — a
  * named control that isn't disabled and isn't a button, a checked box or radio (its value, which
  * is "on" when it has none), a file field's files, a select's chosen options, a field's own value.
  */
 function collectFormEntries(form: HTMLFormElement, data: FormData): void {
-  for (const node of document.getElementsByTagName("*")) {
+  const all: Element[] = [];
+  collectTreeElements(form.getRootNode(), all);
+  for (const node of all) {
     if (!(node instanceof HTMLElement)) continue;
     if (formOwnerFor(node) !== form) continue;
     const name = node.getAttribute("name");
     if (name === null || name === "" || inDisabledFormControl(node)) continue;
-    // A form-associated custom element submits what its internals say it does; it isn't a listed
-    // element, so it is read here rather than by the control branches below.
-    const internals = node.internalsObj;
-    if (internals !== null) {
+    // A form-associated custom element submits what its internals say it does, and nothing else:
+    // it has no value of its own. One without internals submits no entry.
+    if (isFormAssociatedCustomElement(node)) {
+      const internals = node.internalsObj;
+      if (internals === null) continue;
       const value = internals.submittedValue;
       if (value !== null) data.append(name, value);
       continue;
@@ -7503,18 +7526,38 @@ function numberAttribute(el: Element, name: string, fallback: number): number {
   return isNaN(n) ? fallback : n;
 }
 
-/** The elements a form lists and a label can name. */
+/** The elements a label can name: HTML's labelable category (HTML §4.10.3). */
 function isLabelable(el: Element): boolean {
   const n = el.localName;
   // An input in the hidden state is listed but not labelable.
   if (n === "input") return (el as HTMLInputElement).type.toLowerCase() !== "hidden";
-  return n === "button" || n === "meter" || n === "output"
-    || n === "progress" || n === "select" || n === "textarea";
+  if (n === "button" || n === "meter" || n === "output"
+    || n === "progress" || n === "select" || n === "textarea") return true;
+  return isFormAssociatedCustomElement(el);
 }
 
-/** The elements a form lists, which is the same set plus fieldsets and objects. */
+/**
+ * The elements HTML puts in the listed category, which a form lists (HTML §4.10.3): button,
+ * fieldset, input, object, output, select and textarea, and a form-associated custom element. A
+ * meter and a progress bar can be labelled but are not listed, and an input in the hidden state
+ * is listed but cannot be labelled, so neither category is a part of the other.
+ */
 function isListedElement(el: Element): boolean {
-  return isLabelable(el) || el.localName === "input" || el.localName === "fieldset" || el.localName === "object";
+  const n = el.localName;
+  if (n === "button" || n === "fieldset" || n === "input" || n === "object"
+    || n === "output" || n === "select" || n === "textarea") return true;
+  return isFormAssociatedCustomElement(el);
+}
+
+/**
+ * Whether the element is a form-associated custom element: its tag's definition sets the
+ * form-associated flag (HTML §4.13.3), which is what makes it listed and labelable and puts it in
+ * its form, although it has no built-in tag. A definition that doesn't set the flag leaves the
+ * element out of its form even when it attached internals, and one that does set it takes part
+ * before anything calls attachInternals (HTML §4.13.6).
+ */
+function isFormAssociatedCustomElement(el: Element): boolean {
+  return el instanceof HTMLElement && el.formAssociatedFlag;
 }
 
 /** The first labelable descendant of `root`, in document order. */
@@ -7633,12 +7676,24 @@ function collectListedElements(root: Node, out: HTMLElement[]): void {
   }
 }
 
-/** The form a control belongs to: the one its form attribute names, or the one around it. */
+/** Every element in `root`'s tree, the root itself when it is one, in tree order. */
+function collectTreeElements(root: Node, out: Element[]): void {
+  if (root.isElementNode && (root as Element).pseudoKind === P.PE_NONE) out.push(root as Element);
+  collectElements(root, out);
+}
+
+/**
+ * The form a control belongs to, as HTML's form owner is worked out (HTML §4.10.18.3): the form
+ * a form attribute names in the control's own tree while the control is in a document, or the
+ * nearest form around it. A form attribute that is empty, or names no form in that tree, leaves
+ * the control with no owner, and the form around it is not used in its place.
+ */
 function formOwnerFor(el: HTMLElement): HTMLFormElement | null {
   const id = el.getAttribute("form");
-  if (id !== null && id !== "") {
-    const found = document.getElementById(id);
-    if (found !== null && found instanceof HTMLFormElement) return found;
+  if (id !== null && el.isConnected) {
+    // An ID is never empty, so an empty form attribute names nothing.
+    const found = id === "" ? null : findById(el.getRootNode(), id);
+    return found instanceof HTMLFormElement ? found : null;
   }
   let p = el.parentNode;
   while (p !== null) {
@@ -7646,6 +7701,107 @@ function formOwnerFor(el: HTMLElement): HTMLFormElement | null {
     p = p.parentNode;
   }
   return null;
+}
+
+/**
+ * The listed elements `form` owns, in tree order (HTML §4.10.3, §4.10.18.3): the controls
+ * anywhere in the form's tree whose form owner is the form. An image button is listed too, so it
+ * stays here; only the public elements collection leaves images out, and the form's default
+ * button is still the first submit button among them.
+ */
+function ownedListedElements(form: HTMLFormElement): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  const all: Element[] = [];
+  collectTreeElements(form.getRootNode(), all);
+  for (const e of all) {
+    if (!isListedElement(e)) continue;
+    if (formOwnerFor(e as HTMLElement) !== form) continue;
+    out.push(e as HTMLElement);
+  }
+  return out;
+}
+
+/**
+ * The controls a form's `elements` collection lists: the listed elements the form owns, in tree
+ * order, less an image button, which is listed but which the collection never holds (HTML
+ * §4.10.3).
+ */
+function ownedFormControls(form: HTMLFormElement, out: HTMLElement[]): void {
+  for (const el of ownedListedElements(form)) {
+    if (el instanceof HTMLInputElement && el.type.toLowerCase() === "image") continue;
+    out.push(el);
+  }
+}
+
+/** The live elements collection each form handed out, so the same object answers for the form as
+ *  it is now, as a browser's HTMLFormControlsCollection does. */
+const formControlLists = new Map<HTMLFormElement, HTMLFormControlsCollection>();
+
+/** Refills a form's elements collection from the form, in place: the slots a page indexed before
+ *  point at the controls the form owns now. */
+function fillFormControls(coll: HTMLFormControlsCollection): void {
+  const now: HTMLElement[] = [];
+  const form = coll.form;
+  if (form !== null) ownedFormControls(form, now);
+  while (coll.length > 0) coll.pop();
+  for (const el of now) coll.push(el);
+}
+
+function refreshFormControlLists(): void {
+  for (const form of formControlLists.keys()) {
+    const coll = formControlLists.get(form);
+    if (coll !== undefined) fillFormControls(coll);
+  }
+}
+
+/** The one elements collection a form hands out, brought up to date as it is read. */
+function formElementsOf(form: HTMLFormElement): HTMLFormControlsCollection {
+  let coll = formControlLists.get(form);
+  if (coll === undefined) {
+    coll = new HTMLFormControlsCollection(form);
+    formControlLists.set(form, coll);
+  } else {
+    fillFormControls(coll);
+  }
+  return coll;
+}
+
+/**
+ * A form's controls, as the live HTMLFormControlsCollection a browser hands out: the same object
+ * answers for the form as it is now, its items are the controls the form owns in tree order, and
+ * item() and namedItem() read that list. An image button is listed, but for historical reasons it
+ * is never in this collection (HTML §4.10.3); the form's default button counts it all the same.
+ *
+ * A name several controls share makes a browser hand out a RadioNodeList; here namedItem() gives
+ * the first control in tree order with that id or name.
+ */
+export class HTMLFormControlsCollection extends Array<HTMLElement> {
+  get [Symbol.toStringTag](): string { return "HTMLFormControlsCollection"; }
+  /** The form this list belongs to. */
+  form: HTMLFormElement | null = null;
+  constructor(form: HTMLFormElement) {
+    super();
+    this.form = form;
+    // Filled and registered through free functions, as HTMLCollection is: under a dynamic compile
+    // an Array subclass can reach its constructor with no methods on `this` (scriptc issue 44).
+    fillFormControls(this);
+  }
+  item(index: number): HTMLElement | null {
+    const at = Math.trunc(index);
+    return at >= 0 && at < this.length ? this[at] : null;
+  }
+  /** The first control in tree order whose id is `name`, or else whose name attribute is. */
+  namedItem(name: string): HTMLElement | null {
+    const key = String(name);
+    if (key === "") return null;
+    for (const el of this) if (el.id === key) return el;
+    for (const el of this) if (el.getAttribute("name") === key) return el;
+    return null;
+  }
+  /** Re-reads the form's controls into this list, in place. */
+  refresh(): void {
+    fillFormControls(this);
+  }
 }
 
 /** The labels that name `el`: the ones around it, and the ones whose for= gives its id. */
@@ -8131,6 +8287,10 @@ export class HTMLObjectElement extends HTMLElement {
     super();
     this.initEl("object", id, text, rules, states, inline);
   }
+  /** The form the object belongs to, as a listed form-associated element. */
+  get form(): HTMLFormElement | null {
+    return formOwnerFor(this);
+  }
 }
 
 export class HTMLParamElement extends HTMLElement {
@@ -8242,11 +8402,15 @@ export class HTMLFormElement extends HTMLElement {
     super();
     this.initEl("form", id, text, rules, states, inline);
   }
-  /** The controls the form holds, in document order. */
-  get elements(): HTMLElement[] {
-    const out: HTMLElement[] = [];
-    collectListedElements(this, out);
-    return out;
+  /**
+   * The controls the form owns, in tree order, as one live HTMLFormControlsCollection per form:
+   * its descendants, and the controls anywhere else in its tree whose form attribute names it. A
+   * form's own controls inside a nested form belong to that form instead. An image button is
+   * listed, but for historical reasons it is never in this collection (HTML §4.10.3); the form's
+   * default button counts it all the same.
+   */
+  get elements(): HTMLFormControlsCollection {
+    return formElementsOf(this);
   }
   get length(): number {
     return this.elements.length;
@@ -8387,7 +8551,7 @@ function radioGroup(el: HTMLInputElement, out: HTMLInputElement[]): void {
     return;
   }
   const all: Element[] = [];
-  collectElements(document.documentElement, all);
+  collectTreeElements(el.getRootNode(), all);
   const owner = formOwnerFor(el);
   for (const e of all) {
     if (!(e instanceof HTMLInputElement) || controlKind(e.type) !== CONTROL_RADIO) continue;
@@ -8688,9 +8852,13 @@ export function runClickDefault(target: Node, user: boolean = false): void {
   else if (t === "reset") form.reset();
 }
 
-/** The form's default button: the first submit button it lists, in tree order. */
-function defaultSubmitButton(form: HTMLFormElement): HTMLElement | null {
-  for (const el of form.elements) {
+/**
+ * A form's default button: the first submit button it lists, in tree order (HTML §4.10.21.1). The
+ * list comes from ownedListedElements, so an image button before a button is the default one even
+ * though the public elements collection leaves images out.
+ */
+function defaultSubmitButton(listed: readonly HTMLElement[]): HTMLElement | null {
+  for (const el of listed) {
     if (el instanceof HTMLButtonElement && el.type === "submit") return el;
     if (el instanceof HTMLInputElement && isSubmitInput(el)) return el;
   }
@@ -8711,13 +8879,14 @@ export function implicitSubmit(input: HTMLInputElement): void {
   if (!blocksImplicitSubmission(input)) return;
   const form = formOwnerFor(input);
   if (form === null) return;
-  const button = defaultSubmitButton(form);
+  const listed = ownedListedElements(form);
+  const button = defaultSubmitButton(listed);
   if (button !== null) {
     if (!attributeFlag(button, "disabled")) form.startSubmit(button, false);
     return;
   }
   let fields = 0;
-  for (const el of form.elements) if (el instanceof HTMLInputElement && blocksImplicitSubmission(el)) fields++;
+  for (const el of listed) if (el instanceof HTMLInputElement && blocksImplicitSubmission(el)) fields++;
   if (fields > 1) return;
   form.startSubmit(null, false);
 }
@@ -8902,7 +9071,7 @@ function validationCandidate(el: Element): boolean {
 /** Whether the button is its form's default button, the first submit button it lists. */
 function isDefaultButton(el: HTMLElement): boolean {
   const form = formOwnerFor(el);
-  return form !== null && defaultSubmitButton(form) === el;
+  return form !== null && defaultSubmitButton(ownedListedElements(form)) === el;
 }
 
 function checkedBits(el: Element): number {
@@ -11118,6 +11287,20 @@ const RESERVED_TAGS = new Set([
 let CUSTOM_DEFS = 0;
 
 /**
+ * The form-associated flag of each defined tag: what its definition's options said when the name
+ * was defined (HTML §4.13.3). A definition is form-associated because it says so, not because an
+ * element of it attached internals, so this is worked out once per name and each element of the
+ * name keeps the answer it was built with. The registry is never cleared, so neither is this.
+ */
+const FORM_ASSOCIATED_DEFS = new Map<string, boolean>();
+
+/** Whether the definition for `tag` set the form-associated flag. */
+function tagIsFormAssociated(tag: string): boolean {
+  const flag = FORM_ASSOCIATED_DEFS.get(tag);
+  return flag !== undefined && flag;
+}
+
+/**
  * The registry behind `customElements`: a class per tag name, and the elements of those tags are
  * instances of it.
  *
@@ -11135,18 +11318,22 @@ export class CustomElementRegistry {
   /**
    * Registers `ctor` for `name` and upgrades the elements of that name already in the tree. The
    * registry makes each element with `new ctor()`, so a component class takes no constructor
-   * arguments, as HTMLElement does.
+   * arguments, as HTMLElement does. The options record the definition's form-associated flag
+   * (HTML §4.13.3), which decides whether elements of the tag take part in a form.
    */
-  define(name: string, ctor: CustomElementConstructor, options?: { extends?: string }): void {
+  define(name: string, ctor: CustomElementConstructor, options?: { extends?: string; formAssociated?: boolean }): void {
     if (!isCustomElementName(name)) {
       throw new Error(`SyntaxError: '${name}' is not a valid custom element name`);
     }
     // Customized built-in elements (the `extends` option) aren't supported; see supported.md.
-    void options;
     if (this.defs.has(name)) {
       throw new Error(`NotSupportedError: '${name}' is already defined`);
     }
     this.defs.set(name, ctor);
+    // The flag is the definition's, so it is read once here, before any element of the tag is
+    // built or upgraded: an element of a form-associated definition takes part in its form even
+    // when it never calls attachInternals.
+    FORM_ASSOCIATED_DEFS.set(name, options !== undefined && options.formAssociated === true);
     CUSTOM_DEFS++;
     const waiting = this.waiting.get(name);
     if (waiting !== undefined) {
@@ -11190,6 +11377,15 @@ export class CustomElementRegistry {
     const upgraded = upgradeSubtree(root);
     for (const el of upgraded) if (el.isConnected) fireConnected(el);
     invalidateStyle();
+    // An upgrade puts an instance of the class in the tree where the old element was, and a
+    // form-associated definition changes which elements a form lists and labels, so a collection
+    // a page kept is brought up to date here, as a mutation brings it up to date: it holds the
+    // element the upgrade left in the tree, and it lists a newly form-associated element before
+    // the getter is read again.
+    if (upgraded.length > 0) {
+      if (hasLiveLists()) refreshLiveCollections();
+      else refreshLabelsIfHeld();
+    }
   }
 }
 
@@ -11240,6 +11436,7 @@ function constructCustom(tag: string): HTMLElement | null {
   made.localName = tag;
   made.nodeName = tag.toUpperCase();
   made.tagName = tag.toUpperCase();
+  made.formAssociatedFlag = tagIsFormAssociated(tag);
   noteHooks(made, ctor);
   return made;
 }
@@ -11263,6 +11460,7 @@ function upgradeOne(el: Element, ctor: CustomElementConstructor): Element | null
   made.nodeName = el.nodeName;
   made.tagName = el.tagName;
   made.namespaceURI = el.namespaceURI;
+  made.formAssociatedFlag = tagIsFormAssociated(el.localName);
   // The element being replaced is the truth about its attributes, style and content, in the order
   // it got them: the slot copies below and the order `attributes` lists them in.
   for (const [name, value] of el.attrMap) made.attrMap.set(name, value);
