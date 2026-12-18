@@ -236,5 +236,5 @@ export function rangeValueAt(el: HTMLInputElement, viewportX: number): number {
   let t = (viewportX - absolutePosition(el)[0] - el.contentX - r) / span;
   if (t < 0) t = 0;
   if (t > 1) t = 1;
-  return snapRange(spec.min + t * (spec.max - spec.min), spec.min, spec.max, spec.step);
+  return snapRange(spec.min + t * (spec.max - spec.min), spec.min, spec.max, spec.step, spec.base);
 }
