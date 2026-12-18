@@ -281,6 +281,16 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
   // Counted here, so a layout reused whole is not.
   frameTimes.laidOut++;
   el.escTopP = 0;
+  // The used insets and margins are the placement's, which runs after this layout: one that
+  // doesn't place the box leaves none behind (CSSOM then reports the computed values).
+  el.usedInsetT = NaN;
+  el.usedInsetR = NaN;
+  el.usedInsetB = NaN;
+  el.usedInsetL = NaN;
+  el.usedMarginT = NaN;
+  el.usedMarginR = NaN;
+  el.usedMarginB = NaN;
+  el.usedMarginL = NaN;
   // A box the user's resize drag sized takes that size, whatever its style asks for.
   if (el.resizeW >= 0) fixedW = el.resizeW;
   if (el.resizeH >= 0) fixedH = el.resizeH;
