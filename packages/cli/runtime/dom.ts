@@ -2575,6 +2575,12 @@ export class Node extends EventTarget {
    */
   cprops: Map<string, string> | null = null;
   /**
+   * The custom properties this node's children start from while properties are registered (see
+   * baseCustoms in style.ts), with the map and registrations it was made from. Null until a child
+   * asks for it, and dropped when an animation writes `cprops` in place.
+   */
+  cbase: { from: Map<string, string>; version: number; base: Map<string, string> } | null = null;
+  /**
    * The unresolved text of each colour property whose value names currentColor, so a child that
    * inherits it can resolve currentColor against its own colour rather than the parent's. Null
    * until a declaration names currentColor.

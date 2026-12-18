@@ -1684,6 +1684,8 @@ export function applyAnimatedCustoms(el: Element): void {
 
 /** The element's own copy of its custom-property map, made before an animation writes it. */
 function customMapFor(el: Element): Map<string, string> {
+  // The base its children start from was made from the map about to change.
+  el.cbase = null;
   let map = ownCustoms.get(el);
   // A child inherits its parent's map: writing into it would leak the child's animated value up
   // to the parent and across to its siblings, so each element writes into a copy of its own.
