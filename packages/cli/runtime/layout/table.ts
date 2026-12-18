@@ -1784,7 +1784,9 @@ function alignOffset(va: number, cellH: number, padTopBottom: number, used: numb
 function firstBaseline(el: Node): number {
   // A box showing an older layout's outputs lays out for real before its content is read.
   if (el.lPending >= 0) settleNode(el);
-  if (el.lines.length > 0) return el.contentY + baselineOffset(el);
+  // A box whose own text fills it moves those lines with `align-content` by carrying the offset
+  // on the box rather than on fragments (see Node.lineShift), so its baseline moves with them.
+  if (el.lines.length > 0) return el.contentY + el.lineShift + baselineOffset(el);
   // A line laid out from pieces records where its baseline is. A fragment's top is not the
   // baseline's anchor: an atomic box (an image, an inline-block) is a fragment too, and its top
   // sits where the line put the box, not at its own baseline.
