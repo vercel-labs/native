@@ -6794,6 +6794,27 @@ static void set_shadow(CGContextRef ctx, uint32_t c, double dx, double dy, doubl
   CGColorRelease(col);
 }
 
+/** Whether the current CTM is an axis-aligned uniform scale with CoreGraphics's Y flip, so
+ *  set_shadow's scalar blur/offset scaling matches the caster's transformed displacement. */
+static int ctm_is_uniform_y_flip(CGContextRef ctx) {
+  CGAffineTransform m = CGContextGetCTM(ctx);
+  return isfinite(m.a) && m.a >= 1.0 && m.b == 0 && m.c == 0 && m.d == -m.a;
+}
+
+/** Outer bounding rect for an even-odd punch clip, padded by at least 2 CSS px and 2 device px
+ *  perpendicular to each transformed edge. Returns 0 when the CTM is singular or ill-conditioned. */
+static int eo_clip_outer_rect(CGContextRef ctx, CGRect bounds, CGRect *out) {
+  CGAffineTransform m = CGContextGetCTM(ctx);
+  double det = fabs(m.a * m.d - m.b * m.c);
+  if (!(det > 1e-6)) return 0;
+  double sx = hypot(m.a, m.b), sy = hypot(m.c, m.d);
+  double padX = fmax(2.0, 2.0 * sy / det);
+  double padY = fmax(2.0, 2.0 * sx / det);
+  if (!isfinite(padX) || !isfinite(padY) || padX > 1e6 || padY > 1e6) return 0;
+  *out = CGRectInset(bounds, -padX, -padY);
+  return 1;
+}
+
 // Opaque axis-aligned rectangles are snapped to device pixels, as browsers do: a background
 // whose edge falls mid-pixel is drawn to the pixel boundary instead of a soft antialiased edge.
 static CGRect snapped_rect(double x, double y, double w, double h) {
@@ -7211,36 +7232,71 @@ static size_t replay_range(CGContextRef ctx, size_t i, ReplayState *st) {
       // A square shape snaps to the device pixels the box's own fill snaps to, so the shadow's
       // edge meets the box's. A rounded one keeps its path, as every rounded fill does.
       const int square = square_radii(grown);
+      if (c->w + 2 * s <= 0 || c->h + 2 * s <= 0) continue;
+      const int hasPunch = (c->w > 0 && c->h > 0);
       CGRect shapeRect = snapped_for_ctm(ctx, c->x - s + (hard ? c->dx : -cast),
         c->y - s + (hard ? c->dy : 0), c->w + 2 * s, c->h + 2 * s, st->transforms > 0);
-      CGRect punchRect = snapped_for_ctm(ctx, c->x, c->y, c->w, c->h, st->transforms > 0);
+      CGRect punchRect = hasPunch
+        ? snapped_for_ctm(ctx, c->x, c->y, c->w, c->h, st->transforms > 0)
+        : CGRectZero;
       CGPathRef shape = square ? NULL
         : round_path(c->x - s + (hard ? c->dx : -cast), c->y - s + (hard ? c->dy : 0), c->w + 2 * s, c->h + 2 * s, grown);
-      CGPathRef punch = square_radii(c->r) ? NULL : round_path(c->x, c->y, c->w, c->h, c->r);
+      CGPathRef punch = (!hasPunch || square_radii(c->r)) ? NULL : round_path(c->x, c->y, c->w, c->h, c->r);
       CGContextSaveGState(ctx);
-      CGContextBeginTransparencyLayer(ctx, NULL);
-      if (hard) {
+      CGRect outerClip = CGRectZero;
+      int useEoClip = hard && (!hasPunch || eo_clip_outer_rect(ctx,
+        CGRectUnion(shape ? CGPathGetPathBoundingBox(shape) : shapeRect,
+                    punch ? CGPathGetPathBoundingBox(punch) : punchRect), &outerClip));
+      if (useEoClip) {
+        // Punch out the border box with an even-odd clip so sharp shadows and rings avoid
+        // allocating an offscreen transparency layer altogether.
+        if (hasPunch) {
+          CGContextAddRect(ctx, outerClip);
+          if (punch) CGContextAddPath(ctx, punch);
+          else CGContextAddRect(ctx, punchRect);
+          CGContextEOClip(ctx);
+        }
         set_fill(ctx, c->color);
+        if (shape) {
+          CGContextAddPath(ctx, shape);
+          CGContextFillPath(ctx);
+        } else {
+          fill_rect_clamped(ctx, shapeRect);
+        }
       } else {
-        set_shadow(ctx, c->color, c->dx + cast, c->dy, c->blur);
-        CGContextSetRGBFillColor(ctx, 0, 0, 0, 1);
+        if (!hard && ctm_is_uniform_y_flip(ctx)) {
+          double pad = ceil(3.0 * c->blur) + 2.0;
+          CGRect layerRect = CGRectMake(c->x - s + c->dx - pad, c->y - s + c->dy - pad,
+            c->w + 2 * s + 2 * pad, c->h + 2 * s + 2 * pad);
+          CGContextBeginTransparencyLayerWithRect(ctx, layerRect, NULL);
+        } else {
+          CGContextBeginTransparencyLayer(ctx, NULL);
+        }
+        if (hard) {
+          set_fill(ctx, c->color);
+        } else {
+          set_shadow(ctx, c->color, c->dx + cast, c->dy, c->blur);
+          CGContextSetRGBFillColor(ctx, 0, 0, 0, 1);
+        }
+        if (shape) {
+          CGContextAddPath(ctx, shape);
+          CGContextFillPath(ctx);
+        } else {
+          fill_rect_clamped(ctx, shapeRect);
+        }
+        CGContextSetShadow(ctx, CGSizeZero, 0);
+        if (hasPunch) {
+          CGContextSetBlendMode(ctx, kCGBlendModeClear);
+          if (punch) {
+            CGContextAddPath(ctx, punch);
+            CGContextFillPath(ctx);
+          } else {
+            fill_rect_clamped(ctx, punchRect);
+          }
+          CGContextSetBlendMode(ctx, kCGBlendModeNormal);
+        }
+        CGContextEndTransparencyLayer(ctx);
       }
-      if (shape) {
-        CGContextAddPath(ctx, shape);
-        CGContextFillPath(ctx);
-      } else {
-        fill_rect_clamped(ctx, shapeRect);
-      }
-      CGContextSetShadow(ctx, CGSizeZero, 0);
-      CGContextSetBlendMode(ctx, kCGBlendModeClear);
-      if (punch) {
-        CGContextAddPath(ctx, punch);
-        CGContextFillPath(ctx);
-      } else {
-        fill_rect_clamped(ctx, punchRect);
-      }
-      CGContextSetBlendMode(ctx, kCGBlendModeNormal);
-      CGContextEndTransparencyLayer(ctx);
       CGContextRestoreGState(ctx);
       if (shape) CGPathRelease(shape);
       if (punch) CGPathRelease(punch);
@@ -7248,6 +7304,7 @@ static size_t replay_range(CGContextRef ctx, size_t i, ReplayState *st) {
       // Tint the whole padding box, then wipe out the blurred, offset inner shape: what is left
       // is the shadow. The inner shape casts that blur from far off to the side, so its own
       // crisp edge never darkens or double-covers its shadow.
+      if (c->w <= 0 || c->h <= 0) continue;
       double s = c->line_width;
       double in[8];
       for (int k = 0; k < 8; k++) in[k] = inset_radius(c->r[k], s);
@@ -7256,35 +7313,62 @@ static size_t replay_range(CGContextRef ctx, size_t i, ReplayState *st) {
       // so its own edges are snapped the same way: otherwise the half-covered pixel along an edge
       // that falls mid-pixel is antialiased over the background and shows it through.
       const int hard = !(c->blur > 0);
+      const int holeEmpty = (c->w - 2 * s <= 0 || c->h - 2 * s <= 0);
       CGRect boxRect = snapped_for_ctm(ctx, c->x, c->y, c->w, c->h, st->transforms > 0);
-      CGRect holeRect = snapped_for_ctm(ctx, c->x + s + (hard ? c->dx : -cast),
+      CGRect holeRect = holeEmpty ? CGRectZero : snapped_for_ctm(ctx, c->x + s + (hard ? c->dx : -cast),
         c->y + s + (hard ? c->dy : 0), c->w - 2 * s, c->h - 2 * s, st->transforms > 0);
       CGPathRef box = square_radii(c->r) ? NULL
         : round_path(boxRect.origin.x, boxRect.origin.y, boxRect.size.width, boxRect.size.height, c->r);
-      CGPathRef hole = square_radii(in)
+      CGPathRef hole = (holeEmpty || square_radii(in))
         ? NULL
         : round_path(holeRect.origin.x, holeRect.origin.y, holeRect.size.width, holeRect.size.height, in);
       CGContextSaveGState(ctx);
-      CGContextBeginTransparencyLayer(ctx, NULL);
-      set_fill(ctx, c->color);
-      if (box) {
-        CGContextAddPath(ctx, box);
-        CGContextFillPath(ctx);
+      CGRect outerClip = CGRectZero;
+      int useEoClip = hard && (holeEmpty || eo_clip_outer_rect(ctx,
+        CGRectUnion(box ? CGPathGetPathBoundingBox(box) : boxRect,
+                    hole ? CGPathGetPathBoundingBox(hole) : holeRect), &outerClip));
+      if (useEoClip) {
+        if (!holeEmpty) {
+          CGContextAddRect(ctx, outerClip);
+          if (hole) CGContextAddPath(ctx, hole);
+          else CGContextAddRect(ctx, holeRect);
+          CGContextEOClip(ctx);
+        }
+        set_fill(ctx, c->color);
+        if (box) {
+          CGContextAddPath(ctx, box);
+          CGContextFillPath(ctx);
+        } else {
+          fill_rect_clamped(ctx, boxRect);
+        }
       } else {
-        fill_rect_clamped(ctx, boxRect);
+        if (!hard && ctm_is_uniform_y_flip(ctx)) {
+          CGContextBeginTransparencyLayerWithRect(ctx, CGRectInset(boxRect, -2, -2), NULL);
+        } else {
+          CGContextBeginTransparencyLayer(ctx, NULL);
+        }
+        set_fill(ctx, c->color);
+        if (box) {
+          CGContextAddPath(ctx, box);
+          CGContextFillPath(ctx);
+        } else {
+          fill_rect_clamped(ctx, boxRect);
+        }
+        if (!holeEmpty) {
+          CGContextSetBlendMode(ctx, kCGBlendModeDestinationOut);
+          if (!hard) set_shadow(ctx, 0xffffffff, c->dx + cast, c->dy, c->blur);
+          CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
+          if (hole) {
+            CGContextAddPath(ctx, hole);
+            CGContextFillPath(ctx);
+          } else {
+            fill_rect_clamped(ctx, holeRect);
+          }
+          CGContextSetShadow(ctx, CGSizeZero, 0);
+          CGContextSetBlendMode(ctx, kCGBlendModeNormal);
+        }
+        CGContextEndTransparencyLayer(ctx);
       }
-      CGContextSetBlendMode(ctx, kCGBlendModeDestinationOut);
-      if (!hard) set_shadow(ctx, 0xffffffff, c->dx + cast, c->dy, c->blur);
-      CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
-      if (hole) {
-        CGContextAddPath(ctx, hole);
-        CGContextFillPath(ctx);
-      } else {
-        fill_rect_clamped(ctx, holeRect);
-      }
-      CGContextSetShadow(ctx, CGSizeZero, 0);
-      CGContextSetBlendMode(ctx, kCGBlendModeNormal);
-      CGContextEndTransparencyLayer(ctx);
       CGContextRestoreGState(ctx);
       if (box) CGPathRelease(box);
       if (hole) CGPathRelease(hole);
