@@ -1,13 +1,13 @@
 # CLI reference
 
-Run the CLI with `node compiler/cli.ts <command>` (shown as `native` below).
+Run the CLI with `node compiler/cli.ts <command>` from a checkout (shown as `native` below). The `@native-sdk/cli` npm package is the same CLI compiled by scriptc into a native executable, installed with `npm install -D @native-sdk/cli` and run from package.json scripts (`"build": "native build"`) or once as `npx @native-sdk/cli <command>`. It needs Node only for its launcher, and builds apps with the scriptc it installs. `native --version` prints its version.
 
 ## Commands
 
 - `native build <dir> [-o out] [--release]`: compile to a self-contained app bundle
 - `native run <dir> [--release]`: build, then run
 - `native dev <dir> [-o out] [--inspect[=port]] [--compiled]`: watch the app, applying edits as they are saved, with a dev inspector on a local port (`--compiled` rebuilds and relaunches on every script edit instead of rerunning the scripts in the dev host)
-- `native check <dir>`: diagnostics only
+- `native check <dir>`: diagnostics only: what the app uses that isn't supported, and the type errors in its scripts that a build would stop on
 - `native wpt <fetch|run>`: run web-platform-tests; see [wpt.md](wpt.md)
 
 A release build is linked without the symbol table and debug info the linker would otherwise keep, which no app reads at run time. A dev build keeps both, so a debugger can break in the app. `--release` is for macOS and Linux builds: a macOS release build is signed and packaged, and a Linux one gets a `.deb` and an AppImage. A Windows build has no release packaging, so `--release` stops with an error before anything compiles, and so does a build whose `SCRIPTC_TARGET` names a platform other than the one it runs on, since the packaging names the platform it runs on.
@@ -296,7 +296,7 @@ every canvas into its chunk.
 through the window's path into a texture, and a composited snapshot (or the
 `snapshotcomposited <file>` step, which writes it without a paint first) reads that frame
 back; `tests/compositor-live.ts` holds it to the flat replay. `NATIVE_PRESENT_STATS=1` reads
-every frame the presenter hands the drawable back from the GPU and prints
+every presented frame back from the GPU and prints
 `native: present <w>x<h> colours=<n>`, its device size and how many distinct colours it holds, so
 a test can check that a window is still drawing its page after a change and not only the page's
 background; `tests/window-resize-paint.ts` uses it.

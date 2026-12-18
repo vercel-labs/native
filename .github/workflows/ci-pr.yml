@@ -126,6 +126,7 @@ jobs:
             libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
             libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
             libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core \
+            libxcb1 libxcb-randr0 libxkbcommon-x11-0 \
             libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers
           sudo apt-get clean
       - name: Check the committed shader headers
@@ -187,10 +188,13 @@ jobs:
     runs-on: ubuntu-24.04
     # The slowest shards compile twelve test files. Across the last 16 pull request runs the
     # shards that finished took 1.0-21.1 minutes, and shards cut at the twenty-five-minute cap
-    # were still compiling. Thirty-five minutes is half again the 21.1-minute shard. The plan
-    # shards by recorded duration (scripts/ci/unit-durations.json) so a shard with a long test
-    # gets fewer of them, and a large pull request gets an extra shard before a shard overruns.
-    timeout-minutes: 35
+    # were still compiling. A pull request that changes runtime/** or shared/** restores a cold
+    # compiler cache now (#1119 scopes the restore to the runtime snapshot), so every app build
+    # in the shard compiles the whole runtime: the slow shards then ran to the old thirty-five
+    # minute cap and were cancelled. Sixty minutes leaves that cold compile room. The plan shards
+    # by recorded duration (scripts/ci/unit-durations.json) so a shard with a long test gets
+    # fewer of them, and a large pull request gets an extra shard before a shard overruns.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -208,7 +212,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential clang lld pkg-config libcairo2-dev libfreetype-dev \
             libfontconfig-dev libharfbuzz-dev libpng-dev libjpeg-dev libgif-dev \
-            libdbus-1-dev libasound2-dev libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core
+            libdbus-1-dev libasound2-dev libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core \
+            libxcb1 libxcb-randr0 libxkbcommon-x11-0
           sudo apt-get clean
       - run: pnpm install --frozen-lockfile
       - name: Read the compiler version
@@ -258,7 +263,8 @@ jobs:
             build-essential clang lld pkg-config \
             libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
             libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
-            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core \
+            libxcb1 libxcb-randr0 libxkbcommon-x11-0
           sudo apt-get clean
       - run: pnpm install --frozen-lockfile
       - name: Restore the WPT checkout
@@ -416,7 +422,8 @@ jobs:
             build-essential clang lld pkg-config \
             libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
             libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
-            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core ffmpeg
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core \
+            libxcb1 libxcb-randr0 libxkbcommon-x11-0 ffmpeg
           sudo apt-get clean
       - name: Restore the FFmpeg the Linux host decodes video with
         id: ffmpeg-cache

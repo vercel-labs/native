@@ -16,13 +16,15 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { dirChain, makeChain, placeFileChecked, publicDirOf, type BundleFile } from "./bundle.ts";
 import { copyIntoBuildDir, prepareBuildDir, writeBuildFile } from "./build-dir.ts";
+import type { ElementSet } from "./element-set.ts";
 import { installedPackage, nodeModulesDirs } from "./installed.ts";
 import { findScriptc, PLACEHOLDER_BYTES } from "./scriptc.ts";
 import { PAGE_TABLES_FILE } from "../shared/page-tables.ts";
+import { NATIVE_BINARY } from "./root.ts";
 
 /** The on-disk format of an entry and of the manifest it carries. */
 const SCHEMA = 3;
@@ -34,6 +36,11 @@ const ENV_IGNORED = new Set([
   "NATIVE_CACHE_DIR",
   "NATIVE_NO_CACHE",
   "NATIVE_CACHE_MAX_MB",
+  // Where the executable finds its sources and how it was built, which the sdk and toolchain
+  // digests already cover, and its own debugging output.
+  "NATIVE_SDK_ROOT",
+  "NATIVE_SDK_BINARY",
+  "NATIVE_DEBUG",
   "SCRIPTC_CACHE_DIR",
   "SCRIPTC_NO_CACHE",
   "SCRIPTC_STATE_DIR",
@@ -57,6 +64,14 @@ export interface CacheOptions {
   root: string;
   /** The page the build was asked for, before it was resolved to the directory's index.html. */
   input: string;
+  /** The digest of the build's feature decisions, when it made one (see features.ts). */
+  features?: string;
+}
+
+function isElementSet(value: unknown): value is ElementSet {
+  if (typeof value !== "object" || value === null) return false;
+  const set = value as { tags?: unknown; complete?: unknown };
+  return Array.isArray(set.tags) && set.tags.every((tag) => typeof tag === "string") && typeof set.complete === "boolean";
 }
 
 export interface CacheEntry {
@@ -85,6 +100,8 @@ export interface CacheEntry {
   assets: BundleFile[];
   /** The page's title, for the app bundle's Info.plist. */
   title: string;
+  /** The element interfaces the build can construct, so a cache hit writes the build's fact. */
+  elementSet?: ElementSet;
   /** The entry's directory. */
   dir: string;
 }
@@ -207,6 +224,17 @@ export function toolchainDigest(root: string): string {
       // shared key.
     }
   }
+  // The native executable has no compiler/ sources beside it: the executable itself is the
+  // compiler, named by its size and modification time like scriptc's below.
+  if (NATIVE_BINARY) {
+    try {
+      const stat = statSync(realpathSync(process.execPath));
+      manifest.push(["executable", `${stat.size}:${stat.mtimeMs}`]);
+    } catch {
+      manifest.push(["executable", process.execPath]);
+    }
+  }
+  // scriptc as the build finds it: installed beside native, hoisted (npm) or nested (pnpm).
   const scriptcDir = installedPackage(root, "scriptc") ?? join(root, "node_modules", "scriptc");
   const scriptc = join(scriptcDir, "package.json");
   try {
@@ -717,6 +745,7 @@ export function programKey(fast: string, files: Manifest): string {
  */
 export function programIdentity(options: CacheOptions, files: Manifest): string {
   const parts: [string, string][] = [...files];
+  if (options.features !== undefined) parts.push(["features", options.features]);
   for (const [name, digest] of fastManifest(options)) {
     // The page's own files and the public directory are data the build copies, and the terminal
     // only decides how a diagnostic is coloured.
@@ -779,7 +808,7 @@ export class BuildCache {
   lookup(key: string): CacheEntry | null {
     try {
       const dir = this.entryPath(key);
-      const meta = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8")) as Partial<CacheEntry> & { schema?: number };
+      const meta = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8")) as Omit<Partial<CacheEntry>, "files"> & { schema?: number; files?: Record<string, string> };
       if (meta.schema !== SCHEMA || meta.key !== key || typeof meta.fast !== "string") return null;
       const bin = join(dir, "bin");
       if (!existsSync(bin) || statSync(bin).size !== meta.bytes) return null;
@@ -790,12 +819,12 @@ export class BuildCache {
       } catch {
         // An entry that can't be touched is evicted by its old time.
       }
-      const files = new Map(meta.files === undefined ? [] : Object.entries(meta.files as unknown as Record<string, string>));
+      const files = new Map(meta.files === undefined ? [] : Object.entries(meta.files));
       const assets = Array.isArray(meta.assets)
         ? meta.assets.filter((a): a is BundleFile => a !== null && typeof a === "object" &&
             typeof (a as BundleFile).source === "string" && typeof (a as BundleFile).dest === "string")
         : [];
-      return {
+      const entry: CacheEntry = {
         key,
         fast: meta.fast,
         out: typeof meta.out === "string" ? meta.out : "",
@@ -811,23 +840,38 @@ export class BuildCache {
         title: typeof meta.title === "string" ? meta.title : "",
         dir,
       };
+      if (isElementSet(meta.elementSet)) entry.elementSet = meta.elementSet;
+      return entry;
     } catch {
       return null;
     }
   }
 
   /** Stores a build's executable, tables, warnings and manifest. */
-  save(entry: { key: string; fast: string; out: string; dev: boolean; bin: string; devData?: string | null; pageData?: string | null; program?: string; summary: string; stderr: string; diagnostics: string; files: Manifest; assets?: readonly BundleFile[]; title?: string }): void {
+  save(entry: { key: string; fast: string; out: string; dev: boolean; bin: string; devData?: string | null; pageData?: string | null; data?: readonly string[]; program?: string; summary: string; stderr: string; diagnostics: string; files: Manifest; assets?: readonly BundleFile[]; title?: string; elementSet?: ElementSet }): void {
     const dir = this.entryPath(entry.key);
-    const temp = dir + ".tmp-" + process.pid;
+    // A fresh directory of its own: a name a process could predict cannot be planted as a link
+    // that the entry's files (the executable, the tables, the runtime data) are written through.
+    let temp = "";
     try {
-      rmSync(temp, { recursive: true, force: true });
-      mkdirSync(temp, { recursive: true });
+      mkdirSync(dirname(dir), { recursive: true });
+      temp = mkdtempSync(dir + ".tmp-");
       copyFileSync(entry.bin, join(temp, "bin"));
       if (entry.dev && entry.devData !== undefined && entry.devData !== null) copyFileSync(entry.devData, join(temp, "dev.json"));
       // A release build's page tables are data in the bundle, so the entry keeps them too: an
       // unchanged build that answers from here still has to write them.
       if (!entry.dev && entry.pageData !== undefined && entry.pageData !== null) copyFileSync(entry.pageData, join(temp, PAGE_TABLES_FILE));
+      // The runtime's data files (ICU's icudt78l.dat) are as much a part of the build as its
+      // executable: an Intl program answered from this entry needs them beside it again.
+      let dataBytes = 0;
+      if (entry.data !== undefined && entry.data.length > 0) {
+        mkdirSync(join(temp, "data"), { recursive: true });
+        for (const file of entry.data) {
+          const dest = join(temp, "data", basename(file));
+          copyFileSync(file, dest);
+          dataBytes += statSync(dest).size;
+        }
+      }
       const meta = {
         schema: SCHEMA,
         key: entry.key,
@@ -835,6 +879,7 @@ export class BuildCache {
         out: entry.out,
         dev: entry.dev,
         bytes: statSync(join(temp, "bin")).size,
+        dataBytes,
         program: entry.program === undefined ? "" : entry.program,
         summary: entry.summary,
         diagnostics: entry.diagnostics,
@@ -842,18 +887,20 @@ export class BuildCache {
         files: Object.fromEntries(entry.files),
         assets: entry.assets === undefined ? [] : entry.assets,
         title: entry.title === undefined ? "" : entry.title,
+        elementSet: entry.elementSet,
         createdAt: Date.now(),
       };
       writeFileSync(join(temp, "meta.json"), JSON.stringify(meta));
       rmSync(dir, { recursive: true, force: true });
       mkdirSync(dirname(dir), { recursive: true });
       renameSync(temp, dir);
+      temp = "";
       // The pointer goes last, so a reader never finds a fast key whose entry isn't there.
       writeFileSync(join(this.fastDir, entry.fast + ".json"), JSON.stringify({ key: entry.key }));
       this.prune();
     } catch {
       // A failed write only means the next build compiles again.
-      rmSync(temp, { recursive: true, force: true });
+      if (temp !== "") rmSync(temp, { recursive: true, force: true });
     }
   }
 
@@ -887,6 +934,16 @@ export class BuildCache {
       // rather than written through.
       copyIntoBuildDir(prepareBuildDir(appDir ?? dirname(dirname(devData))), join(entry.dir, "dev.json"), devData);
     }
+  }
+
+  /** Copies an entry's runtime data files to a fresh directory, or returns null when it carries
+   *  none. The caller installs them where its bundle reads them and removes the directory. */
+  restoreData(entry: CacheEntry): string | null {
+    const source = join(entry.dir, "data");
+    if (!existsSync(source)) return null;
+    const dir = mkdtempSync(join(tmpdir(), "native-cache-data-"));
+    for (const name of readdirSync(source)) copyFileSync(join(source, name), join(dir, name));
+    return dir;
   }
 
   /** Copies an entry's page tables to `dest`, inside a bundle a build is writing, through the same
@@ -924,8 +981,8 @@ export class BuildCache {
         const dir = join(this.entryDir, bucket, name);
         try {
           const path = join(dir, "meta.json");
-          const meta = JSON.parse(readFileSync(path, "utf8")) as { bytes?: number };
-          const size = (meta.bytes ?? 0) + 4096;
+          const meta = JSON.parse(readFileSync(path, "utf8")) as { bytes?: number; dataBytes?: number };
+          const size = (meta.bytes ?? 0) + (meta.dataBytes ?? 0) + 4096;
           total += size;
           entries.push({ dir, size, at: statSync(path).mtimeMs });
         } catch {
@@ -1004,15 +1061,10 @@ export function readBuildRecord(appDir: string, output: string): BuildRecord | n
     if (data.schema !== SCHEMA || data.outputs === undefined || typeof data.outputs !== "object") return null;
     const hit = data.outputs[output];
     if (hit === undefined || typeof hit.program !== "string" || typeof hit.size !== "number" || typeof hit.mtimeMs !== "number") return null;
-    return {
-      program: hit.program,
-      size: hit.size,
-      mtimeMs: hit.mtimeMs,
-      ...(typeof hit.scriptcMs === "number" ? { scriptcMs: hit.scriptcMs } : {}),
-      ...(Array.isArray(hit.data) && hit.data.every((name) => typeof name === "string")
-        ? { data: hit.data as string[] }
-        : {}),
-    };
+    const record: BuildRecord = { program: hit.program, size: hit.size, mtimeMs: hit.mtimeMs };
+    if (typeof hit.scriptcMs === "number") record.scriptcMs = hit.scriptcMs;
+    if (Array.isArray(hit.data) && hit.data.every((name) => typeof name === "string")) record.data = hit.data as string[];
+    return record;
   } catch {
     return null;
   }

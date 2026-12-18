@@ -4,7 +4,7 @@
 // map, so an exception points at the developer's TypeScript lines.
 
 import { join } from "node:path";
-import { context, type BuildContext } from "esbuild";
+import { context, type BuildContext, type BuildOptions } from "esbuild";
 import { prepareBuildDir, writeBuildFile } from "./build-dir.ts";
 import type { AppBuild } from "./build.ts";
 import { jsxSettings } from "./build.ts";
@@ -107,9 +107,29 @@ export function devBundleOptions(
   jsx: ReturnType<typeof jsxSettings>,
 ): Parameters<typeof context>[0] {
   const automatic = jsx.jsx !== "react";
+  // Each JSX mode is its own object literal: the bundle is built by the compiled CLI too, and
+  // scriptc reads an object literal's shape at compile time, so the options can't be assigned
+  // afterwards or spread from a conditional.
+  return automatic
+    ? {
+        ...bundleOptions(entry, outfile, appDir),
+        jsx: "automatic",
+        jsxImportSource: jsx.jsxImportSource,
+        jsxDev: jsx.jsx === "react-jsxdev",
+      }
+    : {
+        ...bundleOptions(entry, outfile, appDir),
+        jsx: "transform",
+        jsxFactory: jsx.jsxFactory,
+        jsxFragment: jsx.jsxFragmentFactory,
+      };
+}
+
+/** The options every dev bundle is built with, whatever its JSX mode. */
+function bundleOptions(entry: string, bundle: string, appDir: string): BuildOptions {
   return {
     entryPoints: [entry],
-    outfile,
+    outfile: bundle,
     bundle: true,
     format: "iife",
     platform: "browser",
@@ -131,9 +151,6 @@ export function devBundleOptions(
     // rename, so a link planted at either name is replaced rather than written through.
     write: false,
     define: { "process.env.NODE_ENV": '"development"' },
-    ...(automatic
-      ? { jsx: "automatic" as const, jsxImportSource: jsx.jsxImportSource, jsxDev: jsx.jsx === "react-jsxdev" }
-      : { jsx: "transform" as const, jsxFactory: jsx.jsxFactory, jsxFragmentFactory: jsx.jsxFragmentFactory }),
   };
 }
 

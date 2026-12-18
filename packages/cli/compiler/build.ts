@@ -1,29 +1,31 @@
 // The build pipeline behind native: HTML/CSS/TS app -> native executable, plus the data a dev
 // build reloads. Kept apart from cli.ts so the dev command uses the same steps as build.
 
-import { declNames, hoistableDecl, identifiersOf, importPath, inPlaceNames, isJs, scriptStatements, splitVar, topLevelDeclarations, windowAliases, withDomImports, windowVarNames, implicitGlobals } from "./scripts.ts";
+import { declNames, hoistableDecl, identifiersOf, importPath, inPlaceNames, isJs, scriptStatements, splitVar, topLevelDeclarations, windowAliases, setFeatureGlobalsFile, withDomImports, windowVarNames, implicitGlobals } from "./scripts.ts";
 import { withoutSdkWarnings } from "./build-output.ts";
-import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, existsSync, statSync, lstatSync, readdirSync, rmSync, unlinkSync, symlinkSync, readlinkSync, realpathSync, renameSync, linkSync } from "node:fs";
+import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, existsSync, statSync, lstatSync, readdirSync, rmSync, unlinkSync, symlinkSync, readlinkSync, realpathSync, renameSync, linkSync, type Stats } from "node:fs";
 import { dirname, join, relative, resolve, basename, extname, sep } from "node:path";
-import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { availableParallelism, tmpdir, totalmem } from "node:os";
-import { builtinModules, createRequire, registerHooks } from "node:module";
+import { createRequire } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { installedPackage, nodeModulesDirs } from "./installed.ts";
 import { Diagnostics } from "./diagnostics.ts";
 import { domGlobalsModule, nodeDeclaredGlobals } from "./dom-globals.ts";
-import { applyHostLink, buildTarget, buildingWindows, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSources, hostSourceDigest, isCompositorBackend, prepareMetalShaders, windowsSqliteImportLibrary, MACOS } from "./native-host.ts";
+import { applyHostLink, buildTarget, buildingWindows, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSources, hostSourceDigest, isCompositorBackend, isPlatformSource, prepareMetalShaders, windowsSqliteImportLibrary, MACOS } from "./native-host.ts";
 import { windowsIconObject } from "./windows-icon.ts";
 import { compileApp, type CompiledApp, type HandlerAttribute, type ScriptFile } from "./compile.ts";
 import { AssetBundle, assertInsideOutput, clearBundleDir, copyBundle, dirChain, installRuntimeDataFile, linkedComponent, makeChain, publicDirOf, removeStaleRuntimeLinks, type BundleCopy, type BundleFile, type DirChain } from "./bundle.ts";
 import { clearToolOutput, copyIntoBuildDir, ensureBuildSubdir, prepareBuildDir, removeBuildPath, writeBuildFile } from "./build-dir.ts";
+import { elementSetFor, scanElementSet, writeElementSet, type ElementSet } from "./element-set.ts";
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
-import { BuildCache, cacheEnabled, fastKey, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
+import { BuildCache, cacheEnabled, fastKey, hashText, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
+import { FEATURES_FILE, FEATURES_SPECIFIER, below, featuresSource, scanFeatures, transparentRenderer, type FeatureScan, type Source as FeatureSource } from "./features.ts";
 import { findScriptc } from "./scriptc.ts";
 export { findScriptc } from "./scriptc.ts";
-import { IMPORT_CONDITIONS, REQUIRE_CONDITIONS, NATIVE_CONDITION } from "./conditions.ts";
+import { IMPORT_CONDITIONS, REQUIRE_CONDITIONS } from "./conditions.ts";
 export { IMPORT_CONDITIONS, REQUIRE_CONDITIONS } from "./conditions.ts";
 import { PAGE_TABLES_DIR, PAGE_TABLES_FILE } from "../shared/page-tables.ts";
 import { writeUpdateConfig } from "./updates.ts";
@@ -31,8 +33,9 @@ import { BuildProgress, parseTimingLine, type TimingEvent } from "./progress.ts"
 import { appInfoOf, bundledInfo, type AppInfo } from "./app-info.ts";
 import { packageMacApp } from "./package-macos.ts";
 import { writeDevSources } from "./source-map.ts";
+import { resolveModule } from "./resolve.ts";
+import { ROOT } from "./root.ts";
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const RUNTIME = join(ROOT, "runtime");
 const HOST = join(ROOT, "host");
 export const color = process.stderr.isTTY ?? false;
@@ -129,62 +132,14 @@ function sourceFileFor(path: string): string | null {
   return null;
 }
 
-const PROBE = "native-probe:";
-/** The file a probe resolves from, set for the duration of one resolveSpecifier call. */
-let probeParent: string | null = null;
-const esmResolve = typeof registerHooks === "function";
-
-// A package's "import" condition names the ESM build, which is the one an app's `import` runs;
-// require() would find its CommonJS build instead, whose requires scriptc can't compile.
-// import.meta.resolve only ever resolves from native's own file, so a resolve hook hands the
-// loader the app file to resolve from. The runtime's own condition goes with Node's, so a package
-// that ships a `native` build resolves to it here exactly as it does in the dev bundle.
-if (esmResolve) {
-  registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (probeParent !== null && specifier.startsWith(PROBE)) {
-        return nextResolve(specifier.slice(PROBE.length), {
-          ...context,
-          parentURL: probeParent,
-          conditions: probeConditions(context.conditions),
-        });
-      }
-      return nextResolve(specifier, context);
-    },
-  });
-}
-
-/** Node's resolve conditions with the runtime's and the browser's added in front, once each: the
- *  set an exports object is read with is the one IMPORT_CONDITIONS names, plus whatever else the
- *  running Node accepts (its `module-sync`, for one). Node keeps the process's conditions; a
- *  package that ships a `native`, `browser` or `node` build resolves by its own key order, the
- *  same way the dev bundle's esbuild resolves it. */
-function probeConditions(conditions: readonly string[] | undefined): string[] {
-  const merged = [NATIVE_CONDITION, "browser", ...(conditions ?? [])];
-  return merged.filter((condition, index) => merged.indexOf(condition) === index);
-}
-
 /** The file a specifier names, resolved as Node's ESM loader would from the importing file, so
  *  the app's own node_modules is searched (where its dependencies are installed). */
 function resolveSpecifier(spec: string, fromFile: string, appDir: string): string | null {
+  // A package's "import" condition names the ESM build, which is the one an app's `import` runs;
+  // require() would find its CommonJS build instead, whose requires scriptc can't compile.
   const from = (parent: string): string | null => {
-    if (esmResolve) {
-      probeParent = pathToFileURL(resolve(parent)).href;
-      try {
-        return sourceFileFor(fileURLToPath(import.meta.resolve(PROBE + spec)));
-      } catch {
-        return null; // a Node builtin, or a package that isn't installed
-      } finally {
-        probeParent = null;
-      }
-    }
-    // Node before 22.15 has no synchronous resolve hook. A require made beside the file finds the
-    // same node_modules, though with require's conditions (a package's CommonJS build).
-    try {
-      return sourceFileFor(createRequire(join(dirname(parent), "_.js")).resolve(spec));
-    } catch {
-      return null; // a Node builtin, or a package that isn't installed
-    }
+    const found = resolveModule(spec, parent, "import");
+    return found === null ? null : sourceFileFor(found);
   };
   const hit = from(fromFile);
   if (hit !== null) return hit;
@@ -199,89 +154,22 @@ function resolveSpecifier(spec: string, fromFile: string, appDir: string): strin
  *  through the extensions and index files require tries. A path Node won't resolve, but a bundler
  *  would have (an extensionless import of a .ts source), is tried as a source file. */
 function resolveRequired(spec: string, fromFile: string, appDir: string): string | null {
-  // A bare require resolves through the package's own exports map first, with the conditions a
-  // require takes here (native, then require/node/browser/default): Node's createRequire can't be
-  // given the runtime's condition, and the dev bundle's esbuild can, so a package that ships a
-  // native CommonJS build beside its plain one must be read the same way by both.
+  // A bare require, and one the runtime's conditions choose, resolves through the same resolver an
+  // import does, with the conditions a require takes here (see resolve.ts): a package that ships a
+  // native CommonJS build beside its plain one is read the same way by the build and the dev
+  // bundle's esbuild.
   const bareSpec = !spec.startsWith(".") && !spec.startsWith("/") && !/^[a-z][a-z0-9+.-]*:/i.test(spec);
-  if (spec.startsWith("#")) {
-    const mappedImport = requiredImportsFile(spec, fromFile, appDir);
-    if (mappedImport !== null) return mappedImport;
-  } else if (bareSpec) {
-    const mapped = requiredExportsFile(spec, fromFile, appDir);
-    if (mapped !== null) return mapped;
-  }
   const from = (parent: string): string | null => {
     const dir = dirname(parent);
-    try {
-      return copyableFile(sourceFileFor(createRequire(join(dir, "_.js")).resolve(spec)) ?? "");
-    } catch {
-      // A Node builtin, an uninstalled package, or a resolution require's own rules won't take.
-    }
+    const found = resolveModule(spec, parent, "require");
+    // Null for a Node builtin, an uninstalled package, or a resolution require's own rules won't take.
+    if (found !== null) return copyableFile(sourceFileFor(found) ?? "");
     if (!spec.startsWith(".") && !spec.startsWith("/")) return null;
     return copyableFile(sourceFileFor(resolve(dir, spec)) ?? "");
   };
   const hit = from(fromFile);
   if (hit !== null) return hit;
   return bareSpec ? from(join(appDir, "_.js")) : null;
-}
-
-/** The JavaScript a package's exports map names for a require of `spec`, with the conditions a
- *  require accepts (REQUIRE_CONDITIONS). The `types` condition names a declaration, not the code
- *  a copy runs, so it is skipped. Null when the package has no exports map for the subpath, and
- *  the caller falls back to Node's own resolution. */
-function requiredExportsFile(spec: string, fromFile: string, appDir: string): string | null {
-  // A builtin is the host's, never a package of the same name: the dev bundle leaves "events" (and
-  // every other builtin) to the island's Node require, and a build that vendored a userland
-  // package called "events" would run different code.
-  if (builtinModules.indexOf(spec) >= 0) return null;
-  const pkg = packageNameOf(spec);
-  const parts = spec.split("/");
-  const subpath = spec.startsWith("@") ? parts.slice(2).join("/") : parts.slice(1).join("/");
-  const found = resolvePackageDir(pkg, fromFile) ?? resolvePackageDir(pkg, join(appDir, "_.js"));
-  if (found === null) return null;
-  const map = found.data.exports;
-  // `exports` may be one string or an array for the root, or the subpath/condition object. Any
-  // form it takes decides the entry; `main` is only for a package with no `exports` at all.
-  if (map !== undefined && map !== null) {
-    let entry: { value: any; match: string } | null = null;
-    if (typeof map === "string" || Array.isArray(map)) {
-      if (subpath === "") entry = { value: map, match: "" };
-    } else if (typeof map === "object") {
-      // The map may key subpaths ("./x") or conditions for the root (native/require/default): an
-      // object with no subpath key is the root entry's condition object.
-      const keys = Object.keys(map);
-      const bySubpath = keys.some((key) => key === "." || key.startsWith("./"));
-      entry = bySubpath
-        ? exportsEntry(map, subpath === "" ? "." : "./" + subpath)
-        : subpath === "" ? { value: map, match: "" } : null;
-    }
-    if (entry === null) return null;
-    const file = exportsRuntimeFile(entry.value, found.dir, entry.match, REQUIRE_CONDITIONS);
-    return file === null ? null : copyableFile(sourceFileFor(file) ?? "");
-  }
-  if (subpath === "" && typeof found.data.main === "string") {
-    return copyableFile(sourceFileFor(join(found.dir, found.data.main)) ?? "");
-  }
-  return null;
-}
-
-/** The file a package's own `imports` map (`#internal`) names for a require, with the conditions a
- *  require accepts. Node's createRequire can't be given the runtime's condition, so the map is
- *  read here, and the bundle's esbuild resolves the same entry from its own conditions. */
-function requiredImportsFile(spec: string, fromFile: string, appDir: string): string | null {
-  const scope = packageScope(fromFile);
-  if (scope === null) return null;
-  const value = importsValue(scope.data.imports, spec);
-  if (value === undefined) return null;
-  // The chosen target is a relative path inside the package, or a bare package specifier: a bare
-  // one resolves through that package's exports map with the same conditions, as esbuild does.
-  const target = runtimeTarget(value, REQUIRE_CONDITIONS);
-  if (target === null) return null;
-  if (target.startsWith("./") || target.startsWith("../") || target.startsWith("/")) {
-    return copyableFile(sourceFileFor(join(scope.dir, target)) ?? "");
-  }
-  return requiredExportsFile(target, join(scope.dir, "_.js"), appDir);
 }
 
 /** The file itself when this build can copy it, null when it holds nothing to copy ("" included,
@@ -911,31 +799,139 @@ export function declarationsLoadDomLib(buildDir: string): boolean {
   return walk(buildDir);
 }
 
-/** The tsconfig scriptc reads beside the build, naming the JSX mode the app asked for. It lives
- *  in .native so scriptc finds it from every copied source and the app's own tsconfig can stay
- *  where it is (with settings, such as paths, that mean nothing from here). */
-function writeJsxTsconfig(buildDir: string, srcOut: string, jsx: JsxSettings): void {
+/** The `paths` and `baseUrl` a tsconfig names, following its `extends` chain: the settings a
+ *  build's generated tsconfig keeps when it extends the app's own. Per TypeScript, the nearest
+ *  `paths` map and the nearest `baseUrl` win independently, and a `paths` map written without a
+ *  `baseUrl` resolves against the directory of the config that declares it. */
+function appPathOptions(appDir: string): { baseUrl: string | null; paths: { [key: string]: unknown } | null; pathsDir: string | null } {
+  const read = (file: string, depth: number): { baseUrl: string | null; paths: { [key: string]: unknown } | null; pathsDir: string | null } | null => {
+    if (depth > 8) return null;
+    let cfg: any;
+    try {
+      cfg = parseJsonc(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+    } catch {
+      return null;
+    }
+    if (cfg === null || typeof cfg !== "object") return null;
+    let inherited: { baseUrl: string | null; paths: { [key: string]: unknown } | null; pathsDir: string | null } = { baseUrl: null, paths: null, pathsDir: null };
+    const parents = typeof cfg.extends === "string" ? [cfg.extends] : Array.isArray(cfg.extends) ? cfg.extends.filter((v: any) => typeof v === "string") : [];
+    // An array `extends` applies its configs in order; a later one overrides only the options
+    // it sets, so paths and baseUrl from an earlier entry survive.
+    for (const spec of parents) {
+      const parent = extendsFile(spec, dirname(file));
+      if (parent === null) continue;
+      const value = read(parent, depth + 1);
+      if (value === null) continue;
+      if (value.baseUrl !== null) inherited.baseUrl = value.baseUrl;
+      if (value.paths !== null) {
+        inherited.paths = value.paths;
+        inherited.pathsDir = value.pathsDir;
+      }
+    }
+    const options = cfg.compilerOptions !== null && typeof cfg.compilerOptions === "object" ? cfg.compilerOptions : {};
+    const baseUrl = typeof options.baseUrl === "string" ? resolve(dirname(file), options.baseUrl) : inherited.baseUrl;
+    // A config's own `paths` replaces the inherited map; the file that declares it is the base
+    // its entries resolve against when no `baseUrl` applies.
+    if (options.paths !== null && typeof options.paths === "object") {
+      return { baseUrl, paths: options.paths, pathsDir: dirname(file) };
+    }
+    return { baseUrl, paths: inherited.paths, pathsDir: inherited.pathsDir };
+  };
+  const file = join(appDir, "tsconfig.json");
+  if (!existsSync(file)) return { baseUrl: null, paths: null, pathsDir: null };
+  return read(file, 0) ?? { baseUrl: null, paths: null, pathsDir: null };
+}
+
+/** A path mapping rewritten from the directory that declared it to another directory, keeping
+ *  any `*` pattern. A value that is not a string is left as written. */
+function rebasePaths(paths: { [key: string]: unknown }, fromDir: string, toDir: string): { [key: string]: unknown } {
+  const rebase = (entry: string): string => {
+    const star = entry.indexOf("*");
+    const head = star < 0 ? entry : entry.slice(0, star);
+    const tail = star < 0 ? "" : entry.slice(star);
+    const slash = head.endsWith("/");
+    const base = slash ? head.slice(0, -1) : head;
+    let rel = relative(toDir, resolve(fromDir, base === "" ? "." : base)).split("\\").join("/");
+    if (rel === "") rel = ".";
+    else if (!rel.startsWith(".")) rel = "./" + rel;
+    // A pattern that starts with the wildcard keeps the matched text directly under the
+    // original base, so the directory separator goes before the whole entry.
+    if (star === 0) return rel === "." ? entry : rel + "/" + entry;
+    return rel + (slash ? "/" : "") + tail;
+  };
+  const out: { [key: string]: unknown } = {};
+  for (const [key, value] of Object.entries(paths)) {
+    out[key] = Array.isArray(value) ? value.map((entry) => (typeof entry === "string" ? rebase(entry) : entry)) : value;
+  }
+  return out;
+}
+
+/** The tsconfig scriptc reads beside the build: the program's entry, the JSX mode the app asked
+ *  for, and the `@native/features` mapping to the generated feature module. It extends the app's
+ *  own tsconfig when there is one, and carries the app's `paths` and `baseUrl` into this
+ *  directory so those settings resolve where they did. */
+export function writeBuildTsconfig(buildDir: string, appDir: string, srcOut: string, jsx: JsxSettings | null): void {
   // scriptc requires null and undefined to be distinct static types, as its inherited default
   // has them; only the JSX options come from the app's own tsconfig. The automatic runtime's
   // import source is an absolute path, so every JSX file reaches the build's own runtime
   // whatever directory it sits in.
-  const compilerOptions: { [key: string]: string | boolean } = { jsx: jsx.jsx, strictNullChecks: true };
-  if (jsx.jsx === "react-jsx" || jsx.jsx === "react-jsxdev") {
-    compilerOptions.jsxImportSource = join(srcOut, JSX_SHIM);
-  } else if (jsx.jsx === "react") {
-    compilerOptions.jsxFactory = jsx.jsxFactory;
-    compilerOptions.jsxFragmentFactory = jsx.jsxFragmentFactory;
+  const compilerOptions: { [key: string]: unknown } = { strictNullChecks: true };
+  if (jsx !== null) {
+    compilerOptions.jsx = jsx.jsx;
+    if (jsx.jsx === "react-jsx" || jsx.jsx === "react-jsxdev") {
+      compilerOptions.jsxImportSource = join(srcOut, JSX_SHIM);
+    } else if (jsx.jsx === "react") {
+      compilerOptions.jsxFactory = jsx.jsxFactory;
+      compilerOptions.jsxFragmentFactory = jsx.jsxFragmentFactory;
+    }
   }
+  writeBuildTsconfigFor(buildDir, appDir, compilerOptions, join(buildDir, FEATURES_FILE));
+}
+
+/**
+ * Writes the tsconfig a generated project reads. It extends the app's own tsconfig — the settings
+ * a build keeps, so a project the compiler analyzes and a build agree on the app's strictness and
+ * library — and carries the app's `paths` and `baseUrl` into `dir` so those resolve where they
+ * did. `features` is the feature module the `@native/features` specifier points at.
+ */
+export function writeBuildTsconfigFor(dir: string, appDir: string, compilerOptions: { [key: string]: unknown }, features: string): void {
+  const own = join(appDir, "tsconfig.json");
+  const appOptions = appPathOptions(appDir);
+  const toDir = (path: string): string => relative(dir, path).split("\\").join("/") || ".";
+  // With a baseUrl, path entries resolve against it. Without one, they resolve against the
+  // directory of the config that declared them, so a config here rebases each entry to this
+  // directory rather than inventing a baseUrl.
+  let baseDir = dir;
+  let paths = appOptions.paths;
+  if (appOptions.baseUrl !== null) {
+    baseDir = appOptions.baseUrl;
+    compilerOptions.baseUrl = toDir(baseDir);
+  } else if (paths === null) {
+    baseDir = appDir;
+    compilerOptions.baseUrl = toDir(baseDir);
+  } else {
+    paths = rebasePaths(paths, appOptions.pathsDir ?? appDir, dir);
+  }
+  const featuresPath = relative(baseDir, features).split("\\").join("/");
+  compilerOptions.paths = {
+    ...(paths ?? {}),
+    [FEATURES_SPECIFIER]: [featuresPath.startsWith(".") ? featuresPath : "./" + featuresPath],
+  };
   // The entry and what it imports are the program. Left to itself, the compiler also takes every
-  // file under the build dir as a root, and a declaration file it is handed that way is one it
+  // file under the project dir as a root, and a declaration file it is handed that way is one it
   // can't load; the declarations the build copies for a vendored module are read through the
   // import that names them instead.
-  writeBuildFile(buildDir, join(buildDir, "tsconfig.json"), JSON.stringify({ files: ["./entry.ts"], compilerOptions }, null, 2) + "\n");
+  const config: { [key: string]: unknown } = { files: ["./entry.ts"], compilerOptions };
+  if (existsSync(own)) {
+    const relativeOwn = relative(dir, own).split("\\").join("/");
+    config["extends"] = relativeOwn.startsWith(".") ? relativeOwn : "./" + relativeOwn;
+  }
+  writeBuildFile(dir, join(dir, "tsconfig.json"), JSON.stringify(config, null, 2) + "\n");
 }
 
 /** True when the tsconfig the build reads names the browser's DOM library in `lib`, so a build
  *  without JSX already type-checks against lib.dom.d.ts. */
-function appNamesDomLib(buildDir: string): boolean {
+export function appNamesDomLib(buildDir: string): boolean {
   const seen = new Set<string>();
   const read = (file: string): string[] | null => {
     if (seen.has(file) || seen.size > 8) return null;
@@ -978,13 +974,9 @@ function extendsFile(spec: string, fromDir: string): string | null {
     }
     return null;
   }
-  const require = createRequire(join(fromDir, "_.js"));
   for (const candidate of [spec, spec + ".json", spec + "/tsconfig.json"]) {
-    try {
-      return require.resolve(candidate);
-    } catch {
-      // try the next spelling
-    }
+    const found = resolveModule(candidate, join(fromDir, "_.js"), "require");
+    if (found !== null && existsSync(found)) return found;
   }
   return null;
 }
@@ -1044,17 +1036,6 @@ function packageManifest(pkg: string, file: string): { dir: string; data: any } 
     dir = up;
   }
 }
-
-/** The type declarations an exports-map entry names. Only a `types` condition names one: the
- *  other conditions name the JavaScript that runs, which a copy must not be checked against. The
- *  condition's own value may be an object, as DefinitelyTyped writes it. */
-/** The conditions a bare import resolves with (see conditions.ts): a CommonJS declaration takes
- *  the package's `require` build, an ES module declaration its `import` build, and both take the
- *  runtime's `native` build ahead of them. A dual package names different types for the two, and
- *  picking the wrong one hands the program the other module's types. `node` is a condition of the
- *  runtime scriptc produces and `default` is the catch-all; the map's own key order decides among
- *  the conditions the importing declaration accepts, as Node and TypeScript resolve an exports
- *  object, so these lists name what is accepted, not an order. */
 
 /** Whether an exports or imports map key is a condition this resolution accepts: `types` names a
  *  declaration outright, `default` is the fallback, and the rest are the importing module's. */
@@ -1119,34 +1100,6 @@ function exportsFile(value: any, dir: string, match: string, conditions: readonl
   for (const key of Object.keys(value)) {
     if (!acceptedCondition(key, conditions)) continue;
     const hit = exportsFile(value[key], dir, match, conditions);
-    if (hit !== null) return hit;
-  }
-  return null;
-}
-
-/** The JavaScript file an exports-map value names, following its conditions: `types` names a
- *  declaration rather than code, so it never answers here. */
-function exportsRuntimeFile(value: any, dir: string, match: string, conditions: readonly string[]): string | null {
-  const target = runtimeTarget(value, conditions, match);
-  return target === null ? null : join(dir, target);
-}
-
-/** The target string an exports/imports map value names under these conditions, with a `*` match
- *  substituted. The target may be relative to the package or a bare specifier; the caller decides
- *  how to resolve it. */
-function runtimeTarget(value: any, conditions: readonly string[], match: string = ""): string | null {
-  if (typeof value === "string") return value.replace(/\*/g, match);
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const hit = runtimeTarget(item, conditions, match);
-      if (hit !== null) return hit;
-    }
-    return null;
-  }
-  if (value === null || typeof value !== "object") return null;
-  for (const key of Object.keys(value)) {
-    if (key === "types" || !acceptedCondition(key, conditions)) continue;
-    const hit = runtimeTarget(value[key], conditions, match);
     if (hit !== null) return hit;
   }
   return null;
@@ -1600,6 +1553,27 @@ export function devDataPath(appDir: string): string {
   return join(appDir, ".native", DEV_DATA);
 }
 
+/** Computes and writes the build's element-set fact; returns it for the cache entry. */
+function recordElementSet(buildDir: string, pageTags: readonly string[]): ElementSet {
+  const set = elementSetFor(buildDir, pageTags);
+  writeElementSet(buildDir, set);
+  if (process.env["NATIVE_ELEMENT_SET"] === "1") {
+    console.error(`native: element set ${set.tags.length} tags ` +
+      `(${set.complete ? "complete" : "incomplete"}): ${set.tags.join(" ")}`);
+  }
+  return set;
+}
+
+/** The page's tag list from a written page-tables file, or [] when it has none. */
+function readPageTags(file: string): string[] {
+  try {
+    const data = JSON.parse(readFileSync(file, "utf8")) as { tags?: unknown };
+    return Array.isArray(data.tags) ? data.tags.filter((tag): tag is string => typeof tag === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 /** Writes the compiled tables to a file a runtime reads them from, replacing it atomically: a
  *  run that is starting reads either the old tables or the new ones. `buildDir` says the file is
  *  the build directory's, written through writeBuildFile; a bundle's tables directory is refused
@@ -1637,47 +1611,201 @@ export function writePageData(resources: string, app: CompiledApp, root: string 
   writeTables(pageDataPath(resources), app, root);
 }
 
+/** The canvas-family class names a page may name without ever building a
+ * canvas: their modules still have to be linked, or the class is an empty
+ * stub and the page's pixel buffers break. */
+const CANVAS_CLASSES =
+  /\b(?:CanvasRenderingContext2D|CanvasGradient|CanvasPattern|ImageData|Path2D|OffscreenCanvas|ImageBitmap|ImageBitmapRenderingContext|DOMMatrix|DOMMatrixReadOnly|DOMPoint|DOMRect|TextMetrics)\b/;
+
+/** The getContext calls in `code`, by their literal kind. A call whose kind is
+ * a template literal or any other expression is dynamic: the build cannot
+ * prove which kind it is, so both stay. */
+function contextKinds(code: string): { two: boolean; webgl: boolean; dynamic: boolean; any: boolean } {
+  let two = false;
+  let webgl = false;
+  let dynamic = false;
+  let any = false;
+  const re = /\bgetContext\s*\(/g;
+  for (let m = re.exec(code); m !== null; m = re.exec(code)) {
+    any = true;
+    let i = m.index + m[0].length;
+    while (i < code.length && /\s/.test(code[i]!)) i++;
+    const quote = code[i];
+    if (quote === '"' || quote === "'") {
+      let value = "";
+      for (i++; i < code.length && code[i] !== quote; i++) {
+        if (code[i] === "\\" && i + 1 < code.length) i++;
+        value += code[i];
+      }
+      if (value === "2d") two = true;
+      else if (value === "webgl" || value === "webgl2" || value === "experimental-webgl") webgl = true;
+      else dynamic = true;
+    } else {
+      // A template literal, an identifier, a member expression: the kind is
+      // not a plain string here, so both context kinds stay available.
+      dynamic = true;
+    }
+  }
+  return { two, webgl, dynamic, any };
+}
+
+/** What the page's sources can reach of the canvas surface. `code` is every
+ * module in the app's import graph plus its inline handlers; `complete` is
+ * false when a source could not be read, in which case both kinds stay. */
+export function canvasFeatureUse(html: string, code: string, complete = true): { two: boolean; webgl: boolean } {
+  if (!complete) return { two: true, webgl: true };
+  const classes = CANVAS_CLASSES.test(code);
+  const webglClasses = /\bWebGL2RenderingContext\b/.test(code);
+  const kinds = contextKinds(code);
+  const canBuildCanvas =
+    /<canvas[\s>]/i.test(html) || /createElement\s*\(\s*["']canvas["']\s*\)/.test(code);
+  if (!canBuildCanvas && !classes && !webglClasses && !kinds.any) return { two: false, webgl: false };
+  // A named canvas-family class keeps the 2D module even with no canvas tag.
+  const two = classes || kinds.two || kinds.dynamic || (kinds.any && !kinds.webgl) || (!kinds.any && !webglClasses);
+  const webgl = webglClasses || kinds.webgl || kinds.dynamic;
+  return { two, webgl };
+}
+
+/** Reads the page and every module the build copied into `sources`, plus the
+ * page's inline handlers. `complete` is false when any source could not be
+ * read: the caller then keeps both context kinds rather than guess. */
+export function canvasFeatureSources(
+  htmlPath: string,
+  sources: string,
+  handlers: readonly { code: string }[],
+  scripts: readonly { text: string; path: string | null }[],
+): { html: string; code: string; complete: boolean } {
+  let html = "";
+  let complete = true;
+  try {
+    html = readFileSync(htmlPath, "utf8");
+  } catch {
+    complete = false;
+  }
+  // Every page script: inline text as parsed, and an external file's own
+  // bytes. The module graph below adds the modules the page imports.
+  const parts: string[] = handlers.map((h) => h.code);
+  for (const script of scripts) {
+    parts.push(script.text);
+    if (script.path === null) continue;
+    try {
+      parts.push(readFileSync(script.path, "utf8"));
+    } catch {
+      complete = false;
+    }
+  }
+  const walk = (dir: string): void => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      complete = false;
+      return;
+    }
+    for (const entry of entries) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (/\.(?:ts|tsx|js|jsx|mjs|cjs)$/.test(entry.name)) {
+        try {
+          parts.push(readFileSync(path, "utf8"));
+        } catch {
+          complete = false;
+        }
+      }
+    }
+  };
+  walk(sources);
+  const code = parts.join("\n");
+  // A page can make its canvas through any element-creating API, not only a literal
+  // `createElement("canvas")`: `createElement(tag)`, `innerHTML`, `insertAdjacentHTML` and friends
+  // can make one at run time. The element-set scan (#1090) is complete only when every such API
+  // names its tag literally; when it can't, keep both context kinds rather than drop the one the
+  // page will ask for. A false "incomplete" only costs bytes; a false "complete" changes behavior.
+  return { html, code, complete: complete && scanElementSet(code).complete };
+}
+
 /** A page's scripts as one string: the dev command rebuilds when this changes, since a script
  *  cannot be applied to a running process. */
 export function scriptSignature(scripts: { path: string | null; text: string }[]): string {
   return scripts.map((s) => (s.path !== null ? `file:${s.path}` : `inline:${s.text}`)).join("\u0000");
 }
 
+/** A line of an app's own source: the file as the app names it, and the line in it. */
+export interface SourceLine {
+  file: string;
+  line: number;
+}
+
+/** The module a page's classic scripts share, and where each of its lines was written: a line the
+ *  writer added itself has no origin, since it is the build's, not the app's. */
+export interface ClassicScriptsFile {
+  file: string;
+  /** One entry per line of the module, in order. */
+  origins: readonly (SourceLine | null)[];
+}
+
+/** Whether the module writeClassicScripts writes is type-checked: every script in it is a
+ *  TypeScript file. A page that mixes in a JavaScript or inline script gets a module the compiler
+ *  is told to leave unchecked, so a type error in its TypeScript scripts is not a build's error. */
+export function classicScriptsTypeChecked(classic: ScriptFile[]): boolean {
+  return classic.length > 0 && classic.every((s) => s.path !== null && /\.[cm]?tsx?$/.test(s.path));
+}
+
 /**
  * Writes the one module a page's classic scripts share, in document order, with the page's handler
  * attributes attached in that scope before the first of them runs. A name a script leaves on the
- * window is bound for the scripts after it, as a browser's global object does. Returns the file.
+ * window is bound for the scripts after it, as a browser's global object does. Returns the file and
+ * the source line each of its lines came from, which `native check` reports a finding against.
  *
  * The module is TypeScript when every script in it is (so they keep their checking), and plain
  * JavaScript otherwise; a page that mixes the two loses the checking of its TypeScript scripts,
  * which is the price of their sharing one scope. Inline scripts are JavaScript already.
  */
-function writeClassicScripts(srcOut: string, classic: ScriptFile[], handlers: HandlerAttribute[], appDir: string, htmlPath: string): string {
-  const ts = classic.filter((s) => s.path !== null && /\.[cm]?tsx?$/.test(s.path));
-  const allTs = ts.length === classic.length;
-  const mixed = ts.length > 0 && !allTs;
+export function writeClassicScripts(srcOut: string, classic: ScriptFile[], handlers: HandlerAttribute[], appDir: string, htmlPath: string): ClassicScriptsFile {
+  const allTs = classicScriptsTypeChecked(classic);
+  const mixed = !allTs && classic.some((s) => s.path !== null && /\.[cm]?tsx?$/.test(s.path));
   const out = join(srcOut, allTs || mixed ? ".scripts.ts" : ".scripts.js");
   const lines: string[] = [];
+  // The source line each line of the module came from, so a type error the compiler reports in
+  // the module can be reported against the script the author wrote.
+  const origins: (SourceLine | null)[] = [];
+  const emit = (text: string, from: SourceLine | null = null): void => {
+    const parts = text.split("\n");
+    for (let i = 0; i < parts.length; i++) {
+      lines.push(parts[i]);
+      origins.push(from === null ? null : { file: from.file, line: from.line + i });
+    }
+  };
+  /** The line of a script's own text an offset into it sits on, 1-based. */
+  const lineAt = (text: string, at: number): number => {
+    let line = 1;
+    for (let i = 0; i < at && i < text.length; i++) if (text[i] === "\n") line++;
+    return line;
+  };
+  /** Where a statement of a file script was written; an inline script has no file to report. */
+  const statementLine = (s: ScriptFile, statement: { text: string; at: number }): SourceLine | null =>
+    s.path === null ? null : { file: s.path, line: lineAt(s.text, statement.at) };
   // The pragma has to be the file's first line, which is why the banner follows it. A page of
   // JavaScript gets it too: its scripts are compiled as JavaScript, not checked as TypeScript,
   // and a minified bundle's inferred types (a `window.x = x` the page never wrote, a nullable
   // minified name) are not the page's errors. A TypeScript script in the page keeps its checks.
-  if (!allTs) lines.push("// @ts-nocheck");
-  lines.push("// Generated by native: the page's classic scripts, in document order and in one scope.");
-  lines.push(`import { reportUncaughtError } from ${JSON.stringify(importPath(dirname(out), join(RUNTIME, "window.ts")))};`);
+  if (!allTs) emit("// @ts-nocheck");
+  emit("// Generated by native: the page's classic scripts, in document order and in one scope.");
+  emit(`import { reportUncaughtError } from ${JSON.stringify(importPath(dirname(out), join(RUNTIME, "window.ts")))};`);
   if (handlers.length > 0) {
-    lines.push(`import { attachHandler } from ${JSON.stringify(importPath(dirname(out), join(RUNTIME, "app.ts")))};`);
+    emit(`import { attachHandler } from ${JSON.stringify(importPath(dirname(out), join(RUNTIME, "app.ts")))};`);
     for (const h of handlers) {
-      lines.push(`attachHandler(${h.node}, ${JSON.stringify(h.type)}, function (this: any, event: any): any {`);
-      lines.push(h.code);
-      lines.push("});");
+      const at: SourceLine = { file: htmlPath, line: h.line };
+      emit(`attachHandler(${h.node}, ${JSON.stringify(h.type)}, function (this: any, event: any): any {`, at);
+      emit(h.code, at);
+      emit("});");
     }
   }
   // A declaration that stays in its script's try is block-scoped there; its value is copied
   // into this object as it initializes, which is how the scripts after it see the name at
   // the module's top level. A JavaScript page needs no type on the carrier: only a
   // TypeScript module checks the string index.
-  lines.push(allTs || mixed ? "const __nativeBound: any = {};" : "const __nativeBound = {};");
+  emit(allTs || mixed ? "const __nativeBound: any = {};" : "const __nativeBound = {};");
   const declared = topLevelDeclarations(classic.map((s) => s.text).join("\n"));
   const aliased = new Set<string>();
   const texts = classic.map((s) => s.text);
@@ -1728,14 +1856,14 @@ function writeClassicScripts(srcOut: string, classic: ScriptFile[], handlers: Ha
   // say) hoists to this scope too, and two `var`s of one name are one binding where a `let` and a
   // `var` would be a redeclaration error.
   for (const name of implicit) {
-    lines.push(allTs || mixed
+    emit(allTs || mixed
       ? `var ${name}: any = (window as any).${name};`
       : `var ${name} = window.${name};`);
   }
   for (let i = 0; i < classic.length; i++) {
     const s = classic[i];
     // A script sees its own element through document.currentScript while it runs.
-    lines.push(`document.currentScript = document.getElementsByTagName("script")[${s.order}];`);
+    emit(`document.currentScript = document.getElementsByTagName("script")[${s.order}];`);
     // A script's statements run inside a try: a throw stops that script only, as a browser's does,
     // and the next script still runs. A declaration stays where it stood, so the statements before
     // it run first, and only a name something outside the try can see is declared at the top too.
@@ -1743,16 +1871,17 @@ function writeClassicScripts(srcOut: string, classic: ScriptFile[], handlers: Ha
     // it. Two things a browser does differently: a function declared in a later script is callable
     // before that script runs, since modules hoist them all; and a let or const read before its
     // statement gives undefined here where a browser's temporal dead zone throws.
-    const decls: string[] = [];
-    const body: string[] = [];
+    const decls: { text: string; from: SourceLine | null }[] = [];
+    const body: { text: string; from: SourceLine | null }[] = [];
     const bound: string[] = [];
     for (let k = 0; k < statements[i].length; k++) {
       const st = statements[i][k];
+      const from = statementLine(s, st);
       // An ambient declaration says what exists rather than making it, so it can stand at the top
       // whatever its name is.
       const ambient = /^declare\b/.test(st.text);
       if (!st.decl || !(ambient || names[i][k].some((n) => shared.has(n)))) {
-        body.push(st.text);
+        body.push({ text: st.text, from });
         continue;
       }
       // A module binding is declared at the top and given its value where the statement stood.
@@ -1760,22 +1889,22 @@ function writeClassicScripts(srcOut: string, classic: ScriptFile[], handlers: Ha
       // whole, keeping its inferred types; anything else is split, so its initializer keeps its
       // place in the script (and a TypeScript page gets the split's explicit any).
       if (/^(?:const|let)\b/.test(st.text) && hoistableDecl(st.text, allDeclared)) {
-        decls.push(st.text);
+        decls.push({ text: st.text, from });
         continue;
       }
       const split = splitVar(st.text, allTs || mixed);
       if (split !== null) {
-        decls.push(split.decl);
-        if (split.inits !== "") body.push(split.inits);
+        decls.push({ text: split.decl, from });
+        if (split.inits !== "") body.push({ text: split.inits, from });
         continue;
       }
       // A shared let, const or class keeps its place and publishes each name as it initializes,
       // so its initializer still runs after the statements it uses.
       const inPlace = inPlaceNames(st.text);
-      if (inPlace === null) decls.push(st.text);
+      if (inPlace === null) decls.push({ text: st.text, from });
       else {
-        body.push(st.text);
-        body.push(inPlace.map((n) => `__nativeBound[${JSON.stringify(n)}] = ${n};`).join(" "));
+        body.push({ text: st.text, from });
+        body.push({ text: inPlace.map((n) => `__nativeBound[${JSON.stringify(n)}] = ${n};`).join(" "), from });
         for (const n of inPlace) bound.push(n);
       }
     }
@@ -1786,25 +1915,25 @@ function writeClassicScripts(srcOut: string, classic: ScriptFile[], handlers: Ha
     // The bundle is TypeScript when any script is: an arbitrary window property needs the cast
     // there, as Window's own type has no index signature.
     const windowWrite = (n: string): string => allTs || mixed ? `(window as any).${n} = ${n};` : `window.${n} = ${n};`;
-    for (const n of varNames) if (bound.indexOf(n) < 0) body.push(windowWrite(n));
+    for (const n of varNames) if (bound.indexOf(n) < 0) body.push({ text: windowWrite(n), from: null });
     // A name the script wrote to without declaring it is a window property too, written where
     // the script's own statements end as a browser would have left it.
-    for (const n of implicit) body.push(windowWrite(n));
-    for (const d of decls) lines.push(d);
-    lines.push("try {");
-    for (const b of body) lines.push(b);
-    lines.push("} catch (e) {");
-    lines.push("  reportUncaughtError(e);");
-    lines.push("}");
-    for (const n of bound) lines.push(`var ${n} = __nativeBound[${JSON.stringify(n)}];`);
-    for (const n of lateVars) lines.push(windowWrite(n));
+    for (const n of implicit) body.push({ text: windowWrite(n), from: null });
+    for (const d of decls) emit(d.text, d.from);
+    emit("try {");
+    for (const b of body) emit(b.text, b.from);
+    emit("} catch (e) {");
+    emit("  reportUncaughtError(e);");
+    emit("}");
+    for (const n of bound) emit(`var ${n} = __nativeBound[${JSON.stringify(n)}];`);
+    for (const n of lateVars) emit(windowWrite(n));
     const alias = windowAliases(s.text, aliased, declared);
-    if (alias !== "") lines.push(alias);
+    if (alias !== "") emit(alias);
   }
-  lines.push("document.currentScript = null;");
+  emit("document.currentScript = null;");
   writeBuildFile(dirname(srcOut), out, withDomImports(lines.join("\n") + "\n", out, true, !(allTs || mixed),
     { appDir, baseFile: htmlPath }));
-  return out;
+  return { file: out, origins };
 }
 
 /** Resolves an app directory or index.html and compiles its HTML and CSS the way a build does,
@@ -1881,9 +2010,9 @@ const DSYM_OWNER = ".native-build-output";
 /** lstat that treats "a component is missing or is not a directory" as "nothing is there".
  *  Without this, a regular file above the output path makes lstat throw a raw ENOTDIR before the
  *  build's own "is a file, not a directory" diagnostic can report it. */
-function lstatIfPresent(path: string): ReturnType<typeof lstatSync> | undefined {
+function lstatIfPresent(path: string): Stats | undefined {
   try {
-    return lstatSync(path);
+    return lstatSync(path) as Stats;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return undefined;
@@ -2435,14 +2564,38 @@ function reuseBuild(cache: BuildCache, entry: CacheEntry, paths: OutputPaths, de
   cache.restore(entry, output, dev ? devDataPath(appDir) : null, appDir);
   writeManifest(appDir, entry.files);
   const assets = installBundle(paths, output, title, files, info, appDir);
+  // The entry carries the runtime's data files too: an Intl program answered from the cache has
+  // to put them back where its runtime reads them, which this build never ran the compiler for.
+  const restoredData = cache.restoreData(entry);
+  if (restoredData !== null) {
+    try {
+      installRuntimeData(restoredData, paths);
+    } finally {
+      rmSync(restoredData, { recursive: true, force: true });
+    }
+  }
   // The entry keeps the page tables a release build reads; writing them into the bundle a build
   // has just made is all a markup edit needs, and this build didn't even parse the page.
+  let pageTags: string[] = [];
   if (!dev && paths.resources !== "") {
     cache.restorePage(entry, pageDataPath(paths.resources), paths.bundle ?? dirname(paths.executable));
+    pageTags = readPageTags(pageDataPath(paths.resources));
     packageRelease(paths, info, release);
     if (entry.program !== "") {
       const built = statSync(output);
       writeBuildRecord(appDir, output, { program: entry.program, size: built.size, mtimeMs: built.mtimeMs });
+    }
+  }
+  // A cache hit writes the build's element-set fact too, a dev one included: the entry carries
+  // it. An entry stored before the fact existed has no sources this build can vouch for
+  // (`.native/src` may be another program's), so it writes no tags as incomplete — that only
+  // costs the runtime's full interface set, never a missing one.
+  {
+    const set = entry.elementSet ?? { tags: pageTags, complete: false };
+    writeElementSet(join(appDir, ".native"), set);
+    if (process.env["NATIVE_ELEMENT_SET"] === "1") {
+      console.error(`native: element set ${set.tags.length} tags ` +
+        `(${set.complete ? "complete" : "incomplete"}): ${set.tags.join(" ")}`);
     }
   }
   if (printDiagnostics && entry.diagnostics !== "") process.stderr.write(entry.diagnostics);
@@ -2462,6 +2615,636 @@ export function openApp(input: string, bundled = false): AppBuild {
 }
 
 
+/** The end of a string literal that starts at `i`: the index after its closing quote. Throws on a
+ *  literal that never closes, which makes the caller keep the whole text (fail closed). */
+function stringLiteralEnd(text: string, i: number): number {
+  const quote = text.charAt(i);
+  let j = i + 1;
+  while (j < text.length) {
+    const ch = text.charAt(j);
+    if (ch === "\\") { j += 2; continue; }
+    if (ch === quote) return j + 1;
+    if (ch === "\n" && quote !== "`") break;
+    j++;
+  }
+  throw new Error("unterminated string");
+}
+
+/** The end of a template literal that starts at `i`, with `${…}` expressions and nested
+ *  templates skipped. Throws when it never closes. */
+function templateLiteralEnd(text: string, i: number): number {
+  let j = i + 1;
+  while (j < text.length) {
+    const ch = text.charAt(j);
+    if (ch === "\\") { j += 2; continue; }
+    if (ch === "`") return j + 1;
+    if (ch === "$" && text.charAt(j + 1) === "{") { j = templateExpressionEnd(text, j + 2); continue; }
+    j++;
+  }
+  throw new Error("unterminated template");
+}
+
+/** The index after the `}` that closes a template's `${` expression. */
+function templateExpressionEnd(text: string, j: number): number {
+  let depth = 1;
+  while (j < text.length) {
+    const ch = text.charAt(j);
+    if (ch === "'" || ch === '"') { j = stringLiteralEnd(text, j); continue; }
+    if (ch === "`") { j = templateLiteralEnd(text, j); continue; }
+    if (ch === "/" && text.charAt(j + 1) === "/") { while (j < text.length && text.charAt(j) !== "\n") j++; continue; }
+    if (ch === "/" && text.charAt(j + 1) === "*") {
+      j += 2;
+      while (j < text.length && !(text.charAt(j) === "*" && text.charAt(j + 1) === "/")) j++;
+      if (j >= text.length) throw new Error("unterminated comment");
+      j += 2;
+      continue;
+    }
+    if (ch === "{") { depth++; j++; continue; }
+    if (ch === "}") { depth--; j++; if (depth === 0) return j; continue; }
+    j++;
+  }
+  throw new Error("unterminated template expression");
+}
+
+/** The end of a regular expression literal that starts at `i`, or null when the slashes are a
+ *  division instead. Character classes are followed, so a `/` inside `[…]` doesn't close it. */
+function regexLiteralEnd(text: string, i: number): number | null {
+  let j = i + 1;
+  let inClass = false;
+  while (j < text.length) {
+    const ch = text.charAt(j);
+    if (ch === "\\") { j += 2; continue; }
+    if (ch === "\n") return null;
+    if (ch === "[") { inClass = true; j++; continue; }
+    if (ch === "]") { inClass = false; j++; continue; }
+    if (ch === "/" && !inClass) {
+      j++;
+      while (j < text.length && /[a-z]/i.test(text.charAt(j))) j++;
+      return j;
+    }
+    j++;
+  }
+  return null;
+}
+
+/** Keywords after which an expression — and so a regular expression literal — may start. */
+const EXPRESSION_KEYWORDS = new Set(["await", "case", "delete", "do", "else", "in", "instanceof", "new", "of", "return", "throw", "typeof", "void", "yield"]);
+
+/** The text without its comments: a small tokenizer, not a regex. String, template and regular
+ *  expression literals are copied whole, so a `//` inside one is not a comment (a URL in a string,
+ *  `/[//]/`, a `https://` template). When the text can't be tokenized — an unterminated literal or
+ *  block comment — the original text is returned, so the scan sees more rather than less: it fails
+ *  closed. */
+function withoutComments(text: string): string {
+  let out = "";
+  let i = 0;
+  let expectExpression = true;
+  const braces: boolean[] = [];
+  try {
+    while (i < text.length) {
+      const ch = text.charAt(i);
+      if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") { out += ch; i++; continue; }
+      if (ch === "/" && text.charAt(i + 1) === "/") { while (i < text.length && text.charAt(i) !== "\n") i++; continue; }
+      if (ch === "/" && text.charAt(i + 1) === "*") {
+        i += 2;
+        while (i < text.length && !(text.charAt(i) === "*" && text.charAt(i + 1) === "/")) i++;
+        if (i >= text.length) throw new Error("unterminated comment");
+        i += 2;
+        continue;
+      }
+      // A regex literal where an expression may start; `</` (a JSX closing tag) is not one.
+      if (ch === "/" && expectExpression && text.charAt(i - 1) !== "<") {
+        const end = regexLiteralEnd(text, i);
+        if (end !== null) { out += text.slice(i, end); i = end; expectExpression = false; continue; }
+      }
+      if (ch === "'" || ch === '"') {
+        const end = stringLiteralEnd(text, i);
+        out += text.slice(i, end);
+        i = end;
+        expectExpression = false;
+        continue;
+      }
+      if (ch === "`") {
+        const end = templateLiteralEnd(text, i);
+        out += text.slice(i, end);
+        i = end;
+        expectExpression = false;
+        continue;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        const word = /^[A-Za-z_$][\w$]*/.exec(text.slice(i)) as RegExpExecArray;
+        out += word[0];
+        i += word[0].length;
+        expectExpression = EXPRESSION_KEYWORDS.has(word[0]);
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        const number = /^[0-9][\w.]*/.exec(text.slice(i)) as RegExpExecArray;
+        out += number[0];
+        i += number[0].length;
+        expectExpression = false;
+        continue;
+      }
+      if (ch === "{") { braces.push(!expectExpression); out += ch; i++; expectExpression = true; continue; }
+      if (ch === "}") {
+        const block = braces.length === 0 ? true : braces.pop() === true;
+        out += ch;
+        i++;
+        expectExpression = block;
+        continue;
+      }
+      if (ch === ")" || ch === "]" || ch === ".") { out += ch; i++; expectExpression = false; continue; }
+      if ((ch === "+" || ch === "-") && text.charAt(i + 1) === ch) {
+        out += ch + ch;
+        i += 2;
+        expectExpression = false;
+        continue;
+      }
+      out += ch;
+      i++;
+      expectExpression = true;
+    }
+  } catch (e) {
+    return text;
+  }
+  return out;
+}
+
+/** The scripts of the build: the app's copies, a package's copies, the page's classic bundle, its
+ *  inline scripts and its generated handler file. All of them run and can reach a global, so all
+ *  of them are scanned; declarations are skipped (they describe no runtime access). The text is
+ *  raw here: computed reads are looked for in the code as written, comments included, so a
+ *  tokenizer mistake can only add links, never hide one. */
+function programTexts(srcDir: string, out: string[] = []): string[] {
+  let entries;
+  try {
+    entries = readdirSync(srcDir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    const path = join(srcDir, entry.name);
+    if (entry.isDirectory()) {
+      programTexts(path, out);
+      continue;
+    }
+    if (/\.d\.[cm]?ts$/.test(entry.name) || entry.name === "package.json") continue;
+    if (!/\.(?:[cm]?[jt]sx?|json)$/.test(entry.name)) continue;
+    try {
+      out.push(readFileSync(path, "utf8"));
+    } catch {
+      // A file that vanished contributes nothing.
+    }
+  }
+  return out;
+}
+
+const GLOBAL_OBJECTS = ["window", "globalThis", "self", "document"] as const;
+
+/** A character a JavaScript identifier can hold. */
+function isWordChar(ch: string): boolean {
+  return /[\w$]/.test(ch);
+}
+
+function skipSpace(text: string, i: number): number {
+  while (i < text.length && (text.charAt(i) === " " || text.charAt(i) === "\t" || text.charAt(i) === "\n" || text.charAt(i) === "\r")) i++;
+  return i;
+}
+
+/** Whether `text` at `i` starts `word` as its own token. */
+function atWord(text: string, i: number, word: string): boolean {
+  if (!text.startsWith(word, i)) return false;
+  if (i > 0 && isWordChar(text.charAt(i - 1))) return false;
+  return !isWordChar(text.charAt(i + word.length));
+}
+
+/** Where a type expression starting at `i` ends: the first delimiter at bracket depth 0. */
+function skipType(text: string, i: number): number {
+  let angle = 0, square = 0, paren = 0;
+  while (i < text.length) {
+    const ch = text.charAt(i);
+    if (ch === "<") angle++;
+    else if (ch === ">" && angle > 0) angle--;
+    else if (ch === "[") square++;
+    else if (ch === "]") { if (square === 0) return i; square--; }
+    else if (ch === "(") paren++;
+    else if (ch === ")") { if (paren === 0) return i; paren--; }
+    else if (angle === 0 && square === 0 && paren === 0 && "?,;:=\n{}".indexOf(ch) >= 0) return i;
+    i++;
+  }
+  return i;
+}
+
+/** After an expression atom ends at `i`: the next significant character, with trailing type
+ *  assertions (`as T`, `satisfies T`) and parentheses skipped. This is how an alias, a cast and
+ *  parentheses are followed to whatever they were applied to. */
+function skipCasts(text: string, i: number): number {
+  for (;;) {
+    i = skipSpace(text, i);
+    if (text.charAt(i) === ")") { i++; continue; }
+    if (atWord(text, i, "as")) { i = skipType(text, skipSpace(text, i + 2)); continue; }
+    if (atWord(text, i, "satisfies")) { i = skipType(text, skipSpace(text, i + 9)); continue; }
+    return i;
+  }
+}
+
+/** Where the expression that starts at `i` ends: `;`, a newline or a comma at depth 0. */
+function expressionEnd(text: string, i: number): number {
+  let paren = 0, square = 0, brace = 0;
+  while (i < text.length) {
+    const ch = text.charAt(i);
+    if (ch === "(") paren++;
+    else if (ch === ")") { if (paren === 0) return i; paren--; }
+    else if (ch === "[") square++;
+    else if (ch === "]") { if (square === 0) return i; square--; }
+    else if (ch === "{") brace++;
+    else if (ch === "}") { if (brace === 0) return i; brace--; }
+    else if (paren === 0 && square === 0 && brace === 0 && (ch === ";" || ch === "\n" || ch === "\r" || ch === ",")) return i;
+    i++;
+  }
+  return i;
+}
+
+/** True when the text reads `name` as a computed property — `name[`, `name?.[` — with casts and
+ *  parentheses allowed around the name. */
+function readsComputed(text: string, name: string): boolean {
+  let from = 0;
+  for (;;) {
+    const at = text.indexOf(name, from);
+    if (at < 0) return false;
+    from = at + name.length;
+    if (at > 0 && isWordChar(text.charAt(at - 1))) continue;
+    if (isWordChar(text.charAt(at + name.length))) continue;
+    let i = skipCasts(text, at + name.length);
+    if (text.charAt(i) === "?" && text.charAt(i + 1) === ".") i = skipSpace(text, i + 2);
+    if (text.charAt(i) === "[") return true;
+  }
+}
+
+/** True when the initializer that starts at `i` can hold a global object: the object itself
+ *  through parentheses and casts, an alias, or — fail-closed — a bare use of one anywhere in the
+ *  expression (`cond ? window : other`, `maybe(window)`). A property read (`window.location`) is
+ *  a value of some other type, so it isn't followed. */
+function initializerHoldsGlobal(text: string, i: number, names: Set<string>): boolean {
+  let j = skipSpace(text, i);
+  while (text.charAt(j) === "(") j = skipSpace(text, j + 1);
+  const head = /^[A-Za-z_$][\w$]*/.exec(text.slice(j));
+  if (head !== null && names.has(head[0])) {
+    const after = skipCasts(text, j + head[0].length);
+    const ch = text.charAt(after);
+    if (ch === "" || ch === ";" || ch === "," || ch === "\n" || ch === "\r" || ch === ")" || ch === "}") return true;
+  }
+  const end = expressionEnd(text, i);
+  const expression = text.slice(i, end);
+  for (const global of GLOBAL_OBJECTS) {
+    const re = new RegExp(`(?<![.\\w$])${global}(?![\\w$])`, "g");
+    let hit = re.exec(expression);
+    while (hit !== null) {
+      const after = skipSpace(expression, hit.index + global.length);
+      const ch = expression.charAt(after);
+      // A bare use of the global object: not `window.location` or `window[...]`.
+      if (ch !== "." && ch !== "[") return true;
+      hit = re.exec(expression);
+    }
+  }
+  return false;
+}
+
+/** Every identifier that can hold a global object: one assigned the object itself through
+ *  parentheses and casts, an alias of an alias, or — fail-closed — an identifier whose
+ *  initializer uses a global object in a way the scan can't resolve. */
+function globalAliasNames(texts: readonly string[]): string[] {
+  const names = new Set<string>(GLOBAL_OBJECTS);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const text of texts) {
+      const declaration = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*/g;
+      for (const match of text.matchAll(declaration)) {
+        if (names.has(match[1])) continue;
+        if (initializerHoldsGlobal(text, match.index + match[0].length, names)) {
+          names.add(match[1]);
+          grew = true;
+        }
+      }
+      // A bare assignment (`root = window`) can put the object in a variable too.
+      const assignment = /(?<![.\w$:<>])([A-Za-z_$][\w$]*)\s*=(?![=>])\s*/g;
+      for (const match of text.matchAll(assignment)) {
+        if (names.has(match[1])) continue;
+        if (initializerHoldsGlobal(text, match.index + match[0].length, names)) {
+          names.add(match[1]);
+          grew = true;
+        }
+      }
+    }
+  }
+  return [...names].filter((name) => !(GLOBAL_OBJECTS as readonly string[]).includes(name));
+}
+
+/** A token of the escape scan. Comments are dropped; string, template and regular expression
+ *  literals stay whole, so a `//` inside one is not a comment. */
+type EscapeToken = { kind: "id" | "number" | "string" | "template" | "regex" | "punct"; text: string; start: number; end: number };
+
+/** Where code starts again after JSX text: the next tag or `{` expression. -1 when there is
+ *  none, which means the quote was not JSX text. */
+function jsxBoundary(text: string, i: number): number {
+  for (let j = i; j < text.length; j++) {
+    if (text.charAt(j) === "<" || text.charAt(j) === "{") return j;
+  }
+  return -1;
+}
+
+/** Punctuators the escape scan tells apart, longest first. */
+const ESCAPE_PUNCTUATORS = [
+  ">>>=", "...", "===", "!==", "**=", "&&=", "||=", "??=", "<<=", ">>=", ">>>",
+  "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "++", "--", "**", "+=", "-=",
+  "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "?.",
+];
+
+/** The text as tokens for the escape scan, or null when it can't be tokenized (an unterminated
+ *  literal or comment), in which case the caller links: it fails closed. */
+function scanTokens(text: string): EscapeToken[] | null {
+  const tokens: EscapeToken[] = [];
+  const braces: boolean[] = [];
+  let expectExpression = true;
+  let i = 0;
+  try {
+    while (i < text.length) {
+      const ch = text.charAt(i);
+      if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") { i++; continue; }
+      if (ch === "/" && text.charAt(i + 1) === "/") { while (i < text.length && text.charAt(i) !== "\n") i++; continue; }
+      if (ch === "/" && text.charAt(i + 1) === "*") {
+        i += 2;
+        while (i < text.length && !(text.charAt(i) === "*" && text.charAt(i + 1) === "/")) i++;
+        if (i >= text.length) return null;
+        i += 2;
+        continue;
+      }
+      // A regex literal where an expression may start; `</` (a JSX closing tag) is not one.
+      if (ch === "/" && expectExpression && text.charAt(i - 1) !== "<") {
+        const end = regexLiteralEnd(text, i);
+        if (end !== null) { tokens.push({ kind: "regex", text: text.slice(i, end), start: i, end }); i = end; expectExpression = false; continue; }
+      }
+      if (ch === "'" || ch === '"' || ch === "`") {
+        let end = 0;
+        try {
+          end = ch === "`" ? templateLiteralEnd(text, i) : stringLiteralEnd(text, i);
+        } catch {
+          // JSX text can hold an apostrophe or a quote ("Don't", 'he said "hi"'), which isn't a
+          // string. Skip to the next tag or `{` expression, where code starts again; when there
+          // is none the text isn't a page with JSX text, so it fails closed.
+          const next = jsxBoundary(text, i + 1);
+          if (next < 0) return null;
+          i = next;
+          continue;
+        }
+        tokens.push({ kind: ch === "`" ? "template" : "string", text: text.slice(i, end), start: i, end });
+        i = end;
+        expectExpression = false;
+        continue;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        const word = /^[A-Za-z_$][\w$]*/.exec(text.slice(i)) as RegExpExecArray;
+        tokens.push({ kind: "id", text: word[0], start: i, end: i + word[0].length });
+        i += word[0].length;
+        expectExpression = EXPRESSION_KEYWORDS.has(word[0]);
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        const number = /^[0-9][\w.]*/.exec(text.slice(i)) as RegExpExecArray;
+        tokens.push({ kind: "number", text: number[0], start: i, end: i + number[0].length });
+        i += number[0].length;
+        expectExpression = false;
+        continue;
+      }
+      let punct = ch;
+      for (const candidate of ESCAPE_PUNCTUATORS) {
+        if (text.startsWith(candidate, i)) { punct = candidate; break; }
+      }
+      tokens.push({ kind: "punct", text: punct, start: i, end: i + punct.length });
+      i += punct.length;
+      if (punct === "{") { braces.push(!expectExpression); expectExpression = true; }
+      else if (punct === "}") { expectExpression = braces.length === 0 ? true : braces.pop() === true; }
+      else if (punct === ")" || punct === "]" || punct === "." || punct === "?." || punct === "++" || punct === "--") expectExpression = false;
+      else expectExpression = true;
+    }
+  } catch (e) {
+    return null;
+  }
+  return tokens;
+}
+
+/** Keywords that are followed by an expression rather than called: `if (…)` groups, `return x`
+ *  isn't a call, and `new Foo(…)` is a call to Foo. */
+const CALL_EXCLUDED_KEYWORDS = new Set([
+  "if", "for", "while", "switch", "catch", "with", "return", "throw", "typeof", "void", "delete",
+  "await", "yield", "in", "of", "instanceof", "case", "do", "else", "var", "let", "const",
+  "function", "class", "new",
+]);
+
+/** Callees that take a value only as itself: they never read the object's properties, so passing
+ *  a global object to one of them doesn't let a computed access hide in it. */
+const VALUE_ONLY_CALLEES = new Set([
+  "String", "Boolean", "Number", "parseInt", "parseFloat", "isNaN", "isFinite",
+  "Object.is", "Array.isArray",
+]);
+
+/** A `(` while the escape scan walks the code: whether it opens a call (and the callee's name),
+ *  whether the current argument is an arrow function (whose body isn't a value passed to the
+ *  callee), and the brace depth and enclosing call it was opened in. */
+type EscapeFrame = { call: boolean; callee: string; arrow: boolean; braceDepth: number; owner: EscapeFrame | null; };
+
+/** The innermost call that contains `frame`. */
+function enclosingCall(frame: EscapeFrame | null): EscapeFrame | null {
+  for (let f = frame; f !== null; f = f.owner) if (f.call) return f;
+  return null;
+}
+
+/** True when a destructuring pattern with a computed key is initialized from a global object:
+ *  `const { [key]: v } = root` can read any property, so the object escapes. Casts and
+ *  parentheses around the global, and a type annotation after the pattern, are followed. */
+function computedDestructureEscapes(tokens: readonly EscapeToken[], text: string, names: ReadonlySet<string>): boolean {
+  const isPunct = (t: EscapeToken | undefined, p: string): boolean => t !== undefined && t.kind === "punct" && t.text === p;
+  for (let i = 0; i < tokens.length; i++) {
+    if (!isPunct(tokens[i], "}") && !isPunct(tokens[i], "]")) continue;
+    // The opening bracket of the pattern.
+    let depth = 0;
+    let open = -1;
+    for (let j = i; j >= 0; j--) {
+      const t = tokens[j];
+      if (t.kind !== "punct") continue;
+      if (t.text === "}" || t.text === "]") depth++;
+      else if (t.text === "{" || t.text === "[") { depth--; if (depth === 0) { open = j; break; } }
+    }
+    if (open < 0) continue;
+    let computed = false;
+    for (let j = open + 1; j < i; j++) if (isPunct(tokens[j], "[")) { computed = true; break; }
+    if (!computed) continue;
+    // `=`, or a type annotation then `=`.
+    let k = i + 1;
+    if (isPunct(tokens[k], ":")) {
+      let angle = 0, braces = 0, squares = 0, parens = 0;
+      for (k++; k < tokens.length; k++) {
+        const t = tokens[k];
+        if (t.kind !== "punct") continue;
+        if (t.text === "<") angle++;
+        else if (t.text === ">" && angle > 0) angle--;
+        else if (t.text === "{") braces++;
+        else if (t.text === "}") { if (braces === 0) break; braces--; }
+        else if (t.text === "[") squares++;
+        else if (t.text === "]") { if (squares === 0) break; squares--; }
+        else if (t.text === "(") parens++;
+        else if (t.text === ")") { if (parens === 0) break; parens--; }
+        else if (angle === 0 && braces === 0 && squares === 0 && parens === 0 && t.text === "=") break;
+      }
+    }
+    if (!isPunct(tokens[k], "=")) continue;
+    // The initializer: a global object itself, through parentheses and casts.
+    let m = k + 1;
+    while (isPunct(tokens[m], "(")) m++;
+    const source = tokens[m];
+    if (source === undefined || source.kind !== "id" || !names.has(source.text)) continue;
+    const after = skipCasts(text, source.end);
+    const ch = text.charAt(after);
+    if (ch === "." || ch === "[" || (ch === "?" && text.charAt(after + 1) === ".")) continue;
+    return true;
+  }
+  return false;
+}
+
+/** True when a global object escapes to code the name scan can't follow: it is passed as a call
+ *  argument (other than to a value-only callee), spread, iterated, returned, or destructured with
+ *  a computed key. Any of those can read a computed property, so the caller links every network
+ *  API. Text that can't be tokenized counts as an escape: it fails closed. */
+function globalEscapes(text: string, names: readonly string[]): boolean {
+  const tokens = scanTokens(text);
+  if (tokens === null) return true;
+  const globals = new Set<string>(names);
+  if (computedDestructureEscapes(tokens, text, globals)) return true;
+  const isPunct = (t: EscapeToken | undefined, p: string): boolean => t !== undefined && t.kind === "punct" && t.text === p;
+  let braceDepth = 0;
+  const frames: EscapeFrame[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.kind === "punct") {
+      if (t.text === "{") braceDepth++;
+      else if (t.text === "}") braceDepth = Math.max(0, braceDepth - 1);
+      else if (t.text === "(") {
+        const prev = tokens[i - 1];
+        let call = false;
+        let calleeAt = -1;
+        if (prev !== undefined) {
+          if (prev.kind === "id") {
+            call = !CALL_EXCLUDED_KEYWORDS.has(prev.text);
+            calleeAt = i - 1;
+          } else if (isPunct(prev, ")") || isPunct(prev, "]") || isPunct(prev, "?.")) {
+            call = true;
+          } else if (isPunct(prev, ">") || isPunct(prev, "!")) {
+            // A generic call (`f<T>(…)`) or a non-null assertion (`f!(…)`): the identifier
+            // before the `<` (or the `!`) is the callee.
+            let at = i - 2;
+            if (isPunct(prev, ">")) {
+              // Walk back over balanced angle brackets. A statement delimiter at the outer level
+              // means there is no generic here (`a > (b)` is a comparison, not a call).
+              let angle = 1;
+              for (; at >= 0; at--) {
+                if (isPunct(tokens[at], ">")) angle++;
+                else if (isPunct(tokens[at], "<")) { angle--; if (angle === 0) { at--; break; } }
+                else if (angle === 1 && (isPunct(tokens[at], ";") || isPunct(tokens[at], "{") || isPunct(tokens[at], "}") || isPunct(tokens[at], "="))) { at = -1; break; }
+              }
+            }
+            const name = tokens[at];
+            if (name !== undefined && name.kind === "id" && !CALL_EXCLUDED_KEYWORDS.has(name.text)) {
+              call = true;
+              calleeAt = at;
+            }
+          }
+        }
+        let callee = "";
+        if (call && calleeAt >= 0) {
+          const parts = [tokens[calleeAt].text];
+          let j = calleeAt - 1;
+          while (j >= 1 && (isPunct(tokens[j], ".") || isPunct(tokens[j], "?."))) {
+            const name = tokens[j - 1];
+            if (name === undefined || name.kind !== "id") break;
+            parts.unshift(name.text);
+            j -= 2;
+          }
+          callee = parts.join(".");
+        }
+        frames.push({ call, callee, arrow: false, braceDepth, owner: frames.length === 0 ? null : enclosingCall(frames[frames.length - 1]) });
+      } else if (t.text === ")") frames.pop();
+      else if (t.text === ",") { const top = frames[frames.length - 1]; if (top !== undefined) top.arrow = false; }
+      else if (t.text === "=>") { const top = frames[frames.length - 1]; if (top !== undefined) top.arrow = true; }
+      continue;
+    }
+    if (t.kind !== "id" || !globals.has(t.text)) continue;
+    // A property name after `.` is not the global object.
+    const prev = tokens[i - 1];
+    if (isPunct(prev, ".") || isPunct(prev, "?.")) continue;
+    // Spread, iteration, or a return: the object leaves this expression.
+    let j = i - 1;
+    while (j >= 0 && isPunct(tokens[j], "(")) j--;
+    const before = tokens[j];
+    if (before !== undefined && ((before.kind === "punct" && before.text === "...")
+      || (before.kind === "id" && (before.text === "of" || before.text === "in" || before.text === "return" || before.text === "yield")))) return true;
+    // A derived value is not the object itself.
+    const after = skipCasts(text, t.end);
+    const ch = text.charAt(after);
+    if (ch === "." || ch === "[" || (ch === "?" && text.charAt(after + 1) === ".")) continue;
+    // Passed as a call argument, unless the callee only takes the value as itself.
+    const frame = enclosingCall(frames.length === 0 ? null : frames[frames.length - 1]);
+    if (frame !== null && !frame.arrow && frame.braceDepth === braceDepth && !VALUE_ONLY_CALLEES.has(frame.callee)) return true;
+  }
+  return false;
+}
+
+/** Whether the program could reach a global in a way a name scan can't see: a computed property
+ *  access on a global object — followed through aliases, casts and parentheses (`(root as
+ *  any)[k]`, `(root)[k]`, `const root = (window as any)`) — a feature test with `in`, generated
+ *  code (`eval`, `Function`), or the object escaping to code the scan can't follow (passed to a
+ *  function, spread, iterated, returned, destructured with a computed key). A program it can't
+ *  tell about links every network API, so code that works in Chrome — where the APIs are always
+ *  present — never sees `undefined`. Exported for the test that builds one program of each shape. */
+export function programReachesGlobalsDynamically(srcDir: string): boolean {
+  const texts = programTexts(srcDir);
+  const names = [...GLOBAL_OBJECTS, ...globalAliasNames(texts)];
+  const escaped = names.map((name) => name.replace(/[$]/g, "\\$&")).join("|");
+  const generated = /\b(?:eval|Function)\s*\(/;
+  // A quoted name is the feature-detection form; the broad form (any identifier) is matched only
+  // in comment-free text, so a comment's prose ("in document order") is not a test. A computed
+  // read is looked for in the raw text: comment stripping can never hide one.
+  const quotedInTest = new RegExp(`["'][^"'\\n]*["']\\s+in\\s+(?:${escaped})\\b`);
+  const broadInTest = new RegExp(`\\bin\\s+(?:${escaped})\\b`);
+  for (const text of texts) {
+    if (generated.test(text) || quotedInTest.test(text) || broadInTest.test(withoutComments(text))) return true;
+    for (const name of names) if (readsComputed(text, name)) return true;
+    if (globalEscapes(text, names)) return true;
+  }
+  return false;
+}
+
+/** Whether a script creates an audio or video element, which loads its source through fetch (a
+ *  bundled clip has no other reader) and so links the network APIs even when it names none. */
+export function programCreatesMedia(srcDir: string): boolean {
+  const createsPatterns = [
+    // A literal tag: document.createElement("video"), React.createElement("video").
+    /\.createElement(?:NS)?\s*\([^)]*?["'`](?:audio|video)["'`]/,
+    // A tag in a variable or computed expression: fail closed, it may name a media element.
+    /\.createElement(?:NS)?\s*\(\s*(?!["'`])/,
+    // The JSX element itself, before the build's transform lowers it.
+    /<(?:audio|video)(?=[\s/>])/,
+    // A framework's own element call: jsx("video", …), h("audio", …), createElement("video", …).
+    /\b(?:jsx|jsxs|jsxDEV|h|createElement)\s*\(\s*["'`](?:audio|video)["'`]/,
+    // The page's audio constructor.
+    /\bnew\s+Audio\s*\(/,
+  ];
+  for (const text of programTexts(srcDir)) {
+    for (const creates of createsPatterns) if (creates.test(text)) return true;
+  }
+  return false;
+}
+
 /** What a scriptc run printed and how it ended. */
 export interface ScriptcResult {
   status: number | null;
@@ -2475,12 +3258,19 @@ export interface ScriptcResult {
 /** Runs `command` with its output collected, handing each scriptc timing line to `onTiming` as it
  *  is written instead of collecting it: that is what lets the build follow its phases while the
  *  compiler works. A timing line is only taken out of the output when a reader takes it. */
-function runStreaming(command: string, args: string[], options: SpawnOptions,
-  onTiming?: (event: TimingEvent) => void): Promise<ScriptcResult> {
+function runStreaming(command: string, args: string[], env: NodeJS.ProcessEnv | undefined,
+  onTiming?: (event: TimingEvent) => void, batch = false): Promise<ScriptcResult> {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(command, args, options);
+      // The options are a literal here: the CLI is compiled by scriptc, which reads the call's
+      // shape at compile time (SC2020). `batch` is set only for a Windows batch shim, whose
+      // command line cmd must see verbatim.
+      child = spawn(command, args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: env === undefined ? process.env : { ...process.env, ...env },
+        windowsVerbatimArguments: batch,
+      });
     } catch (error) {
       resolve({ status: null, stdout: "", stderr: "", error: error as Error });
       return;
@@ -2525,18 +3315,14 @@ export async function runScriptc(args: string[], env?: NodeJS.ProcessEnv,
   // The compiler's warnings for a large program (the whole SDK runtime) run past a megabyte. A
   // spawnSync had to be given a maxBuffer well above its 1 MB default to keep them; this reader
   // streams and keeps every line, so nothing is truncated at any size.
-  const options: SpawnOptions = env === undefined
-    ? { stdio: ["ignore", "pipe", "pipe"] }
-    : { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env } };
   if (isBatchShim(scriptcPath)) {
     // cmd strips the first and last quote of a /c line that starts with one, so the line carries a
     // wrapping pair of its own: without it the trailing arguments are cut off and the compiler
     // sees no command at all.
     const command = '"' + [batchQuote(scriptcPath), ...args.map(batchQuote)].join(" ") + '"';
-    return runStreaming(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", command],
-                        { ...options, windowsVerbatimArguments: true }, onTiming);
+    return runStreaming(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", command], env, onTiming, true);
   }
-  return runStreaming(scriptcPath, args, options, onTiming);
+  return runStreaming(scriptcPath, args, env, onTiming);
 }
 
 /** Links scriptc's contract types into a build directory, so generated code resolves them from
@@ -2609,15 +3395,15 @@ interface HostObjectsPlan {
   note: string;
 }
 
-function hostObjectsPlan(buildDir: string): HostObjectsPlan {
-  const sources = hostSources(HOST);
+function hostObjectsPlan(buildDir: string, withPickers: boolean = true): HostObjectsPlan {
+  const sources = hostSources(HOST, process.platform, buildTarget(), withPickers);
   // The macOS host includes the compositor's shaders as a header this prepares: the metallib
   // the app carries, or the source it compiles when the build had no Metal toolchain.
   const shaders = buildingWindows() ? null : prepareMetalShaders(HOST, buildDir);
   const includeDirs = shaders === null ? [] : [buildDir];
   const objects = sources.map((source) => join(buildDir, basename(source).replace(/\.(m|c|cpp)$/, ".o")));
   const builds = sources.map((source, i) =>
-    i === 0
+    isPlatformSource(source, HOST, process.platform, buildTarget())
       ? hostCompileCommand(source, objects[i], process.platform, buildTarget(), includeDirs)
       : isCompositorBackend(source)
         ? hostCompositorCompileCommand(source, objects[i])
@@ -2642,8 +3428,8 @@ export function hostBuildKey(buildDir: string): string {
 /** Compiles the host objects into `buildDir` when the keyed ones aren't there, and writes the
  *  host's ffi.json beside them. `extraLibrary` is another object the link takes (the Windows app
  *  icon's resource). Answers the objects. */
-export function buildHostObjects(buildDir: string, extraLibrary: string | null = null): string[] {
-  const { sources, objects, builds, key, note } = hostObjectsPlan(buildDir);
+export function buildHostObjects(buildDir: string, extraLibrary: string | null = null, withPickers: boolean = true): string[] {
+  const { sources, objects, builds, key, note } = hostObjectsPlan(buildDir, withPickers);
   if (note !== "") {
     process.stderr.write(`native: ${note}; the app will compile the shaders when it starts\n`);
   }
@@ -2673,6 +3459,11 @@ export function buildHostObjects(buildDir: string, extraLibrary: string | null =
     writeBuildFile(buildDir, keyFile, key);
   }
   const manifest = JSON.parse(readFileSync(join(HOST, "ffi.json"), "utf8"));
+  // A build that can't open a picker doesn't name the dialog functions in its manifest: their
+  // host code isn't linked, and nothing in the program calls them.
+  if (!withPickers) {
+    manifest.functions = manifest.functions.filter((f: { name: string }) => !/^hostPick(Open|Save|Dir)$/.test(f.name));
+  }
   manifest.libraries = objects;
   if (extraLibrary !== null) manifest.libraries.push(extraLibrary);
   // A Windows build links the import library for the system's winsqlite3.dll beside the host's
@@ -2681,6 +3472,64 @@ export function buildHostObjects(buildDir: string, extraLibrary: string | null =
   applyHostLink(manifest);
   writeBuildFile(buildDir, join(buildDir, "ffi.json"), JSON.stringify(manifest, null, 2));
   return objects;
+}
+
+/** The build's feature scan over the page, its scripts and handlers, and the sources the build
+ *  copied. Renderer sources and the runtime's own modules are never the page's code. */
+function scanBuildFeatures(built: AppBuild, srcOut: string, copied: Vendored): FeatureScan {
+  const runtimeDir = join(ROOT, "runtime");
+  const app: FeatureSource[] = [];
+  const deps: FeatureSource[] = [];
+  let unreadable = false;
+  const read = (path: string): string => {
+    try {
+      return readFileSync(path, "utf8");
+    } catch {
+      unreadable = true;
+      return "";
+    }
+  };
+  for (const original of copied.appFiles) {
+    if (below(original, runtimeDir)) continue;
+    const out = join(srcOut, relative(built.appDir, original));
+    app.push({ path: out, text: read(out) });
+  }
+  for (const [original, out] of copied.bySource) {
+    if (below(original, runtimeDir) || transparentRenderer(original)) continue;
+    deps.push({ path: out, text: read(out) });
+  }
+  let html = "";
+  try {
+    html = readFileSync(built.htmlPath, "utf8");
+  } catch {
+    unreadable = true;
+  }
+  return scanFeatures({
+    html,
+    handlers: built.app.handlers.map((h) => h.code),
+    scripts: built.app.scripts,
+    app,
+    deps,
+    pageTags: built.app.tables.tags,
+    unreadable,
+  });
+}
+
+/** Writes the generated canvas-features module the way `.element-set.json` is written (#1090): a
+ *  symbolic link or anything that isn't a regular file planted at the name is refused rather than
+ *  written through, and the text lands in a fresh temporary directory and is renamed into place,
+ *  so a hard link at the name is replaced instead of written through. A project can plant such an
+ *  entry at `.native/canvas-features.ts` before a cache-miss build; the build directory itself is
+ *  a real directory, so directory preparation leaves the entry alone. */
+function writeCanvasFeatures(buildDir: string, text: string): void {
+  const scratch = mkdtempSync(join(tmpdir(), "native-canvas-features-"));
+  try {
+    const temp = join(scratch, "canvas-features.ts");
+    writeFileSync(temp, text);
+    installRuntimeDataFile(temp, join(buildDir, "canvas-features.ts"), buildDir);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 }
 
 /** Writes the build directory and runs scriptc. In a dev build the executable mounts the page
@@ -2745,19 +3594,68 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   }
   writeBuildFile(buildDir, join(buildDir, "boot.ts"), boot.join("\n"));
 
+  // The copied scripts are rewritten with DOM imports as they are copied,
+  // before the feature scan below has seen the module graph. Point them at a
+  // bootstrap features module that re-exports the real classes, so a script
+  // naming a canvas or WebGL class never imports one from dom.ts (which no
+  // longer re-exports them); the scan then rewrites this file in place.
+  writeCanvasFeatures(buildDir, [
+    "// Generated by native: replaced after the feature scan.",
+    `export { CanvasRenderingContext2D, ImageData } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "canvas.ts")))};`,
+    `export { WebGL2RenderingContext } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "webgl.ts")))};`,
+    "",
+  ].join("\n"));
+  setFeatureGlobalsFile(join(buildDir, "canvas-features.ts"));
+
   const copied = copySources(appDir, srcOut);
-  let jsxEntry: string | null = null;
-  if (copied.jsx) {
-    const jsx = jsxSettings(appDir, dev);
-    writeJsxTsconfig(buildDir, srcOut, jsx);
-    jsxEntry = installJsxRuntime(appDir, srcOut, copied, jsx);
-  } else if (!existsSync(join(appDir, "tsconfig.json"))) {
-    // scriptc reads the nearest tsconfig to the entry. Without one, every vendored dependency
-    // under .native/src/deps is a project source, so a package's shipped JavaScript is checked
-    // like the app's own; the file is what marks the entry as the project and the copies as
-    // dependencies. An app with its own tsconfig keeps it: it names settings this one can't.
-    writeProjectTsconfig(buildDir);
+  // The features the program can reach, written as the generated module the runtime imports as
+  // `@native/features` (see features.ts). It is written before the JSX runtime's shim so the
+  // scan reads only what the page's own sources reach.
+  const features = scanBuildFeatures(built, srcOut, copied);
+  writeBuildFile(buildDir, join(buildDir, FEATURES_FILE), featuresSource(features));
+  if (process.env["NATIVE_FEATURES"] === "1") {
+    console.error(`native: features file input ${features.fileInput ? "on" : "off"}, ` +
+      `drop files ${features.dropFiles ? "on" : "off"} (${features.complete ? "complete" : "incomplete"} element set, ${features.tags.length} tags)`);
   }
+
+  // A build that cannot reach a canvas compiles neither context
+  // implementation: the generated feature surface installs only the ones the
+  // page can use, and dom.ts never imports the modules directly.
+  const canvasSources = canvasFeatureSources(built.htmlPath, srcOut, app.handlers, app.scripts);
+  const canvasUse = canvasFeatureUse(canvasSources.html, canvasSources.code, canvasSources.complete);
+  writeCanvasFeatures(buildDir, [
+    "// Generated by native: the runtime features this build compiled in.",
+    `import { installCanvasFeatures } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "features.ts")))};`,
+    ...(canvasUse.two
+      ? [`import * as canvas from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "canvas.ts")))};`]
+      : []),
+    ...(canvasUse.webgl
+      ? [`import * as webgl from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "webgl.ts")))};`]
+      : []),
+    "installCanvasFeatures(",
+    canvasUse.two
+      ? "  { CanvasRenderingContext2D: canvas.CanvasRenderingContext2D, ImageData: canvas.ImageData, createContext: canvas.createContext },"
+      : "  null,",
+    canvasUse.webgl
+      ? "  { WebGL2RenderingContext: webgl.WebGL2RenderingContext, createWebGL2Context: webgl.createWebGL2Context },"
+      : "  null,",
+    ");",
+    // The page's scripts import these optional class globals from here. A
+    // re-export keeps the class as both a value and a type; a build that left
+    // the feature out declares a placeholder class so a script's type
+    // annotation still checks (such a script would have selected the feature).
+    canvasUse.two
+      ? `export { CanvasRenderingContext2D, ImageData } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "canvas.ts")))};`
+      : "export class CanvasRenderingContext2D {}\nexport class ImageData {}",
+    canvasUse.webgl
+      ? `export { WebGL2RenderingContext } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "webgl.ts")))};`
+      : "export class WebGL2RenderingContext {}",
+    "",
+  ].join("\n"));
+  setFeatureGlobalsFile(join(buildDir, "canvas-features.ts"));
+  const jsx = copied.jsx ? jsxSettings(appDir, dev) : null;
+  writeBuildTsconfig(buildDir, appDir, srcOut, jsx);
+  const jsxEntry = jsx === null ? null : installJsxRuntime(appDir, srcOut, copied, jsx);
   // The DOM names a vendored package's declarations use resolve to the runtime's classes and
   // types, the way a browser's lib.dom.d.ts resolves them in an ordinary web app. A JSX build
   // type-checks with .native/tsconfig.json, which carries the app's JSX settings and no lib, so
@@ -2781,7 +3679,8 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   if (writeDomGlobals) entryImports.push(`import "./dom-globals.ts";`);
   if (jsxEntry !== null) entryImports.push(`import ${JSON.stringify(importPath(buildDir, jsxEntry))};`);
   const classic = app.scripts.filter((s) => !s.module);
-  const bundle = classic.length > 0 ? writeClassicScripts(srcOut, classic, app.handlers, appDir, built.htmlPath) : null;
+  const classicFiles = classic.length > 0 ? writeClassicScripts(srcOut, classic, app.handlers, appDir, built.htmlPath) : null;
+  const bundle = classicFiles === null ? null : classicFiles.file;
   let handlerFile: string | null = null;
   if (bundle === null && app.handlers.length > 0) {
     const out = join(srcOut, ".handlers.js");
@@ -2840,10 +3739,30 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       firstHandlerLine: app.handlers.length > 0 ? app.handlers[0].line : 1,
     });
   }
+  // A page with an audio or video element loads its source through the runtime's fetch, so such
+  // a page links the network APIs even when none of its scripts names one; without fetch there
+  // would be no file reader for a bundled clip. A program that could reach the APIs in a way the
+  // name scan can't see links them too, so code that works in Chrome never sees `undefined`.
+  const reflectsGlobals = programReachesGlobalsDynamically(srcOut);
+  const allNetwork = /<(?:audio|video)\b/i.test(readFileSync(built.htmlPath, "utf8"))
+    || programCreatesMedia(srcOut)
+    || reflectsGlobals;
   writeBuildFile(buildDir, join(buildDir, "entry.ts"), [
     "// Generated by native.",
     // The web Worker members the runtime adds to the worker_threads class, for the page's types.
     `import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "worker-types.ts")))};`,
+    // The feature decisions the runtime imports as `@native/features`.
+    `import "./${FEATURES_FILE}";`,
+    // The build's canvas and WebGL features, and every network API, load before the page mounts
+    // and before the app's modules run. A media element needs the network stack's file reader,
+    // and a program that could reach the APIs in a way the name scan can't see links them too, so
+    // code that works in Chrome never sees `undefined`.
+    `import "./canvas-features.ts";`,
+    ...(allNetwork ? [`import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "net-all.ts")))};`] : []),
+    // A program that can reflect the global also finds a browser's own properties on it: the
+    // operations as data properties and the attributes as accessors. Only such a program imports
+    // this module; one that can't reflect links none of it.
+    ...(reflectsGlobals ? [`import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "window-own.ts")))};`] : []),
     `import "./boot.ts";`,
     ...entryImports,
     `import { document } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "dom.ts")))};`,
@@ -2853,20 +3772,49 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     "",
   ].join("\n"));
 
+  // The picker scan in compileApp sees the page's own scripts; a file input or picker can also
+  // live in a module the page imports. Scan the whole module graph here, failing closed: a module
+  // that can't be read as text counts as using the picker. Without this, an app whose helper
+  // module opens a picker misses the host object and the FFI declarations and fails to link.
+  const scanUsesPickers = (): boolean => {
+    const picker = /(\bfile\b|FileList|webkitdirectory|showPicker|pickFiles|pickSave|pickDirectory|showOpenFilePicker|showSaveFilePicker|showDirectoryPicker|FileSystem(File|Directory|WritableFile)?Handle|getAsFileSystemHandle|createWritable|\bdownload\b)/;
+    const reads = (file: string): boolean => {
+      try {
+        const text = readFileSync(file, "utf8");
+        // A module with a NUL isn't source this compiler could have read: treat it as a match
+        // rather than skipping it.
+        if (text.indexOf("\u0000") >= 0) return true;
+        return picker.test(text);
+      } catch {
+        return true;
+      }
+    };
+    for (const source of copied.bySource.keys()) if (reads(source)) return true;
+    for (const file of copied.appFiles) if (reads(file)) return true;
+    return false;
+  };
+  const needsPickers = app.usesPickers || scanUsesPickers();
+
   // Native host: the objects cached per build directory, and the ffi manifest beside them. A
   // Windows app's icon is a resource of the executable, so it is compiled into an object first
   // and linked with the host's objects.
   progress?.phase("host");
   const iconObject = buildingWindows() && info !== null && info.icon !== null && info.icon.type === "image/png"
     ? windowsIconObject(buildDir, info.icon.source) : null;
-  buildHostObjects(buildDir, iconObject);
+  buildHostObjects(buildDir, iconObject, needsPickers);
 
   // The program is written; only the page's tables are missing from it, since a release build
   // carries them as data. A build whose program is byte for byte the one the executable at this
   // path was built from has nothing for scriptc to do: it writes the new tables and the app's
   // files beside the executable it already has.
   const files = programManifest(buildDir);
-  const identity = programIdentity({ appDir, out: wanted, dev, packaged: info !== null, root: ROOT, input: built.htmlPath }, files);
+  // The feature decisions are part of the program: a page edit that turns one on or off must
+  // compile a new executable even when no copied module changed.
+  const featuresDigest = hashText(JSON.stringify({ fileInput: features.fileInput, dropFiles: features.dropFiles }));
+  // The element interfaces this program can construct: the page's tags plus every tag its
+  // sources name, complete only when no source can name one at run time (element-set.ts).
+  const elementSet = recordElementSet(buildDir, app.tables.tags);
+  const identity = programIdentity({ appDir, out: wanted, dev, packaged: info !== null, root: ROOT, input: built.htmlPath, features: featuresDigest }, files);
   // NATIVE_NO_CACHE turns off the whole cache: the build cache above, and the record a release
   // build keeps of the program its executable compiles. With the cache off, an unchanged program
   // still runs scriptc — a compiler swap must never be answered from a record that cannot see it.
@@ -2882,6 +3830,8 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       removeStaleScratch(output, appDir);
       const assets = installBundle(paths, output, app.title, built.bundle === null ? [] : built.bundle.files, info, appDir);
       writePageData(paths.resources, app, paths.bundle ?? dirname(output));
+      // A page-only build writes the fact too, so it never describes the previous compile.
+      recordElementSet(buildDir, app.tables.tags);
       packageRelease(paths, info, release);
       writeManifest(appDir, files);
       // Signing a macOS build is part of publishing it and changes the executable's mtime. The
@@ -3070,6 +4020,8 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       bin: output,
       devData: dev ? devDataPath(appDir) : null,
       pageData: dev ? null : pageDataPath(paths.resources),
+      data: runtimeDataNames.map((name) =>
+        paths.bundle === null ? join(dirname(output), name) : join(paths.resources, name)),
       program: identity,
       summary,
       stderr: printed,
@@ -3077,6 +4029,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       files,
       assets: built.bundle === null ? [] : built.bundle.files,
       title: app.title,
+      elementSet,
     });
     writeManifest(appDir, files);
   }

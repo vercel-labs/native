@@ -3,8 +3,8 @@ import { builtinModules } from "node:module";
 // The package conditions a Native SDK build and a dev bundle resolve with. A library that ships
 // more than one implementation names each with a standard exports/imports condition, and Native
 // SDK's own is "native": a package can ship `./x.native.ts` for this runtime beside the builds a
-// browser or Node picks. Both the build (Node's resolver, through the probe hook in build.ts) and
-// the dev island (esbuild) accept the same set, in the package's own key order, so a package never
+// browser or Node picks. Both the build (resolve.ts, which follows Node's own algorithm) and the
+// dev island (esbuild) accept the same set, in the package's own key order, so a package never
 // silently resolves to one build under `native dev` and another under `native build`.
 //
 // The list names what is accepted, not an order: an exports object is read in its own key order,
