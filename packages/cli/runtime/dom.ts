@@ -26,15 +26,15 @@ import { parseDeclarationBlock } from "../shared/css/declarations.ts";
 import { SYSTEM_COLOR_NAMES, parseColor } from "../shared/css/colors.ts";
 import { systemColorValue } from "./system-colors.ts";
 import { pathPointAtLength, pathTotalLength } from "./svg-geometry.ts";
-import { BAR_FADED, scrollBarState, updateScroll } from "./compositor.ts";
+import { BAR_FADED, scrollBarState, scrollbarStripRects, setScrollBarVisible, updateScroll } from "./compositor.ts";
 import { noteScroll } from "./app/scrollbar.ts";
 import type { Decl, Selector } from "../shared/css/types.ts";
-import { CanvasRenderingContext2D, createContext } from "./canvas.ts";
 // TexImageSource names ImageData, and a name is a type here only when it is imported: the compiler
-// that builds a page has no DOM lib to fall back on.
-import type { ImageData } from "./canvas.ts";
-import { WebGL2RenderingContext, createWebGL2Context } from "./webgl.ts";
-import type { WebGLContextAttributes } from "./webgl.ts";
+// that builds a page has no DOM lib to fall back on. The factories and constructors come from the
+// generated feature surface so a build without canvas support links neither module.
+import type { CanvasRenderingContext2D, ImageData } from "./canvas.ts";
+import type { WebGL2RenderingContext, WebGLContextAttributes } from "./webgl.ts";
+import { canvasFeatures, webglFeatures } from "./features.ts";
 import { StyleDeclaration, styleView } from "./cssom.ts";
 import type { CSSStyleDeclaration } from "./cssom.ts";
 import { hostFileRead, hostSetTitle, hostVideoCanPlay, hostWindowFullscreen, hostWindowFullscreenState } from "./host.ts";
@@ -48,7 +48,7 @@ import { decodedImageNow, imageId, imageSizeById, resolveImageSource, whenImageR
 import { borderBottom, borderTop, display, isReplaced, len, scriptScrollsX, scriptScrollsY, zeroIfNaN, padV } from "./layout/box-model.ts";
 import { appendedSubtreeStylesAlone, restyleForState, fontBoxHeight, fontBoxLeading, computeStyles, fontKey, lineAlign, lineHeightPx, selectorMatches, usedWritingMode } from "./style.ts";
 import { letterSpacingPx, spacingPx, textWidth, wordSpacingPx } from "./layout/text.ts";
-import { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, markFullPaint, markPaintDirty, markPaintRects, stateUsage, textVersion, LAYOUT_SELF, boxChanges, markLayoutDirty, noteBoxKindChanged, noteClassChange, noteOtherIdentityChange, noteStructureChange } from "./invalidation.ts";
+import { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, invalidatePaintOf, markFullPaint, markPaintDirty, markPaintRectsScrolled, stateUsage, textVersion, LAYOUT_SELF, boxChanges, markLayoutDirty, noteBoxKindChanged, noteClassChange, noteOtherIdentityChange, noteStructureChange } from "./invalidation.ts";
 import { ADOPTED, getSheetFonts, refreshSheet, refreshSubtree, refreshTextOwner, setCompiledSheetMediaByIndex, setCompiledSheetOffByIndex } from "./sheets.ts";
 import type { CSSStyleSheet } from "./sheets.ts";
 import { viewport } from "./viewport.ts";
@@ -63,11 +63,11 @@ export type { ComputedEffectTiming, EffectTiming, KeyframeAnimationOptions } fro
 import type { KeyframeAnimationOptions } from "./animation.ts";
 import type { Location, Window } from "./window.ts";
 
-export { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, markFullPaint, markPaintDirty };
+export { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, invalidatePaintOf, markFullPaint, markPaintDirty };
 
-import { Event, CustomEvent, MessageEvent, trusted, eventTypeArg, eventInitArg, dictBool, dictString } from "./events.ts";
+import { Event, CustomEvent, ErrorEvent, MessageEvent, trusted, eventTypeArg, eventInitArg, dictBool, dictString } from "./events.ts";
 import type { EventInit, PathItem, CustomEventInit } from "./events.ts";
-export { Event, CustomEvent, MessageEvent, trusted, eventTypeArg, eventInitArg, dictBool, dictString };
+export { Event, CustomEvent, ErrorEvent, MessageEvent, trusted, eventTypeArg, eventInitArg, dictBool, dictString };
 export type { EventInit, PathItem, CustomEventInit };
 // The style-sheet classes a script builds and reads, re-exported with the DOM that owns them.
 export { CSSRule, CSSCounterStyleRule, CSSMediaRule, CSSStyleSheet, MediaList } from "./sheets.ts";
@@ -76,13 +76,19 @@ export { CSSRule, CSSCounterStyleRule, CSSMediaRule, CSSStyleSheet, MediaList } 
 export { getComputedStyle } from "./cssom.ts";
 // Canvas types user code names, re-exported for the same reason.
 export type { CanvasGradient, CanvasRenderingContext2D, TextMetrics } from "./canvas.ts";
-export { WebGL2RenderingContext };
 export type { WebGLContextAttributes, WebGLBuffer, WebGLTexture, WebGLFramebuffer,
   WebGLRenderbuffer, WebGLProgram, WebGLShader, WebGLVertexArrayObject, WebGLUniformLocation,
   WebGLActiveInfo, WebGLShaderPrecisionFormat } from "./webgl.ts";
 
 /** A listener function, called with the event and the target as its `this`. */
 export type EventListener = (event: Event) => void;
+
+/** The web's legacy `onerror` handler: the browser calls it with the message, source, line,
+ *  column and thrown value rather than an event, and returning true cancels the report (HTML's
+ *  event handler processing for `onerror`). Its result is read, so it returns `any` where the
+ *  other handler properties' results are ignored. */
+export type OnErrorEventHandler = (this: any, event: Event | string, source?: string, lineno?: number,
+  colno?: number, error?: any) => any;
 
 /** How many nodes the runtime has made: it orders two nodes in different trees (see Node.serial). */
 let nodeSerial = 0;
@@ -1276,12 +1282,15 @@ function elementHasClasses(el: Element, arg: string, fold: boolean): boolean {
 export class DOMTokenList {
   get [Symbol.toStringTag](): string { return "DOMTokenList"; }
   private names: string[] = [];
+  /** The lookups of a long list, built on first use and dropped by every change. */
+  private nameSet: Set<string> | null = null;
   /** The element the list belongs to, so a change can tell whether it is in the document yet. */
   owner: Element | null = null;
 
   /** A class change moves the cascade of the page the element is in; a detached element has no
    *  styled box yet — insertion works its subtree's style out then — so it asks for nothing. */
   private changed(): void {
+    this.nameSet = null;
     if (this.owner === null) invalidateStyle();
     else if (this.owner.isConnected) invalidateStyleOf(this.owner);
     // An element created by script keeps the rules it matched when it was made. A class it gains
@@ -1370,6 +1379,24 @@ export class DOMTokenList {
   contains(token: string): boolean {
     this.valid(token, "contains");
     return this.names.indexOf(token) >= 0;
+  }
+  /**
+   * Whether the list carries a token, without the spec validation `contains()` runs. The style
+   * engine asks this of every class a selector names, and a selector's class never holds the
+   * characters the validation refuses. A long list (a utility-framework element) gets a Set after
+   * the first lookup, cleared whenever the list changes.
+   */
+  hasRaw(token: string): boolean {
+    const names = this.names;
+    if (names.length > 6) {
+      let set = this.nameSet;
+      if (set === null) {
+        set = new Set<string>(names);
+        this.nameSet = set;
+      }
+      return set.has(token);
+    }
+    return names.indexOf(token) >= 0;
   }
   /**
    * Turns a token on or off and reports the state it ends in. A `force` argument makes the call
@@ -2583,6 +2610,10 @@ export class Node extends EventTarget {
    */
   identClasses: string[] | null = null;
   identOther = false;
+  /** A write on a box that isn't in the document: nothing in the page moves for it, but its own
+   *  style has to be computed when a script reads it (see invalidateStyleOf and
+   *  flushComputedStyle in cssom.ts). Cleared by every style pass that computes the node. */
+  styleStale = false;
   identStructure = false;
   /** The element's state bits at its last style pass, so a restyle can tell what state moved. */
   styleState = 0;
@@ -2592,6 +2623,26 @@ export class Node extends EventTarget {
    * alone; the style pass clears the list and fills it again.
    */
   impProps: number[] = [];
+
+  // Retained display lists (retained.ts): the frame this box's own painting was last marked
+  // changed, and the frame its subtree was (a value its descendants inherit or read); a box whose
+  // range was recorded at a frame both stamps are older than can replay it.
+  dirtyAt = 0;
+  subtreeDirtyAt = 0;
+  /** The paint that recorded the command range below, and where in that list it starts. */
+  paintEpoch = 0;
+  paintFirst = 0;
+  paintCount = 0;
+  /** The box as that paint saw it: a box that has moved, resized, faded or scrolled since records
+   *  again instead of replaying what the old place held. */
+  paintX = 0;
+  paintY = 0;
+  paintW = 0;
+  paintH = 0;
+  paintOpacity = 0;
+  paintBg = 0;
+  paintScrollX = 0;
+  paintScrollY = 0;
 
   // Layout output, border box relative to the parent's border box.
   x = 0;
@@ -2648,6 +2699,8 @@ export class Node extends EventTarget {
   gridCbY = 0;
   gridCbW = 0;
   gridCbH = 0;
+  /** The inline size of the grid area this item was placed in, or -1 while it is not a grid item. */
+  gridAreaW = -1;
   /** Out of flow and inline-level before it was blockified: its static position is inline. */
   wasInline = false;
   /** Which of `lines` a forced break ended (1) rather than the wrap (0), for text-align-last. */
@@ -5876,10 +5929,22 @@ export class Element extends Node {
     noteScroll(this);
     const composited = updateScroll(this, this.scrollX, this.scrollY, this.clientWidth,
       this.clientHeight, this.scrollWidth, this.scrollHeight);
-    if (faded || !composited) {
+    if (!composited) {
       // A scroll repaints the scrollport and nothing else: the page around it keeps its pixels.
       const box = this.getBoundingClientRect();
-      markPaintRects([[box.left, box.top, box.width, box.height]]);
+      // A scroll repaints the scrollport and nothing else, and what it moves is painted in page
+      // space under the container's own scroll transform (see markPaintRectsScrolled).
+      markPaintRectsScrolled([[box.left, box.top, box.width, box.height]]);
+    } else if (faded && !setScrollBarVisible(this, true)) {
+      // The bar's fill is in the retained list: put its alpha back through the compositor, so the
+      // gesture keeps compositing. If that list can't answer (no bar painted, or a damaged list),
+      // paint the bar's strip — never the scrollport or the page.
+      const strips = scrollbarStripRects(this);
+      if (strips.length > 0) markPaintRectsScrolled(strips);
+      else {
+        const box = this.getBoundingClientRect();
+        markPaintRectsScrolled([[box.left, box.top, box.width, box.height]]);
+      }
     }
   }
 
@@ -6115,6 +6180,9 @@ export class Element extends Node {
 
   setPseudoRules(kind: number, rules: readonly number[]): void {
     if (kind === P.PE_PLACEHOLDER) {
+      // ::placeholder exists on a form field only: a tailwind-style `::placeholder { color }`
+      // rule matches every element's placeholder, but only an <input> or <textarea> has one.
+      if (this.localName !== "input" && this.localName !== "textarea") return;
       const p = this.placeholderPseudo;
       if (p === null) {
         if (rules.length === 0) return;
@@ -6241,6 +6309,9 @@ export class Element extends Node {
     const old = this.hiddenFlag ? "" : null;
     this.hiddenFlag = value;
     noteAttribute(this, "hidden", old);
+    // The used display is part of the style this element was given, so a pass has to read it
+    // again: without one the box keeps the display it had, and so does getComputedStyle.
+    invalidateStyleOf(this);
     invalidateLayout();
   }
 
@@ -7252,7 +7323,9 @@ export class File extends Blob {
   readonly lastModified: number;
 
   constructor(parts: any[], name: string, options?: { type?: string; lastModified?: number }) {
-    super(parts, { type: options === undefined ? undefined : options.type });
+    // Passing undefined for an optional property is not the same as leaving it out under
+    // exactOptionalPropertyTypes, so the options object is made only when there is a type.
+    super(parts, options?.type === undefined ? undefined : { type: options.type });
     this.name = String(name);
     this.lastModified = options === undefined || options.lastModified === undefined
       ? Date.now() : Number(options.lastModified);
@@ -11632,6 +11705,30 @@ export function materializeText(node: Node): void {
   node.flat = null;
 }
 
+/**
+ * Gives an element whose content is one run of text the #text child a browser has, with the style
+ * that run lays out with: the text a selection point names has to draw like any other. A run
+ * materialize makes without this has no display at all (a text node's values start empty), so an
+ * inline box holding it collapses to nothing until some later pass happens to style it.
+ */
+export function materializeTextForRead(node: Node): void {
+  if (node.nodeType !== 1 || node.ownText === "" || hasRealChild(node)) return;
+  const el = node as Element;
+  materializeText(el);
+  const t = el.ownTextNode;
+  if (t === null) return;
+  // The point a read makes in this frame needs the characters now, whether or not a style pass
+  // follows; the run lays out with its own text from here.
+  t.layoutText = t.ownText;
+  if (!el.isConnected) return;
+  if (!isTablePart(el) && !textDataMovesStyle(el)) {
+    computeStyles(t, el);
+    invalidateLayout(el);
+    return;
+  }
+  invalidateStyle();
+}
+
 /** A text node. Its data is the text layout formats, so a change repaints the page. */
 /**
  * The boxes a node's children stand for. A shadow host's content is the shadow tree, and each
@@ -13201,6 +13298,34 @@ export function isInTopLayer(el: Node): boolean {
   return el instanceof Element && el.pseudoKind === P.PE_NONE && topLayer.indexOf(el) >= 0;
 }
 
+/**
+ * A close request: Escape asks the topmost thing that closes on it, one per press. A modal
+ * dialog takes it as a cancelable cancel event first and, unless a listener cancels, closes with
+ * the close steps and an empty return value, as a close a person asks for does. An open auto
+ * popover takes it as its light dismiss. A manual popover and the rest of the top layer take no
+ * part, so the request reaches the newest popover or modal dialog under them. Returns whether
+ * one took the request.
+ */
+export function requestClose(): boolean {
+  for (let i = topLayer.length - 1; i >= 0; i--) {
+    const el = topLayer[i];
+    // A dialog element can carry the popover attribute too: what the top layer holds is then its
+    // popover, whose close request is the light dismiss, not the dialog's close steps.
+    if ((el.state & P.S_POPOVER_OPEN) !== 0 && el.popover === "auto") {
+      hidePopoverNow(el);
+      return true;
+    }
+    if (el instanceof HTMLDialogElement) {
+      if (!el.open || MODAL_DIALOGS.get(el) !== true) continue;
+      // A listener that cancels the cancel event keeps the dialog open, and the request is spent.
+      if (!dispatch(trusted(new Event("cancel", { cancelable: true })), el)) return true;
+      el.close("");
+      return true;
+    }
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Popovers
 
@@ -13271,17 +13396,6 @@ export function lightDismissPopovers(target: Node | null): void {
     if (insideNode(el, target) || isInvokerFor(el, target)) continue;
     hidePopoverNow(el);
   }
-}
-
-/** Escape closes the newest open auto popover, one per press. Returns whether one closed. */
-export function dismissPopover(): boolean {
-  for (let i = openPopovers.length - 1; i >= 0; i--) {
-    if (openPopovers[i].popover === "auto") {
-      hidePopoverNow(openPopovers[i]);
-      return true;
-    }
-  }
-  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -13997,7 +14111,9 @@ export class HTMLInputElement extends HTMLElement {
   }
   set placeholder(v: string) {
     this.setAttribute("placeholder", v);
-    invalidatePaint();
+    // The field draws its own placeholder (or not): its box repaints, not the page — and a field
+    // that isn't in the document paints nothing at all.
+    if (this.isConnected) markPaintDirty(this);
   }
   get type(): string {
     // type is an ASCII case-insensitive enumerated attribute: type="PASSWORD" is the password
@@ -14007,7 +14123,9 @@ export class HTMLInputElement extends HTMLElement {
   }
   set type(v: string) {
     this.setAttribute("type", v);
-    invalidatePaint();
+    // The field's own box changes what it draws (a checkbox, bullets, date segments), so its box
+    // repaints rather than the page, and a field not in the document paints nothing.
+    if (this.isConnected) markPaintDirty(this);
   }
   get name(): string {
     const v = this.getAttribute("name");
@@ -14440,8 +14558,10 @@ export class HTMLCanvasElement extends HTMLElement {
   getContext(kind: string, attributes?: WebGLContextAttributes | null): CanvasRenderingContext2D | WebGL2RenderingContext | null {
     if (kind === "2d") {
       if (this.contextGL !== null || this.contextGLFailed) return null;
+      const canvas = canvasFeatures();
+      if (canvas === null) return null;
       if (this.context2d === null) {
-        this.context2d = createContext(this.pixelWidth, this.pixelHeight);
+        this.context2d = canvas.createContext(this.pixelWidth, this.pixelHeight);
         // A draw on it damages the canvas box, not the page (style.ts's damage machinery).
         this.context2d.canvasEl = this;
       }
@@ -14450,9 +14570,11 @@ export class HTMLCanvasElement extends HTMLElement {
     if (kind === "webgl2") {
       // A second request for a different kind of context is null, as on the web.
       if (this.context2d !== null) return null;
+      const gl = webglFeatures();
+      if (gl === null) return null;
       if (this.contextGL === null && !this.contextGLFailed) {
-        this.contextGL = createWebGL2Context(this, this.pixelWidth, this.pixelHeight,
-                                             attributes === undefined ? null : attributes);
+        this.contextGL = gl.createWebGL2Context(this, this.pixelWidth, this.pixelHeight,
+                                                attributes === undefined ? null : attributes);
         if (this.contextGL === null) this.contextGLFailed = true;
       }
       return this.contextGL;

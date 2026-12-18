@@ -28,7 +28,10 @@ function run(name: string, steps: string, opts: { store?: string; reduced?: bool
   const png = join(dir, `${name}.png`);
   const storage = opts.store ?? join(dir, `${name}.json`);
   const env: NodeJS.ProcessEnv = { ...process.env, NATIVE_SNAPSHOT: png, NATIVE_STEPS: steps, NATIVE_STORAGE: storage };
-  if (opts.reduced) env.NATIVE_REDUCED_MOTION = "1";
+  // The page follows the system's Reduce Motion preference, and a CI runner can report it on (the
+  // macOS images do): pin it per run, so every run but `reduced` animates and the checks that
+  // measure an animation are the page's, not the machine's accessible setting.
+  env.NATIVE_REDUCED_MOTION = opts.reduced ? "1" : "0";
   const r = spawnSync(exe, [], { encoding: "utf8", env });
   if (r.status !== 0) throw new Error(`run ${name} failed\n${r.stderr}`);
   const out = r.stdout.split("\n").map((l) => l.trim()).filter((l) => l !== "");
