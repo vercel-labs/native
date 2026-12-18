@@ -33,10 +33,25 @@ body { margin: 0; font-family: sans-serif; }
 /* R: a transitioned line height under a row track, which sizes the grid itself */
 .r { font-size: 10px; line-height: 20px; transition: line-height 1s linear; grid-template-rows: 1lh; }
 .r.go { line-height: 40px; }
+/* D: a line height an additive animation adds 10px to, so one lh of a 20px line height is 30px */
+@keyframes addlh { from { line-height: 0px; } to { line-height: 10px; } }
+.d { font-size: 10px; line-height: 20px; animation: addlh 1s linear forwards; animation-composition: add;
+  grid-template-columns: 1lh 20px; }
+/* C: an accumulating line height adds its contribution once per iteration the run has been through */
+@keyframes acclh { from { line-height: 0px; } to { line-height: 10px; } }
+.c { font-size: 10px; line-height: 20px; animation: acclh 1s linear 2 forwards; animation-composition: accumulate;
+  grid-template-columns: 1lh 20px; }
+/* N: an additive number line height adds to the multiplier: 1.5 + 0.5 on a 10px font is 20px */
+@keyframes numlh { from { line-height: 0; } to { line-height: 1; } }
+.n { font-size: 10px; line-height: 1.5; animation: numlh 1s linear forwards; animation-composition: add;
+  grid-template-columns: 1lh 20px; }
 </style></head><body>
 <div class="g t" id="t"><div style="background: #ff0000"></div><div style="background: #00c000"></div></div>
 <div class="g a" id="a"><div style="background: #0000ff"></div><div style="background: #0000a0"></div></div>
 <div class="g r" id="r"><div style="background: #008080"></div></div>
+<div class="g d" id="d"><div style="background: #ff8000"></div><div style="background: #ff9000"></div></div>
+<div class="g c" id="c"><div style="background: #800080"></div><div style="background: #900090"></div></div>
+<div class="g n" id="n"><div style="background: #000080"></div><div style="background: #000090"></div></div>
 <script>
   const el = (id) => document.getElementById(id);
   const track = (id) => getComputedStyle(el(id)).getPropertyValue("grid-template-columns");
@@ -45,7 +60,8 @@ body { margin: 0; font-family: sans-serif; }
   let n = 0;
   function loop() {
     console.log(["f" + n, "t=" + track("t"), "tw=" + kid("t", 0), "a=" + track("a"),
-      "aw=" + kid("a", 0), "r=" + rowHeight()].join(";"));
+      "aw=" + kid("a", 0), "r=" + rowHeight(), "d=" + track("d"), "c=" + track("c"),
+      "n=" + track("n")].join(";"));
     n++;
     requestAnimationFrame(loop);
   }
@@ -81,7 +97,8 @@ function frame(n: number): Map<string, string> {
 }
 const first = frame(0);
 check("the frame log has the fields the checks read",
-  first.has("t") && first.has("tw") && first.has("a") && first.has("aw") && first.has("r"),
+  first.has("t") && first.has("tw") && first.has("a") && first.has("aw") && first.has("r") &&
+    first.has("d") && first.has("c") && first.has("n"),
   lines.join(" / "));
 
 // Frames: f0 before the click, f1 at the click's clock of zero, then 500ms, 1000ms and 1500ms.
@@ -114,6 +131,26 @@ check("the box in the track follows it too",
 check("a row track of one lh is the line height", f0.get("r") === "20", `got ${f0.get("r")}`);
 check("a transitioned line height sizes the row as it moves", f2.get("r") === "30", `got ${f2.get("r")}`);
 check("and the row reaches the new line height", f3.get("r") === "40", `got ${f3.get("r")}`);
+
+// D: an additive animation adds its keyframe to the cascaded 20px line height, so one lh is 20px to
+// 30px; a track that took the keyframe's contribution alone would read 0px at first and 10px at the
+// end.
+check("an additive line height starts from the cascaded one", f0.get("d") === "20px 20px", `got ${f0.get("d")}`);
+check("an additive line height adds its keyframe to the cascaded one",
+  f2.get("d") === "25px 20px", `got ${f2.get("d")}`);
+check("and the sum is the whole line height at the last frame",
+  f3.get("d") === "30px 20px", `got ${f3.get("d")}`);
+
+// C: the accumulating run adds its keyframe once per iteration it has been through: 20px + 5px on
+// the first iteration, 20px + 5px twice on the second.
+check("an accumulating line height counts the iterations it has run",
+  f2.get("c") === "25px 20px", `got ${f2.get("c")}`);
+check("the second iteration accumulates again", f4.get("c") === "30px 20px", `got ${f4.get("c")}`);
+
+// N: a number line height adds as a multiplier, so 1.5 + 0.5 on a 10px font is 20px, not 5px.
+check("an additive number line height keeps its multiplier",
+  f2.get("n") === "20px 20px", `got ${f2.get("n")}`);
+check("and the multiplier sums with the keyframe's", f3.get("n") === "25px 20px", `got ${f3.get("n")}`);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
