@@ -260,6 +260,13 @@ function parseRelativeColor(fn: string, originText: string, rest: string): Rgba 
  * way the RGB spaces are (CSS Color 4 clamps their channels before converting).
  */
 function parseColorFn(inner: string): Rgba | null {
+  const c = colorFnComponents(inner);
+  if (c === null) return null;
+  return { r: clamp01(linearToSrgb(c.lin[0])), g: clamp01(linearToSrgb(c.lin[1])), b: clamp01(linearToSrgb(c.lin[2])), a: c.a };
+}
+
+/** A `color()` colour's channels as linear-light sRGB, not yet clipped to sRGB's gamut. */
+function colorFnComponents(inner: string): { lin: [number, number, number]; a: number } | null {
   const slash = inner.indexOf("/");
   const main = slash < 0 ? inner : inner.slice(0, slash);
   const alpha = slash < 0 ? 1 : alphaOf(inner.slice(slash + 1).trim());
@@ -280,7 +287,7 @@ function parseColorFn(inner: string): Rgba | null {
   }
   const lin = colorToLinearSrgb(space, ch[0], ch[1], ch[2]);
   if (lin === null) return null;
-  return { r: clamp01(linearToSrgb(lin[0])), g: clamp01(linearToSrgb(lin[1])), b: clamp01(linearToSrgb(lin[2])), a: alpha };
+  return { lin, a: alpha };
 }
 
 /** A linear channel put back through its space's transfer function (the inverse of gammaOf). */
@@ -404,6 +411,18 @@ function numOrPct(t: string, scale: number): number | null {
  * and the conversion makes up for the difference with sRGB's D65.
  */
 function parseLab(fn: string, inner: string): Rgba | null {
+  const c = labComponents(fn, inner);
+  if (c === null) return null;
+  const ends = lightnessExtreme(c.light, c.max, c.a);
+  if (ends !== null) return ends;
+  return { r: clamp01(linearToSrgb(c.lin[0])), g: clamp01(linearToSrgb(c.lin[1])), b: clamp01(linearToSrgb(c.lin[2])), a: c.a };
+}
+
+/**
+ * The components of an oklab(), oklch(), lab() or lch() colour as linear-light sRGB, not yet
+ * clipped to sRGB's gamut, with the clamped lightness and its range.
+ */
+function labComponents(fn: string, inner: string): { lin: [number, number, number]; a: number; light: number; max: number } | null {
   const slash = inner.indexOf("/");
   let main = inner;
   if (slash >= 0) main = inner.slice(0, slash);
@@ -433,10 +452,8 @@ function parseLab(fn: string, inner: string): Rgba | null {
     b = isNone(parts[2]) ? 0 : numOrPct(parts[2], ok ? 0.4 : 125);
     if (a === null || b === null) return null;
   }
-  const rgb = ok ? oklabToSrgb(light, a, b) : labToSrgb(light, a, b);
-  const ends = lightnessExtreme(light, ok ? 1 : 100, alpha);
-  if (ends !== null) return ends;
-  return { r: clamp01(rgb[0]), g: clamp01(rgb[1]), b: clamp01(rgb[2]), a: alpha };
+  const lin = ok ? oklabToLinear(light, a, b) : labToLinear(light, a, b);
+  return { lin, a: alpha, light, max: ok ? 1 : 100 };
 }
 
 // --- Color space conversions -------------------------------------------------
@@ -527,7 +544,11 @@ function labToSrgb(L: number, a: number, b: number): [number, number, number] {
 }
 
 function srgbToLab(c: Rgba): [number, number, number] {
-  const r = srgbToLinear(c.r), g = srgbToLinear(c.g), b = srgbToLinear(c.b);
+  return linearToLab(srgbToLinear(c.r), srgbToLinear(c.g), srgbToLinear(c.b));
+}
+
+/** Linear-light sRGB, in or out of its gamut, to CIE Lab (D50). */
+function linearToLab(r: number, g: number, b: number): [number, number, number] {
   // Linear sRGB to XYZ D65: the exact inverse of the matrix labToLinear ends with. (It used to
   // carry that matrix's rows instead, so a lab() mix came out wildly negative.)
   const X = 0.4123907993 * r + 0.3575843394 * g + 0.1804807884 * b;
@@ -848,13 +869,15 @@ function hwbToRgb(h: number, w: number, bl: number): [number, number, number] {
 /**
  * Two packed sRGB colours mixed `t` of the way from the first to the second in `space`, with a
  * polar space's hue following `hueMethod`. Alpha is premultiplied, as CSS mixes colours, and the
- * result is packed sRGB.
+ * result is packed sRGB. Only the non-hue components are premultiplied (CSS Color 4 section 12.3),
+ * so a polar space's hue interpolates with `t` itself.
  */
 export function interpolateColor(c0: number, c1: number, t: number, space: number, hueMethod: number): number {
   const a0 = (c0 & 255) / 255, a1 = (c1 & 255) / 255;
   const alpha = a0 * (1 - t) + a1 * t;
   if (!(alpha > 0)) return 0;
-  // Premultiplied interpolation weighs each side by the alpha it brings to the mix.
+  // Premultiplied interpolation weighs each side by the alpha it brings to the mix; the hue, which
+  // CSS Color 4 section 12.3 leaves out of premultiplication, uses `t` instead.
   const p0 = (a0 * (1 - t)) / alpha, p1 = (a1 * t) / alpha;
   const e0: Rgba = { r: ((c0 >>> 24) & 255) / 255, g: ((c0 >>> 16) & 255) / 255, b: ((c0 >>> 8) & 255) / 255, a: a0 };
   const e1: Rgba = { r: ((c1 >>> 24) & 255) / 255, g: ((c1 >>> 16) & 255) / 255, b: ((c1 >>> 8) & 255) / 255, a: a1 };
@@ -873,7 +896,7 @@ export function interpolateColor(c0: number, c1: number, t: number, space: numbe
         out = oklabToSrgb(mix(l0[0], l1[0]), mix(l0[1], l1[1]), mix(l0[2], l1[2]));
       } else {
         const q0 = polar(l0), q1 = polar(l1);
-        const h = blendHue(q0[2], q1[2], p1, hueMethod) * (Math.PI / 180);
+        const h = blendHue(q0[2], q1[2], t, hueMethod) * (Math.PI / 180);
         const C = mix(q0[1], q1[1]);
         out = oklabToSrgb(mix(q0[0], q1[0]), C * Math.cos(h), C * Math.sin(h));
       }
@@ -886,7 +909,7 @@ export function interpolateColor(c0: number, c1: number, t: number, space: numbe
         out = labToSrgb(mix(l0[0], l1[0]), mix(l0[1], l1[1]), mix(l0[2], l1[2]));
       } else {
         const q0 = polar(l0), q1 = polar(l1);
-        const h = blendHue(q0[2], q1[2], p1, hueMethod) * (Math.PI / 180);
+        const h = blendHue(q0[2], q1[2], t, hueMethod) * (Math.PI / 180);
         const C = mix(q0[1], q1[1]);
         out = labToSrgb(mix(q0[0], q1[0]), C * Math.cos(h), C * Math.sin(h));
       }
@@ -894,18 +917,161 @@ export function interpolateColor(c0: number, c1: number, t: number, space: numbe
     }
     case CS_HSL: {
       const q0 = hslOf(e0), q1 = hslOf(e1);
-      out = hslToRgb(blendHue(q0[0], q1[0], p1, hueMethod), mix(q0[1], q1[1]), mix(q0[2], q1[2]));
+      out = hslToRgb(blendHue(q0[0], q1[0], t, hueMethod), mix(q0[1], q1[1]), mix(q0[2], q1[2]));
       break;
     }
     case CS_HWB: {
       const q0 = hwbOf(e0), q1 = hwbOf(e1);
-      out = hwbToRgb(blendHue(q0[0], q1[0], p1, hueMethod), mix(q0[1], q1[1]), mix(q0[2], q1[2]));
+      out = hwbToRgb(blendHue(q0[0], q1[0], t, hueMethod), mix(q0[1], q1[1]), mix(q0[2], q1[2]));
       break;
     }
     default:
       out = [mix(e0.r, e1.r), mix(e0.g, e1.g), mix(e0.b, e1.b)];
   }
   return pack(clamp01(out[0]) * 255, clamp01(out[1]) * 255, clamp01(out[2]) * 255, alpha * 255);
+}
+
+// A stop written in oklab(), oklch(), lab(), lch() or color() can lie outside sRGB. CSS Color 4
+// section 12 converts each colour straight into the interpolation space, with no gamut clipping on
+// the way, mixes there premultiplied, and only the result is mapped into the output's gamut (CSS
+// Images 4 section 3.1.1 paints gradients that way too). Such a stop therefore keeps its exact
+// coordinates as well as its packed sRGB colour: linear-light sRGB, which is unbounded, so every
+// space this build interpolates in is a lossless conversion away. A wide colour is the array
+// [r, g, b, alpha], the channels linear-light sRGB and alpha 0..1.
+
+/** How far outside 0..1 a linear channel may sit and still count as in sRGB's gamut. */
+const GAMUT_EPSILON = 0.00001;
+
+/**
+ * The exact coordinates of a colour sRGB can't show, or null for any other colour: a legacy
+ * sRGB colour, one inside sRGB's gamut (its packed form is already exact enough), or a lab-family
+ * colour at the end of its lightness range, which CSS Color 4 makes white or black.
+ */
+export function wideColor(value: string): number[] | null {
+  const s = value.trim().toLowerCase().replace(/\s+/g, " ");
+  let lin: [number, number, number] | null = null;
+  let alpha = 1;
+  const lab = /^(oklch|oklab|lch|lab)\((.*)\)$/.exec(s);
+  if (lab) {
+    const c = labComponents(lab[1], lab[2]);
+    if (c === null || c.light >= c.max || c.light <= 0) return null;
+    lin = c.lin;
+    alpha = c.a;
+  } else {
+    const fn = /^color\((.*)\)$/.exec(s);
+    if (fn === null) return null;
+    const c = colorFnComponents(fn[1]);
+    if (c === null) return null;
+    lin = c.lin;
+    alpha = c.a;
+  }
+  let inside = true;
+  for (const x of lin) if (!Number.isFinite(x)) return null;
+  for (const x of lin) if (x < -GAMUT_EPSILON || x > 1 + GAMUT_EPSILON) inside = false;
+  if (inside) return null;
+  return [lin[0], lin[1], lin[2], Math.max(0, Math.min(1, alpha))];
+}
+
+/** A packed sRGB colour as a wide colour. */
+export function wideOfPacked(c: number): number[] {
+  return [srgbToLinear(((c >>> 24) & 255) / 255), srgbToLinear(((c >>> 16) & 255) / 255),
+    srgbToLinear(((c >>> 8) & 255) / 255), (c & 255) / 255];
+}
+
+/**
+ * A wide colour in the output's gamut, packed: each channel is clipped to sRGB, the same mapping
+ * a single colour outside sRGB gets in this file, so a gradient at a stop paints what a solid
+ * fill of that colour does.
+ */
+export function packWide(c: number[]): number {
+  return pack(clamp01(srgbEncodeExt(c[0])) * 255, clamp01(srgbEncodeExt(c[1])) * 255,
+    clamp01(srgbEncodeExt(c[2])) * 255, c[3] * 255);
+}
+
+/** sRGB's transfer function extended past 0..1 by symmetry, as CSS Color 4 defines it. */
+function srgbEncodeExt(c: number): number {
+  return c < 0 ? -linearToSrgb(-c) : linearToSrgb(c);
+}
+
+function srgbDecodeExt(c: number): number {
+  return c < 0 ? -srgbToLinear(-c) : srgbToLinear(c);
+}
+
+/**
+ * A wide colour's hsl() or hwb() coordinates. Those spaces are conversions of sRGB, which CSS Color
+ * 4 section 12 runs over its extended range: a colour outside sRGB keeps its out of range values
+ * instead of being clipped or quantized, so the mix between two such stops stays exact.
+ */
+function wideHslOf(c: number[], hwb: boolean): [number, number, number] {
+  const r = srgbEncodeExt(c[0]), g = srgbEncodeExt(c[1]), b = srgbEncodeExt(c[2]);
+  const [h, s, l] = hslOf({ r, g, b, a: 1 });
+  if (hwb) return [h, Math.min(r, g, b), 1 - Math.max(r, g, b)];
+  // A colour far outside sRGB can convert to a negative saturation; CSS Color 4 section 7.2 then
+  // rotates the hue by 180 degrees and keeps the saturation positive.
+  return s < 0 ? [(h + 180) % 360, -s, l] : [h, s, l];
+}
+
+/** hsl() or hwb() coordinates, possibly outside their ranges, back to linear-light sRGB. */
+function wideOutOfHsl(q: [number, number, number], hwb: boolean): [number, number, number] {
+  const e = hwb ? hwbToRgb(q[0], q[1], q[2]) : hslToRgb(q[0], q[1], q[2]);
+  return [srgbDecodeExt(e[0]), srgbDecodeExt(e[1]), srgbDecodeExt(e[2])];
+}
+
+/** Linear-light sRGB to the coordinates of `space` (hue last for a polar one). */
+function wideInSpace(c: number[], space: number): [number, number, number] {
+  switch (space) {
+    case CS_SRGB_LINEAR: return [c[0], c[1], c[2]];
+    case CS_OKLAB: return linearToOklab(c[0], c[1], c[2]);
+    case CS_OKLCH: return polar(linearToOklab(c[0], c[1], c[2]));
+    case CS_LAB: return linearToLab(c[0], c[1], c[2]);
+    case CS_LCH: return polar(linearToLab(c[0], c[1], c[2]));
+    case CS_HSL: return wideHslOf(c, false);
+    case CS_HWB: return wideHslOf(c, true);
+    default: return [srgbEncodeExt(c[0]), srgbEncodeExt(c[1]), srgbEncodeExt(c[2])];
+  }
+}
+
+/** The coordinates of `space` back to linear-light sRGB. */
+function wideOutOfSpace(q: [number, number, number], space: number): [number, number, number] {
+  const rect = (C: number, h: number): [number, number] =>
+    [C * Math.cos((h * Math.PI) / 180), C * Math.sin((h * Math.PI) / 180)];
+  switch (space) {
+    case CS_SRGB_LINEAR: return q;
+    case CS_OKLAB: return oklabToLinear(q[0], q[1], q[2]);
+    case CS_OKLCH: { const ab = rect(q[1], q[2]); return oklabToLinear(q[0], ab[0], ab[1]); }
+    case CS_LAB: return labToLinear(q[0], q[1], q[2]);
+    case CS_LCH: { const ab = rect(q[1], q[2]); return labToLinear(q[0], ab[0], ab[1]); }
+    case CS_HSL: return wideOutOfHsl(q, false);
+    case CS_HWB: return wideOutOfHsl(q, true);
+    default: return [srgbDecodeExt(q[0]), srgbDecodeExt(q[1]), srgbDecodeExt(q[2])];
+  }
+}
+
+/**
+ * Two wide colours mixed `t` of the way from the first to the second in `space`, premultiplied,
+ * with a polar space's hue following `hueMethod` (CSS Color 4 sections 12.3 and 12.4). The result
+ * is a wide colour too, unclipped, so a mix of mixes stays exact; packWide maps it for output.
+ * The stops convert straight into `space`, hsl() and hwb() included, which CSS Color 4 section 12
+ * does over sRGB's extended range: values outside the space are not clipped, they mix as they are.
+ * Only the non-hue components are premultiplied, so the hue follows the interpolation parameter.
+ */
+export function interpolateWide(c0: number[], c1: number[], t: number, space: number, hueMethod: number): number[] {
+  const a0 = c0[3], a1 = c1[3];
+  const alpha = a0 * (1 - t) + a1 * t;
+  if (!(alpha > 0)) return [0, 0, 0, 0];
+  const p0 = (a0 * (1 - t)) / alpha, p1 = (a1 * t) / alpha;
+  const q0 = wideInSpace(c0, space), q1 = wideInSpace(c1, space);
+  const mix = (x: number, y: number): number => x * p0 + y * p1;
+  let q: [number, number, number];
+  if (space === CS_HSL || space === CS_HWB) {
+    q = [blendHue(q0[0], q1[0], t, hueMethod), mix(q0[1], q1[1]), mix(q0[2], q1[2])];
+  } else if (polarSpace(space)) {
+    q = [mix(q0[0], q1[0]), mix(q0[1], q1[1]), blendHue(q0[2], q1[2], t, hueMethod)];
+  } else {
+    q = [mix(q0[0], q1[0]), mix(q0[1], q1[1]), mix(q0[2], q1[2])];
+  }
+  const out = wideOutOfSpace(q, space);
+  return [out[0], out[1], out[2], alpha];
 }
 
 // ---------------------------------------------------------------------------
