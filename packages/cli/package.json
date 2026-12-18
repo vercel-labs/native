@@ -44,10 +44,10 @@
     "@native-sdk/dev-host-linux-arm64": "workspace:*",
     "@native-sdk/dev-host-linux-x64": "workspace:*",
     "@native-sdk/dev-host-win32-x64": "workspace:*",
-    "@scriptc/libnode-darwin-arm64": "^0.5.1",
-    "@scriptc/libnode-darwin-x64": "^0.5.1",
-    "@scriptc/libnode-linux-arm64-gnu": "^0.5.1",
-    "@scriptc/libnode-linux-x64-gnu": "^0.5.1"
+    "@scriptc/libnode-darwin-arm64": "^0.5.2",
+    "@scriptc/libnode-darwin-x64": "^0.5.2",
+    "@scriptc/libnode-linux-arm64-gnu": "^0.5.2",
+    "@scriptc/libnode-linux-x64-gnu": "^0.5.2"
   },
   "devDependencies": {
     "@types/node": "^22.15.21",
