@@ -13,7 +13,7 @@ import { rootFontSize } from "./root-size.ts";
 import { containerBasis } from "./style.ts";
 import { positionRows } from "../shared/css/position.ts";
 import {
-  TK_MATRIX, inverseMatrix, listCss, listMatrix, listHasFunctions, listMatrix4, matrixText, mulMatrix4, mul, originDepth,
+  TK_MATRIX, individualListCss, inverseMatrix, listMatrix, listHasFunctions, listMatrix4, matrixText, mulMatrix4, mul, originDepth,
   originPoint, originRows, perspectiveMatrix, projectMatrix4, projectQuad4, transformRows, translation4,
 } from "../shared/css/transforms.ts";
 import type { Matrix, Matrix4, TransformContext } from "../shared/css/transforms.ts";
@@ -308,12 +308,12 @@ export function originCss(el: Node): string {
 }
 
 /**
- * The element's computed `translate`, `rotate` or `scale`: the list as written, with the relative
- * lengths resolved to pixels, which is how a browser reports it.
+ * The element's computed `translate`, `rotate` or `scale`: the bare components of the property, as
+ * a browser reports them, with the relative lengths resolved to pixels and percentages kept.
  */
 export function individualCss(el: Node, p: number): string {
   if (el.su[p] !== P.U_LIST) return "none";
   const id = el.sv[p];
   const row = id < 0 ? null : transformRows.row(id);
-  return row === null ? "none" : listCss(row, contextOf(el));
+  return row === null ? "none" : individualListCss(row, contextOf(el));
 }

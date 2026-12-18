@@ -43,7 +43,7 @@ import { registerBorderImageRow } from "./border-image.ts";
 import { paintUrlAt, registerPaintUrl } from "./svg-paint.ts";
 import { paintUrlIndex } from "../shared/svg-paint.ts";
 import { filterList, registerFilter } from "./filters.ts";
-import { listCss, lengthText as sharedLengthText, originRows, transformRows } from "../shared/css/transforms.ts";
+import { individualListCss, listCss, lengthText as sharedLengthText, originRows, transformRows } from "../shared/css/transforms.ts";
 import { hasTransform, individualCss, originCss, transformCss } from "./transform.ts";
 import { LAYER_TRANSFORM, willChangeBits } from "./layers.ts";
 import { promoteTransformLayer } from "./compositor.ts";
@@ -874,13 +874,20 @@ export function valueText(p: number, v: number, u: number, currentColor: number,
     case P.P_FONT_VARIANT_POSITION: return keyword(VARIANT_POSITION_NAMES, v);
     case P.P_FONT_VARIANT_ALTERNATES: return keyword(VARIANT_ALTERNATES_NAMES, v);
     case P.P_CLIP: return u === P.U_LIST ? clipText(v) : "auto";
-    case P.P_TRANSFORM:
+    case P.P_TRANSFORM: {
+      if (v < 0) return "none";
+      const row = transformRows.row(v);
+      return row === null ? "none" : listCss(row);
+    }
+    // The individual properties read back as their own bare components rather than the transform
+    // function their row was parsed from (CSS Transforms 2 §2.1-2.3), so `scale: 2` is "2" and a
+    // value written back from the read parses again.
     case P.P_TRANSLATE:
     case P.P_ROTATE:
     case P.P_SCALE: {
       if (v < 0) return "none";
       const row = transformRows.row(v);
-      return row === null ? "none" : listCss(row);
+      return row === null ? "none" : individualListCss(row);
     }
     case P.P_TRANSFORM_ORIGIN: {
       const row = v < 0 ? null : originRows.row(v);

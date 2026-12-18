@@ -2,11 +2,13 @@
 // that closes one, so a calc() keeps the spaces inside its own sum: Tailwind's
 // `translate: 0 calc(calc(1/2 * 100%) * -1)` centres the search icon and
 // `translate: calc(.25rem*5)0` moves the checked switch's thumb. The same calc() works in rotate
-// and scale, and an unbalanced or invalid value is refused rather than split.
+// and scale, a scale factor takes a percentage, and an unbalanced or invalid value is refused
+// rather than split. Each value reads back as the components its own grammar takes, with the ones
+// it only defaults left out (CSS Transforms 2 §5.1).
 //   npm test
 
 import { transformProperty } from "../shared/css/properties/transform.ts";
-import { listMatrix4, transformRows } from "../shared/css/transforms.ts";
+import { individualListCss, listMatrix4, transformRows } from "../shared/css/transforms.ts";
 import type { Decl } from "../shared/css/types.ts";
 
 let failed = 0;
@@ -92,6 +94,72 @@ const depth = parsed("scale", "2 3 4").m;
 check("a third scale component is the 3d form",
   depth !== null && near(depth[0], 2) && near(depth[5], 3) && near(depth[10], 4), JSON.stringify(depth));
 
+// The components a value only defaults are not written back, and a rotation about one cardinal
+// axis is that axis's keyword instead of a vector (CSS Transforms 2 §5.1): `translate: 10px 20px
+// 0px` reads as "10px 20px", `scale: 2 2 1` as "2", `rotate: 2 0 0 45deg` as "x 45deg", both as
+// the declaration wrote it and as the computed style reports it. An identity value keeps one
+// component and reads as itself, so only `none` reads as "none".
+/** A translate, rotate or scale value as the declaration and as the computed style write it. */
+function written(prop: string, value: string): [string, string] {
+  const out: Decl[] = [];
+  transformProperty(prop, value, out);
+  const row = out.length === 0 || out[0].v < 0 ? null : transformRows.row(out[0].v);
+  return row === null ? ["none", "none"] : [individualListCss(row), individualListCss(row, ctx)];
+}
+
+// prop, value, as written, as computed
+const defaults: [string, string, string, string][] = [
+  ["translate", "10px 20px 0px", "10px 20px", "10px 20px"],
+  ["translate", "100px 0px", "100px", "100px"],
+  ["translate", "100px 0px 0px", "100px", "100px"],
+  ["translate", "100px 0px 300px", "100px 0px 300px", "100px 0px 300px"],
+  ["translate", "100px 0%", "100px 0%", "100px 0%"],
+  ["translate", "0", "0px", "0px"],
+  ["translate", "0em 0em 100px", "0em 0em 100px", "0px 0px 100px"],
+  ["translate", "none", "none", "none"],
+  ["scale", "2 2 1", "2", "2"],
+  ["scale", "2 3 1", "2 3", "2 3"],
+  ["scale", "2 2 2", "2 2 2", "2 2 2"],
+  ["scale", "2 2", "2", "2"],
+  ["scale", "1", "1", "1"],
+  ["scale", "50%", "0.5", "0.5"],
+  ["scale", "50% 200% 1", "0.5 2", "0.5 2"],
+  ["scale", "none", "none", "none"],
+  ["rotate", "2 0 0 45deg", "x 45deg", "x 45deg"],
+  ["rotate", "-2 0 0 45deg", "x -45deg", "x -45deg"],
+  ["rotate", "0 2 0 45deg", "y 45deg", "y 45deg"],
+  ["rotate", "0 0 1 45deg", "45deg", "45deg"],
+  ["rotate", "0 0 -1 45deg", "-45deg", "-45deg"],
+  ["rotate", "0 0 0 45deg", "0 0 0 45deg", "0 0 0 45deg"],
+  ["rotate", "1 1 0 45deg", "1 1 0 45deg", "1 1 0 45deg"],
+  ["rotate", "0deg", "0deg", "0deg"],
+  ["rotate", "none", "none", "none"],
+];
+for (const [prop, value, asWritten, asComputed] of defaults) {
+  const [w, c] = written(prop, value);
+  check(`${prop}: ${value} reads as ${JSON.stringify(asComputed)}`, w === asWritten && c === asComputed,
+    `wrote ${JSON.stringify(w)}, computed ${JSON.stringify(c)}`);
+}
+
+// A percentage is the scale factor it names, in the property and in the function alike.
+const percent = parsed("scale", "calc(50%)").m;
+check("scale: calc(50%) halves both axes", percent !== null && near(percent[0], 0.5) && near(percent[5], 0.5),
+  JSON.stringify(percent));
+
+// Each percentage is a factor of one on its own, so a calc() that divides or multiplies them works
+// them out as factors rather than as plain numbers divided once at the end: `calc(50% / 50%)` is
+// one, not 0.01, and `calc(50% * 200%)` is one, not 100.
+const divided = parsed("scale", "calc(50% / 50%)").m;
+check("scale: calc(50% / 50%) is one", divided !== null && near(divided[0], 1) && near(divided[5], 1),
+  JSON.stringify(divided));
+
+const multiplied = parsed("scale", "calc(50% * 200%)").m;
+check("scale: calc(50% * 200%) is one", multiplied !== null && near(multiplied[0], 1) && near(multiplied[5], 1),
+  JSON.stringify(multiplied));
+
+const [dividedText] = written("scale", "calc(50% / 50%)");
+check("scale: calc(50% / 50%) reads back as 1", dividedText === "1", JSON.stringify(dividedText));
+
 // A value that balances but still carries a separator the property doesn't take, or a second
 // function hidden behind a stray `)`, is refused whole: `translate: 10px) scale(2` must not become
 // a two-function list, and `translate(10px,, 20px)` has no argument between its commas.
@@ -101,7 +169,7 @@ const refused: [string, string[]][] = [
     "10px) scale(2", "10px) translate(20px", "10px, 20px", "0calc(10px)", "10px 20px 30px 40px",
   ]],
   ["rotate", ["45deg) scale(2", "x 45deg) scale(2", "1, 0, 0, 90deg", "45deg 90deg"]],
-  ["scale", ["2) rotate(45deg", "2, 3", "calc(10px)", "calc(50%)", "calc(infinity)"]],
+  ["scale", ["2) rotate(45deg", "2, 3", "calc(10px)", "calc(1px * 100%)", "calc(infinity)"]],
   ["transform", [
     "translate(10px,, 20px)", "translate(,10px)", "translate(10px,)", "translate(10px,,20px)",
     "translate(10px , , 20px)", "translate(10px , )",
