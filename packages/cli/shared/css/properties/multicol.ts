@@ -59,6 +59,17 @@ function columnsShorthand(value: string, out: Decl[]): string | null {
   return null;
 }
 
+/** A column-rule width: a length, or the thin/medium/thick keywords. The keyword is kept in the
+ *  value's unit so a shorthand that omitted the width (the initial `medium`) reads back as the
+ *  keyword rather than as an explicit `3px`. */
+function columnRuleWidth(text: string): { v: number; u: number } | null {
+  const t = text.trim().toLowerCase();
+  if (t === "thin") return { v: 1, u: P.U_THIN };
+  if (t === "medium") return { v: 3, u: P.U_MEDIUM };
+  if (t === "thick") return { v: 5, u: P.U_THICK };
+  return columnLength(t);
+}
+
 /** The `column-rule` shorthand: a width, a style and a colour in any order. */
 function columnRuleShorthand(value: string, out: Decl[]): string | null {
   const unsupported = `unsupported value '${value}' for 'column-rule'`;
@@ -69,13 +80,15 @@ function columnRuleShorthand(value: string, out: Decl[]): string | null {
     const t = part.trim();
     const s = parseBorderStyle(t);
     if (s >= 0 && style < 0) { style = s; continue; }
-    const l = columnLength(t);
-    if (l !== null && width === null) { width = l; continue; }
+    const w = columnRuleWidth(t);
+    if (w !== null && width === null) { width = w; continue; }
     const c = parseBorderColor(t);
     if (c !== null && color === -1) { color = c; continue; }
     return unsupported;
   }
-  out.push(width === null ? { p: P.P_COLUMN_RULE_WIDTH, v: 3, u: P.U_PX }
+  // An omitted width is the initial `medium`: keep that keyword (not `3px`) so the shorthand
+  // leaves it out when serialized, while an explicit length or thin/thick keeps its own value.
+  out.push(width === null ? { p: P.P_COLUMN_RULE_WIDTH, v: 3, u: P.U_MEDIUM }
     : { p: P.P_COLUMN_RULE_WIDTH, v: width.v, u: width.u });
   out.push({ p: P.P_COLUMN_RULE_STYLE, v: style < 0 ? P.BRS_NONE : style, u: P.U_NONE });
   out.push({ p: P.P_COLUMN_RULE_COLOR, v: color, u: P.U_NONE });
@@ -120,9 +133,9 @@ export function multicolProperty(prop: string, value: string, out: Decl[], fonts
     case "column-rule":
       return columnRuleShorthand(value, out);
     case "column-rule-width": {
-      const l = columnLength(value.trim());
-      if (l === null) return `unsupported border width '${value}' for 'column-rule-width'`;
-      out.push({ p: P.P_COLUMN_RULE_WIDTH, v: l.v, u: l.u });
+      const w = columnRuleWidth(value);
+      if (w === null) return `unsupported border width '${value}' for 'column-rule-width'`;
+      out.push({ p: P.P_COLUMN_RULE_WIDTH, v: w.v, u: w.u });
       return null;
     }
     case "column-rule-style": {

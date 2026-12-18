@@ -9,7 +9,29 @@ const SIDE_STYLE = [P.P_BORDER_TOP_STYLE, P.P_BORDER_RIGHT_STYLE, P.P_BORDER_BOT
 const SIDE_COLOR = [P.P_BORDER_TOP_COLOR, P.P_BORDER_RIGHT_COLOR, P.P_BORDER_BOTTOM_COLOR, P.P_BORDER_LEFT_COLOR];
 const CORNERS = [P.P_BORDER_TOP_LEFT_RADIUS, P.P_BORDER_TOP_RIGHT_RADIUS, P.P_BORDER_BOTTOM_RIGHT_RADIUS, P.P_BORDER_BOTTOM_LEFT_RADIUS];
 const CORNERS_Y = [P.P_BORDER_TOP_LEFT_RADIUS_Y, P.P_BORDER_TOP_RIGHT_RADIUS_Y, P.P_BORDER_BOTTOM_RIGHT_RADIUS_Y, P.P_BORDER_BOTTOM_LEFT_RADIUS_Y];
+/** A corner radius's two axes, under the one property name CSS gives the corner. */
+const CORNER_AXES: number[][] = [
+  [CORNERS[0], CORNERS_Y[0]], [CORNERS[1], CORNERS_Y[1]], [CORNERS[2], CORNERS_Y[2]], [CORNERS[3], CORNERS_Y[3]],
+  [P.P_BORDER_START_START_RADIUS, P.P_BORDER_START_START_RADIUS_Y],
+  [P.P_BORDER_START_END_RADIUS, P.P_BORDER_START_END_RADIUS_Y],
+  [P.P_BORDER_END_START_RADIUS, P.P_BORDER_END_START_RADIUS_Y],
+  [P.P_BORDER_END_END_RADIUS, P.P_BORDER_END_END_RADIUS_Y],
+];
+const CORNER_AXIS_NAMES = [
+  "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius",
+  "border-start-start-radius", "border-start-end-radius", "border-end-start-radius", "border-end-end-radius",
+];
 const SIDES = ["top", "right", "bottom", "left"];
+
+/**
+ * The two axis ids a corner name sets — the horizontal radius, and the vertical one that has no
+ * property name of its own — or null for a name that isn't a corner. Only these pairs share one
+ * declaration's text; every other multi-longhand name is a shorthand whose value is its own.
+ */
+export function cornerAxisIds(prop: string): number[] | null {
+  const corner = CORNER_AXIS_NAMES.indexOf(prop);
+  return corner >= 0 ? CORNER_AXES[corner].slice() : null;
+}
 
 /** Every id a `border` shorthand sets: width, style and color on each of the four sides. */
 function allBorderSides(): number[] {
@@ -39,8 +61,17 @@ export function longhandIds(prop: string): number[] | null {
   // A name that stands for two ids isn't found by propertyId(), which stops at the first.
   if (prop === "border-spacing") return [P.P_BORDER_SPACING_H, P.P_BORDER_SPACING_V];
   if (prop === "aspect-ratio") return [P.P_ASPECT_RATIO, P.P_ASPECT_RATIO_AUTO];
+  // font-synthesis has an id of its own (the bits its kinds pack into), so it answers before the
+  // plain id lookup: it sets the three kind longhands, and the bits form beside them.
+  if (prop === "font-synthesis") {
+    return [P.P_FONT_SYNTHESIS_WEIGHT, P.P_FONT_SYNTHESIS_STYLE, P.P_FONT_SYNTHESIS_SMALL_CAPS];
+  }
   // Spellings the value compiler accepts that don't name an id of their own.
   if (prop === "word-wrap") return [P.P_OVERFLOW_WRAP];
+  // A corner radius is a shorthand of two axes: the horizontal radius and the vertical one,
+  // which has no property name of its own. Both answer for the one corner name.
+  const corner = CORNER_AXIS_NAMES.indexOf(prop);
+  if (corner >= 0) return CORNER_AXES[corner].slice();
   const one = P.propertyId(prop);
   if (one >= 0) return [one];
   if (prop === "margin") return [P.P_MARGIN_TOP, P.P_MARGIN_RIGHT, P.P_MARGIN_BOTTOM, P.P_MARGIN_LEFT];
@@ -108,6 +139,11 @@ export function longhandIds(prop: string): number[] | null {
   if (prop === "place-content") return [P.P_ALIGN_CONTENT, P.P_JUSTIFY_CONTENT];
   if (prop === "place-items") return [P.P_ALIGN_ITEMS, P.P_JUSTIFY_ITEMS];
   if (prop === "place-self") return [P.P_ALIGN_SELF, P.P_JUSTIFY_SELF];
+  if (prop === "grid-column") return [P.P_GRID_COLUMN_START, P.P_GRID_COLUMN_END];
+  if (prop === "grid-row") return [P.P_GRID_ROW_START, P.P_GRID_ROW_END];
+  if (prop === "grid-area") {
+    return [P.P_GRID_ROW_START, P.P_GRID_COLUMN_START, P.P_GRID_ROW_END, P.P_GRID_COLUMN_END];
+  }
   if (prop === "grid") {
     return [P.P_GRID_TEMPLATE_ROWS, P.P_GRID_TEMPLATE_COLUMNS, P.P_GRID_TEMPLATE_AREAS,
       P.P_GRID_AUTO_ROWS, P.P_GRID_AUTO_COLUMNS, P.P_GRID_AUTO_FLOW];
@@ -129,5 +165,85 @@ export function longhandIds(prop: string): number[] | null {
     return [P.P_FONT_VARIANT_CAPS, P.P_FONT_VARIANT_LIGATURES, P.P_FONT_VARIANT_NUMERIC,
       P.P_FONT_VARIANT_EAST_ASIAN, P.P_FONT_VARIANT_POSITION, P.P_FONT_VARIANT_ALTERNATES];
   }
+  // columns sets the width, the count, and Multicol 2's column height and wrap.
+  if (prop === "columns") return [P.P_COLUMN_WIDTH, P.P_COLUMN_COUNT, P.P_COLUMN_HEIGHT, P.P_COLUMN_WRAP];
+  if (prop === "column-rule") return [P.P_COLUMN_RULE_WIDTH, P.P_COLUMN_RULE_STYLE, P.P_COLUMN_RULE_COLOR];
+  if (prop === "border-image") {
+    return [P.P_BORDER_IMAGE_SOURCE, P.P_BORDER_IMAGE_SLICE, P.P_BORDER_IMAGE_WIDTH,
+      P.P_BORDER_IMAGE_OUTSET, P.P_BORDER_IMAGE_REPEAT];
+  }
+  if (prop === "mask") {
+    return [P.P_MASK_IMAGE, P.P_MASK_REPEAT, P.P_MASK_POSITION, P.P_MASK_SIZE, P.P_MASK_ORIGIN, P.P_MASK_CLIP];
+  }
   return null;
+}
+
+/**
+ * The shorthands `longhandIds` expands, by their CSS names, for a declaration that has to list
+ * the property names it knows. A longhand name is no part of it: those come from the property
+ * table.
+ */
+export const SHORTHAND_NAMES: readonly string[] = [
+  "margin", "padding", "gap", "grid-gap", "inset",
+  "margin-block", "margin-inline", "padding-block", "padding-inline", "inset-block", "inset-inline",
+  "scroll-margin", "scroll-padding", "scroll-margin-block", "scroll-margin-inline",
+  "scroll-padding-block", "scroll-padding-inline", "overscroll-behavior",
+  "border", "border-width", "border-style", "border-color", "border-radius", "border-spacing",
+  "border-top", "border-right", "border-bottom", "border-left",
+  "border-block", "border-block-start", "border-block-end",
+  "border-block-width", "border-block-style", "border-block-color",
+  "border-inline", "border-inline-start", "border-inline-end",
+  "border-inline-width", "border-inline-style", "border-inline-color",
+  "background", "overflow", "place-content", "place-items", "place-self",
+  "grid", "grid-template", "grid-column", "grid-row", "grid-area",
+  "flex", "flex-flow", "list-style", "outline", "text-decoration", "text-emphasis",
+  "container", "text-wrap", "font", "font-variant", "font-synthesis",
+  "columns", "column-rule", "border-image", "mask",
+  "transition", "animation", "aspect-ratio",
+];
+
+/** Spellings `longhandIds` accepts for one property under another name (`word-wrap`). */
+const SPELLING_NAMES: readonly string[] = ["word-wrap"];
+
+/**
+ * Every CSS name a declaration answers for that the property table lists under no property of its
+ * own: the shorthands it expands, the spellings it maps onto another name, and the prefixed forms
+ * of properties it knows unprefixed. A declaration's view enumerates them in camelCase beside the
+ * property names, so a name `in` that view is always one of its keys.
+ */
+export function extraPropertyNames(): string[] {
+  return [...SHORTHAND_NAMES, ...SPELLING_NAMES, ...P.PROPERTY_ALIASES.keys(), ...P.WEBKIT_FLEX_ALIASES];
+}
+
+/** A key for a set of property ids, independent of the order they arrived in. */
+function idsKey(ids: readonly number[]): string {
+  const copy = ids.slice();
+  copy.sort((a, b) => a - b);
+  return copy.join(",");
+}
+
+/** The shorthands by the exact longhand set each covers, built on first use. */
+let SHORTHAND_SETS: Map<string, string> | null = null;
+
+/**
+ * The shorthand whose longhands are exactly `ids`, or null when no shorthand covers that set. A
+ * run of declarations spelling a CSS-wide keyword on each of a shorthand's longhands is
+ * recognized by the set they add up to, not by how many declarations it took: a corner radius
+ * writes one declaration per corner, so two ids arrive at a time.
+ */
+export function shorthandForLonghands(ids: readonly number[]): string | null {
+  if (SHORTHAND_SETS === null) {
+    SHORTHAND_SETS = new Map();
+    for (const name of SHORTHAND_NAMES) {
+      const want = longhandIds(name);
+      // A name the property table gives a slot of its own (`overflow`) expands to one id, and a
+      // run of that id is already the declaration as written.
+      if (want === null || want.length < 2) continue;
+      const key = idsKey(want);
+      // `gap` and `grid-gap` cover the same pair; the first name in the list is the one a
+      // browser prints.
+      if (!SHORTHAND_SETS.has(key)) SHORTHAND_SETS.set(key, name);
+    }
+  }
+  return SHORTHAND_SETS.get(idsKey(ids)) ?? null;
 }

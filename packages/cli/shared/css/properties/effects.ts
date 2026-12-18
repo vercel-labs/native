@@ -104,8 +104,12 @@ function maskShorthand(value: string, out: Decl[], fonts?: FontContext, loc?: Lo
       posToks.push(token);
     }
     if (posToks.length === 0 && sizeToks.length > 0) return `unsupported mask '${layer}' (a size needs a position)`;
-    const pos = positionLayer(posToks.length > 0 ? posToks.join(" ") : "center");
+    const impliedCenter = posToks.length === 0;
+    const pos = positionLayer(impliedCenter ? "center" : posToks.join(" "));
     if (typeof pos === "string") return `unsupported mask '${layer}' (${pos})`;
+    // The shorthand's omitted position is its center default: mark both edge flags so the
+    // serializer can leave it out while keeping a `center` the declaration spelled (edge 0).
+    if (impliedCenter) { pos[2] = 2; pos[5] = 2; }
     if (sizeToks.length > 0) {
       const sz = sizeLayer(sizeToks.join(" "));
       if (typeof sz === "string") return `unsupported mask '${layer}' (${sz})`;
