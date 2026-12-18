@@ -419,8 +419,9 @@ export function classPrefixFits(el: Element, prefix: string): boolean {
 
 /** Whether an id matches a selector's id: a quirks document reads ids case-insensitively. */
 function idFits(el: Element, want: string): boolean {
-  if (el.id === want) return true;
-  return isQuirks() && el.id.toLowerCase() === want.toLowerCase();
+  const id = el.idValue;
+  if (id === want) return true;
+  return isQuirks() && id.toLowerCase() === want.toLowerCase();
 }
 
 /** Whether the class list carries a class: a quirks document folds the name too. A selector's
@@ -863,7 +864,9 @@ function resolveDynamicRules(el: Element): void {
   const inShadow = shadowRootOf(el) !== null;
   // Everything a rule's fitness depends on, and nothing else: elements that share a key take the
   // same answer, and building the key is cheaper than the scan.
-  let key = el.localName + "\u0001" + el.id.length + ":" + el.id + "\u0001";
+  // The id is read from its field: the getter's own-property check builds a view of the element.
+  const id = el.idValue;
+  let key = el.localName + "\u0001" + id.length + ":" + id + "\u0001";
   for (let k = 0; k < names.length; k++) {
     key += (k === 0 ? "" : " ") + (fold ? names[k].toLowerCase() : names[k]);
   }
@@ -897,7 +900,6 @@ function resolveDynamicRules(el: Element): void {
   for (let i = 0; i < dynUniversal.length; i++) candidates.push(dynUniversal[i]);
   const byTag = dynByTag.get(el.localName);
   if (byTag !== undefined) for (let i = 0; i < byTag.length; i++) candidates.push(byTag[i]);
-  const id = el.id;
   if (id !== "") {
     const byId = dynById.get(fold ? id.toLowerCase() : id);
     if (byId !== undefined) for (let i = 0; i < byId.length; i++) candidates.push(byId[i]);
