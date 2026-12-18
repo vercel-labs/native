@@ -363,6 +363,24 @@ id<MTLTexture> mt_layer_picture_begin(CompBackend *b, int w, int h) {
   return t;
 }
 
+/** The retained picture's texture, with no pass of ours opened, for another renderer to patch:
+ *  the picture keeps its pixels and the present that follows copies it to a drawable. */
+id<MTLTexture> mt_layer_picture_patch_texture(CompBackend *b, int w, int h) {
+  if (b == NULL) return nil;
+  MtBackend *m = impl_of(b);
+  if (m == nil || m.layer == nil || w <= 0 || h <= 0) return nil;
+  mt_end_frame(m);
+  id<MTLTexture> t = mt_picture_ensure(m, w, h);
+  if (t == nil) return nil;
+  m.width = w;
+  m.height = h;
+  m.retained = YES;
+  m.target = t;
+  m.ownsTarget = 0;
+  m.drawingPicture = YES;
+  return t;
+}
+
 /** Copies the retained picture into a fresh drawable and presents it: what a frame drawn into the
  *  picture by another renderer needs before the page's next frame. */
 int mt_layer_picture_present(CompBackend *b) {

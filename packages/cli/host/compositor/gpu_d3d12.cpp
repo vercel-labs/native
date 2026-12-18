@@ -1403,6 +1403,11 @@ static int ensure_pipeline_state(void) {
   return 1;
 }
 
+/** Retires a fallback span this frame does not name, so a texture the host must make now has a
+ *  slot. Defined with the span cache below; forward declared because the texture table is what
+ *  both of them take from. */
+static int d3d12_texture_reclaim(void);
+
 static int texture_create(int w, int h, const unsigned char *pixels, int stride, int rgba) {
   if (w <= 0 || h <= 0 || pixels == NULL || stride < w * 4) return -1;
   if (!gpu_d3d12_init() || g_in_frame) return -1;
@@ -1412,6 +1417,17 @@ static int texture_create(int w, int h, const unsigned char *pixels, int stride,
     if (!g_textures[i].used) {
       id = i;
       break;
+    }
+  }
+  if (id < 0 && d3d12_texture_reclaim()) {
+    // The table is shared with the fallback span cache, which can hold every slot with spans no
+    // draw of this frame names. One of them goes rather than refuse the texture: the host reads a
+    // refused image texture as a reason to leave the GPU path for good.
+    for (int i = 0; i < GPU_D3D12_TEXTURES; i++) {
+      if (!g_textures[i].used) {
+        id = i;
+        break;
+      }
     }
   }
   if (id < 0) return -1;
@@ -1885,10 +1901,10 @@ static int d3d12_dev_glyphs_available(void *impl) {
   return 0;  // the D3D12 glyph pipelines arrive with the text stage; until then text falls back
 }
 
-static int d3d12_dev_atlas_upload(void *impl, int color, int page, int x, int y, int w, int h,
-                                  const void *pixels, int stride) {
-  (void)impl; (void)color; (void)page; (void)x; (void)y; (void)w; (void)h; (void)pixels;
-  (void)stride;
+static int d3d12_dev_atlas_upload(void *impl, int color, int page, int pageW, int pageH, int x,
+                                  int y, int w, int h, const void *pixels, int stride) {
+  (void)impl; (void)color; (void)page; (void)pageW; (void)pageH; (void)x; (void)y; (void)w;
+  (void)h; (void)pixels; (void)stride;
   return 0;
 }
 
@@ -1898,8 +1914,9 @@ static int d3d12_dev_atlas_pages(void *impl) {
 }
 
 /** The host rasters a chunk the GPU cannot lower and asks this cache to keep it. One entry per
- *  span key; the LRU drops the least recently drawn span past the budget, and spans no frame has
- *  touched for `D3D12_FALLBACK_IDLE_FRAMES` go first. */
+ *  span key; the LRU drops the least recently drawn span past the budget or when the device's
+ *  texture table has no slot left, and spans no frame has touched for `D3D12_FALLBACK_IDLE_FRAMES`
+ *  go first. */
 #define D3D12_FALLBACK_ENTRIES 512
 #define D3D12_FALLBACK_BUDGET_BYTES (64u * 1024u * 1024u)
 #define D3D12_FALLBACK_IDLE_FRAMES 60
@@ -1914,6 +1931,20 @@ typedef struct {
 
 static GpuFallbackEntry g_fb_entries[D3D12_FALLBACK_ENTRIES];
 static size_t g_fb_bytes;
+/** Spans uploaded since start, for the frame stats (NATIVE_GPU_RASTER_STATS). */
+static unsigned long g_fb_uploads;
+
+/** The cache's byte budget. NATIVE_GPU_FALLBACK_BUDGET lowers it for tests; the default is the
+ *  design's 64 MB. */
+static size_t d3d12_fb_budget(void) {
+  static size_t budget;
+  if (budget == 0) {
+    const char *env = getenv("NATIVE_GPU_FALLBACK_BUDGET");
+    long long value = env != NULL ? atoll(env) : 0;
+    budget = value > 0 ? (size_t)value : D3D12_FALLBACK_BUDGET_BYTES;
+  }
+  return budget;
+}
 
 static void d3d12_fb_drop(GpuFallbackEntry *entry) {
   if (entry->tex >= 0) gpu_d3d12_texture_destroy(entry->tex);
@@ -1947,34 +1978,63 @@ static int d3d12_dev_fallback_lookup(void *impl, uint64_t key, int *x, int *y, i
   return -1;
 }
 
+/** The least recently drawn entry no draw of this frame names, or NULL when every entry is one
+ *  this frame looked up. Evicting one of those would reuse a texture id the scene's earlier draws
+ *  still name, painting the new span into them. */
+static GpuFallbackEntry *d3d12_fb_oldest_evictable(void) {
+  GpuFallbackEntry *oldest = NULL;
+  for (int i = 0; i < D3D12_FALLBACK_ENTRIES; i++) {
+    GpuFallbackEntry *entry = &g_fb_entries[i];
+    if (entry->tex < 0 || entry->touched == g_fb_frame) continue;
+    if (oldest == NULL || entry->touched < oldest->touched) oldest = entry;
+  }
+  return oldest;
+}
+
+/** A free entry for a span of `bytes`: immediately when one is free and the bytes fit, and
+ *  otherwise after the least recently drawn spans this frame does not use go. NULL when nothing
+ *  can make room. */
+static GpuFallbackEntry *d3d12_fb_make_room(size_t bytes, size_t budget) {
+  for (;;) {
+    GpuFallbackEntry *free_entry = NULL;
+    if (g_fb_bytes + bytes <= budget) {
+      for (int i = 0; i < D3D12_FALLBACK_ENTRIES; i++) {
+        if (g_fb_entries[i].tex < 0) { free_entry = &g_fb_entries[i]; break; }
+      }
+    }
+    if (free_entry != NULL) return free_entry;
+    GpuFallbackEntry *oldest = d3d12_fb_oldest_evictable();
+    if (oldest == NULL) return NULL;
+    d3d12_fb_drop(oldest);
+  }
+}
+
+/** Retires the least recently drawn fallback span no draw of this frame names, giving its texture
+ *  slot back to the table. Answers 1 when a span went. */
+static int d3d12_texture_reclaim(void) {
+  GpuFallbackEntry *oldest = d3d12_fb_oldest_evictable();
+  if (oldest == NULL) return 0;
+  d3d12_fb_drop(oldest);
+  return 1;
+}
+
 static int d3d12_dev_fallback_texture(void *impl, uint64_t key, const unsigned char *rgba,
                                       int w, int h, int x, int y) {
   (void)impl;
   if (rgba == NULL || w <= 0 || h <= 0) return -1;
   size_t bytes = (size_t)w * (size_t)h * 4u;
-  if (bytes > D3D12_FALLBACK_BUDGET_BYTES / 4u) return -1;
+  size_t budget = d3d12_fb_budget();
+  if (bytes > budget) return -1;
+  // A free entry if there is one, and when the span would take the cache past its budget, the
+  // least recently drawn spans this frame does not use go first. A span this frame already looked
+  // up is never retired: the scene's earlier draws still name its texture, and reusing the id
+  // would paint the new span into them. If nothing else can go, the span is refused and the frame
+  // replays instead. The texture itself comes from the table texture_create shares with the page's
+  // images, so a table with no slot left is that function's to reclaim from.
+  GpuFallbackEntry *slot = d3d12_fb_make_room(bytes, budget);
+  if (slot == NULL) return -1;
   int tex = gpu_d3d12_texture_create(w, h, rgba, w * 4);
   if (tex < 0) return -1;
-  GpuFallbackEntry *slot = NULL;
-  // A free entry if there is one, and when the span would take the cache past its budget, the
-  // least recently drawn spans go first.
-  for (;;) {
-    slot = NULL;
-    for (int i = 0; i < D3D12_FALLBACK_ENTRIES; i++) {
-      if (g_fb_entries[i].tex < 0) { slot = &g_fb_entries[i]; break; }
-    }
-    if (slot != NULL && g_fb_bytes + bytes <= D3D12_FALLBACK_BUDGET_BYTES) break;
-    GpuFallbackEntry *oldest = NULL;
-    for (int i = 0; i < D3D12_FALLBACK_ENTRIES; i++) {
-      GpuFallbackEntry *entry = &g_fb_entries[i];
-      if (entry->tex < 0) continue;
-      if (oldest == NULL || entry->touched < oldest->touched) oldest = entry;
-    }
-    if (oldest == NULL) break;  // no room and nothing to evict: the span cannot be kept
-    d3d12_fb_drop(oldest);
-  }
-  if (slot == NULL) { gpu_d3d12_texture_destroy(tex); return -1; }
-  if (slot->tex >= 0) d3d12_fb_drop(slot);
   slot->key = key;
   slot->tex = tex;
   slot->x = x;
@@ -1984,6 +2044,7 @@ static int d3d12_dev_fallback_texture(void *impl, uint64_t key, const unsigned c
   slot->bytes = bytes;
   slot->touched = g_fb_frame;
   g_fb_bytes += bytes;
+  g_fb_uploads++;
   return tex;
 }
 
@@ -2016,6 +2077,8 @@ static const GpuRasterDeviceOps kD3D12RasterDeviceOps = {
   d3d12_dev_fallback_end_frame,
   d3d12_dev_wait_texture,
 };
+
+unsigned long gpu_d3d12_fallback_uploads(void) { return g_fb_uploads; }
 
 GpuRasterDevice *gpu_d3d12_raster_device(void) {
   static GpuRasterDevice device;
