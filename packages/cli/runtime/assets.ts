@@ -19,9 +19,17 @@ export function assetRoot(): string {
   return root;
 }
 
+/** Whether a path is absolute rather than relative to the bundle: a POSIX path, a Windows drive
+ *  path (`C:\…`, `C:/…`), which starts with its drive letter rather than a slash, or a Windows
+ *  UNC path (`\\server\share\…`, and the `\\?\` form), which starts with two backslashes. */
+export function isAbsolutePath(path: string): boolean {
+  return path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\");
+}
+
 /** The place on disk a path the build wrote names: the bundle's copy of a relative path, or the
- *  absolute path itself (a dev build's, or one a script built from a directory). */
+ *  absolute path itself (a dev build's, one a script built from a directory, or one the data:
+ *  decoder wrote into the temporary directory). */
 export function assetPath(path: string): string {
-  if (path === "" || path.startsWith("/") || root === "") return path;
+  if (path === "" || isAbsolutePath(path) || root === "") return path;
   return root + "/" + path;
 }

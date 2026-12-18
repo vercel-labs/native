@@ -2,7 +2,9 @@
 // TypeScript directly, but it won't strip the types of a file under node_modules, which is where
 // an installed CLI lives. So the compiler, with the shared modules it imports, is bundled into one
 // file. runtime/, shared/ and host/ ship as source, which scriptc and the C compiler build into
-// every app.
+// every app, and so do the compiler modules those sources import at run time — an SVG a script
+// sets as a data: URL is compiled into a draw program inside the app, and tests/
+// shipped-source-imports.ts holds the package to that.
 //
 // dist/native.js sits one directory below the package root, as compiler/cli.ts does, so the paths
 // the compiler finds from its own file (the runtime, the host, scriptc) are the same in both.

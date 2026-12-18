@@ -7,6 +7,9 @@ import { assetPath } from "./assets.ts";
 import { invalidatePaint } from "./invalidation.ts";
 import { hostImageDraw, hostImageDrawPart, hostImageFailed, hostImageLoad, hostImageReady, hostImageWidth, hostImageHeight } from "./host.ts";
 import { drawSvgPart, drawSvgProgram, drawSvgWindow, parseSvgProgram, type SvgProgram } from "./svg-image.ts";
+import { dataImagePath, forgetDataImagePath } from "./data-image-url.ts";
+import { RuntimeDataCache, RUNTIME_DATA_LIMIT, type RuntimeDataFile } from "./data-image-cache.ts";
+import { compileRuntimeSvg } from "./svg-data-url.ts";
 import type { Node } from "./dom.ts";
 
 /** Whether the element applies its images' EXIF orientation (image-orientation: from-image). */
@@ -37,6 +40,15 @@ const fileHostIds: Map<string, number> = new Map();
 // resolved to at build time. The tables are short, so a lookup is a linear scan.
 let inlineUrls: string[] = [];
 let inlineUrlFiles: number[] = [];
+
+// A data: URL a script sets is written out and added to the image file table, since the build
+// never saw it. The cache remembers the file and table entry each URL got, for at most
+// RUNTIME_DATA_LIMIT distinct URLs, least recently used first: a page that sets a fresh one every
+// frame would otherwise hold every payload it wrote, the draw program of every SVG among them and
+// the files themselves for the life of the app. A URL that falls off the end keeps a picture
+// already on the page only until it is drawn again without its file; a page that sets it once more
+// decodes and writes it afresh.
+const runtimeData = new RuntimeDataCache(RUNTIME_DATA_LIMIT, dropRuntimeDataFile);
 
 // SVG files the build compiled into draw programs (SVG_IMAGE_FILES and SVG_IMAGE_PROGRAMS, same
 // order): an entry names its IMAGE_FILES index. The programs are parsed on first use.
@@ -77,6 +89,9 @@ export function resolveImageSource(url: string): string {
     const file = inlineUrlFiles[at];
     if (file >= 0 && file < files.length) return files[file];
   }
+  // A data: URL a script sets carries its own bytes: they are written out and read as a file. It
+  // is decoded before any query or fragment is taken off, since a payload may contain either.
+  if (/^data:/i.test(raw)) return runtimeDataFile(raw);
   let clean = raw;
   const query = clean.indexOf("?");
   if (query >= 0) clean = clean.slice(0, query);
@@ -346,6 +361,7 @@ export function drawImagePath(path: string, oriented: boolean, x: number, y: num
 export function setImageFiles(list: string[]): void {
   files = list;
   fileHostIds.clear();
+  runtimeData.clear();
 }
 
 /** Records the URLs style="" attributes name, which the runtime resolves at mount. */
@@ -354,10 +370,59 @@ export function setInlineImages(urls: string[], urlFiles: number[]): void {
   inlineUrlFiles = urlFiles;
 }
 
-/** IMAGE_FILES index for an image URL a style="" attribute names, or -1 if it has none. */
+/**
+ * Writes out a data: URL a script set and makes it an IMAGE_FILES entry, so both an element's src
+ * and a background or border image resolve it like a build-time file. An SVG is compiled into a
+ * draw program here, since the host has no SVG decoder; the program joins SVG_IMAGE_FILES.
+ * Answers the file path, "" when the URL can't be decoded.
+ */
+function runtimeDataFile(url: string): string {
+  const known = runtimeData.get(url);
+  if (known !== undefined) return known.path;
+  const path = dataImagePath(url);
+  if (path === "") return "";
+  const entry = runtimeData.add(url, path, files);
+  if (/\.svg$/i.test(path)) {
+    const program = compileRuntimeSvg(path);
+    if (program !== null) {
+      svgFileIndices.push(entry.index);
+      svgPrograms.push(program);
+    }
+  }
+  return path;
+}
+
+/**
+ * Forgets what the image tables made of a data: URL the cache dropped: the draw program compiled
+ * for an SVG among them, the host ids and sizes read for its file, and the file itself. The URL is
+ * forgotten with them, so a page that sets it again writes it out afresh.
+ */
+function dropRuntimeDataFile(url: string, entry: RuntimeDataFile): void {
+  for (let i = svgFileIndices.length - 1; i >= 0; i--) {
+    if (svgFileIndices[i] !== entry.index) continue;
+    svgFileIndices.splice(i, 1);
+    svgPrograms.splice(i, 1);
+  }
+  parsedPrograms.delete(entry.index);
+  fileHostIds.delete(cacheKey(String(entry.index), true));
+  fileHostIds.delete(cacheKey(String(entry.index), false));
+  ids.delete(entry.path);
+  sizes.delete(cacheKey(entry.path, true));
+  sizes.delete(cacheKey(entry.path, false));
+  forgetDataImagePath(url);
+}
+
+/** IMAGE_FILES index for an image URL a style="" attribute names, or -1 if it has none. A data:
+ *  URL a script built is written out here and added to the table, so a background a script sets
+ *  paints like one the build resolved. */
 export function inlineImageId(url: string): number {
   for (let i = 0; i < inlineUrls.length; i++) if (inlineUrls[i] === url) return inlineUrlFiles[i];
-  return -1;
+  const known = runtimeData.get(url);
+  if (known !== undefined) return known.index;
+  if (!/^data:/i.test(url)) return -1;
+  const path = runtimeDataFile(url);
+  if (path === "") return -1;
+  return runtimeData.get(url)!.index;
 }
 
 /** The host's id for IMAGE_FILES[index], or -1 if that file can't be decoded. */

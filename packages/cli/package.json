@@ -15,6 +15,7 @@
     "runtime",
     "shared",
     "host",
+    "compiler",
     "README.md",
     "LICENSE"
   ],
