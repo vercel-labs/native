@@ -9,7 +9,7 @@ import { boxKids, document } from "../dom.ts";
 import * as P from "../../shared/props.ts";
 import { rootFontSize } from "../root-size.ts";
 import { isRtl, isVerticalText, usedWritingMode } from "../style.ts";
-import type { Node } from "../dom.ts";
+import type { Node, UsedTrack } from "../dom.ts";
 import { layoutBox } from "./box.ts";
 import { naturalBaseline, naturalLastBaseline } from "./flex.ts";
 import { alignEdge, alignOffset, blockEndBorder, blockStartBorder, inlineEndBorder, inlineMirrored, inlineStartBorder, aspectRatio, aspectW, boundedRatioH, clampH, clampW, contentEdge, display, isOutOfFlow, isReplaced, len, marginH, marginV, padH, padV, place, sizeUnit, scriptScrollsX, scriptScrollsY, specH, specW, visibleChildren, zeroIfNaN } from "./box-model.ts";
@@ -588,6 +588,32 @@ function mergeNames(a: string[] | undefined, b: string[]): string[] {
   if (a === undefined) return b.slice();
   const out = a.slice();
   for (const n of b) if (!out.includes(n)) out.push(n);
+  return out;
+}
+
+/**
+ * The tracks a rendered grid reports as the resolved value of its track listing: every track the
+ * grid used, the implicit ones included, each with the px size it settled on and the line names on
+ * the lines either side of it. A copy of an `auto-fit` repeat that collapsed kept its place in the
+ * listing, so it reads as a track of no width rather than being left out (CSS Grid 1 §7.2.6).
+ * `lineMap` says where each line of the uncollapsed list ended up: a line that stayed put either
+ * side of a track is that track collapsing away.
+ */
+function usedTrackList(all: Track[], sizes: number[], lineMap: number[] | null): UsedTrack[] {
+  const out: UsedTrack[] = [];
+  const add = (names: string[] | undefined, endNames: string[] | undefined, size: number): void => {
+    out.push({ size: Number.isFinite(size) ? size : 0, names: names ?? [], endNames: endNames ?? [] });
+  };
+  if (lineMap === null) {
+    for (let i = 0; i < all.length; i++) add(all[i].names, all[i].endNames, sizes[i]);
+    return out;
+  }
+  for (let i = 0; i < all.length; i++) {
+    const kept = lineMap[i];
+    add(all[i].names, all[i].endNames, lineMap[i + 1] === kept ? 0 : sizes[kept]);
+  }
+  // A track the grid made after the collapse, which no line of the listing names.
+  for (let i = lineMap[all.length]; i < sizes.length; i++) add(undefined, undefined, sizes[i]);
   return out;
 }
 
@@ -1414,6 +1440,10 @@ export function layoutGrid(el: Node, innerW: number, innerH: number, pl: number,
   el.gridColMin = [];
   el.gridColMax = [];
   el.gridColAuto = [];
+  // The track listing a box reads back is the one this layout settles on, so a later pass replaces
+  // what an earlier one reported rather than keeping both.
+  el.gridUsedColTracks = null;
+  el.gridUsedRowTracks = null;
   // A right-to-left direction turns the inline axis around, and the columns are that axis: right
   // to left in a horizontal grid, bottom to top in a vertical one.
   const rtl = inlineMirrored(el);
@@ -1475,13 +1505,55 @@ export function layoutGrid(el: Node, innerW: number, innerH: number, pl: number,
     if (display(k) !== P.D_NONE && isOutOfFlow(k)) hasOof = true;
   }
   if (items.length === 0 && !hasOof) {
-    // No items: the explicit tracks still take the room they name.
+    // No items: the explicit tracks still take the room they name, and the gutters between them.
+    // A copy of an `auto-fit` repeat no item lands in collapses to nothing, its gutters with it,
+    // so with no items at all none of the copies the box could fit takes any room (CSS Grid 1
+    // §7.2.3.1, `auto-fit`).
     let h = 0;
-    for (const t of explicitRows) {
-      const f = fixedPx(t.max, el, innerH);
+    let rowCount = 0;
+    for (let i = 0; i < explicitRows.length; i++) {
+      if (rowExp.fit[i]) continue;
+      rowCount++;
+      const f = fixedPx(explicitRows[i].max, el, innerH);
       if (!Number.isNaN(f)) h += f;
     }
+    h += rowGap * Math.max(0, rowCount - 1);
     const boxH = Number.isNaN(innerH) ? h : innerH;
+    // The tracks the box names have sizes of their own without any item to fill them, and those
+    // used sizes are what the listing reads back as (CSS Grid 1 §7.2.6). A collapsed copy stays
+    // where it was in the listing as a track of no size.
+    const zeroes = (n: number): number[] => {
+      const out: number[] = [];
+      for (let i = 0; i < n; i++) out.push(0);
+      return out;
+    };
+    // A collapsed copy takes no room and the gutters on either side of it go with it, so the
+    // tracks that stay are the only ones sharing out the box: sizing them alongside the copies
+    // that collapse leaves a flexible or auto track with a share of room the copies then drop.
+    const survivors = (tracks: Track[], fit: boolean[]): { tracks: Track[]; at: number[] } => {
+      const out: Track[] = [];
+      const at: number[] = [];
+      for (let i = 0; i < tracks.length; i++) {
+        if (fit[i]) continue;
+        out.push(tracks[i]);
+        at.push(i);
+      }
+      return { tracks: out, at };
+    };
+    const colKeep = survivors(explicit, colExp.fit);
+    const rowKeep = survivors(explicitRows, rowExp.fit);
+    const keepCols = zeroes(colKeep.tracks.length);
+    const keepRows = zeroes(rowKeep.tracks.length);
+    const emptyColSizes = zeroes(explicit.length);
+    const emptyRowSizes = zeroes(explicitRows.length);
+    const keepColSizes = sizeTracks(el, colKeep.tracks, innerW, colGap,
+      keepCols, keepCols, contentMode(el, el.sv[P.P_JUSTIFY_CONTENT]) === P.J_NORMAL, false, keepCols);
+    const keepRowSizes = sizeTracks(el, rowKeep.tracks, innerH, rowGap,
+      keepRows, keepRows, contentEdge(el.sv[P.P_ALIGN_CONTENT]) === P.AC_STRETCH, false, keepRows);
+    for (let i = 0; i < colKeep.at.length; i++) emptyColSizes[colKeep.at[i]] = keepColSizes[i];
+    for (let i = 0; i < rowKeep.at.length; i++) emptyRowSizes[rowKeep.at[i]] = keepRowSizes[i];
+    el.gridUsedColTracks = usedTrackList(explicit, emptyColSizes, null);
+    el.gridUsedRowTracks = usedTrackList(explicitRows, emptyRowSizes, null);
     placeOutOfFlow(el, innerW, boxH, pl, pt, () => ({ x: pl, y: pt, w: innerW, h: boxH }));
     markDescendantAreas(el, el, () => ({ x: pl, y: pt, w: innerW, h: boxH }));
     return h;
@@ -1501,6 +1573,10 @@ export function layoutGrid(el: Node, innerW: number, innerH: number, pl: number,
   let rows = shifted.rows;
   let colTracks = allTracks(explicit, autoCols, cols, shifted.colShift);
   let rowTracks = allTracks(explicitRows, autoRows, rows, shifted.rowShift);
+  // The listing of used tracks names the tracks the grid had before an `auto-fit` copy collapsed,
+  // so the collapsed ones keep their place in it.
+  const colAll = colTracks;
+  const rowAll = rowTracks;
   // An `auto-fit` copy no item lands in collapses away, its gutters with it (CSS Grid 7.2.3.1).
   let colLineMap: number[] | null = null;
   if (colExp.fit.some((f) => f)) {
@@ -2206,6 +2282,10 @@ export function layoutGrid(el: Node, innerW: number, innerH: number, pl: number,
   };
   placeOutOfFlow(el, innerW, boxH, pl, pt, oofArea);
   markDescendantAreas(el, el, oofArea);
+  // A grid that has been laid out reads its track listings back as the tracks it used, one px
+  // size each and with the line names between them (CSS Grid 1 §7.2.6).
+  el.gridUsedColTracks = usedTrackList(colAll, colSizes, colLineMap);
+  el.gridUsedRowTracks = usedTrackList(rowAll, rowSizes, rowLineMap);
   return contentH;
 }
 
@@ -2219,6 +2299,11 @@ export function layoutGridLanes(el: Node, innerW: number, innerH: number, pl: nu
   const items = orderedItems(el);
   const dirU = el.su[P.P_GRID_LANES_DIRECTION];
   const dirV = el.sv[P.P_GRID_LANES_DIRECTION];
+  // A track listing a box reads back is the one this layout settles on: the lanes axis gets the
+  // sizes below, and until then neither axis reports a listing, so nothing an earlier layout of
+  // the box left behind reads back (CSS Grid 1 §7.2.6).
+  el.gridUsedColTracks = null;
+  el.gridUsedRowTracks = null;
   // A lanes container that is a subgrid itself takes the tracks its parent gave it, in the axis
   // that has tracks (CSS Grid 2, subgrids).
   const subCol = el.su[P.P_GRID_TEMPLATE_COLUMNS] === P.U_SUBGRID && el.sgColSet;
@@ -2568,6 +2653,12 @@ export function layoutGridLanes(el: Node, innerW: number, innerH: number, pl: nu
     }
   }
   for (const p of placed) place(p.c);
+
+  // The lanes are the tracks of the grid axis, and the sizes they settled on are what the listing
+  // reads back as (CSS Grid 1 §7.2.6, CSS Grid 3 for the lanes axis). The axis the items stack
+  // along has no tracks of its own, so a template it names keeps its computed value.
+  if (rowLanes) el.gridUsedRowTracks = usedTrackList(lanes, sizes, null);
+  else el.gridUsedColTracks = usedTrackList(lanes, sizes, null);
 
   const boxH = Number.isNaN(contentH) ? 0 : contentH;
   placeOutOfFlow(el, innerW, boxH, pl, pt, () => ({ x: pl, y: pt, w: innerW, h: boxH }));

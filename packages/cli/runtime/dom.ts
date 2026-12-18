@@ -2306,6 +2306,17 @@ function appendChecked(parent: Node, node: Node): void {
 }
 
 /**
+ * One track of the track listing a rendered grid used: the px size it settled on, and the line
+ * names either side of it. That listing is what CSSOM reports as the resolved value of
+ * grid-template-columns and grid-template-rows (CSS Grid 1 §7.2.6).
+ */
+export interface UsedTrack {
+  size: number;
+  names: string[];
+  endNames: string[];
+}
+
+/**
  * Every node: an element, a text node, a comment or a fragment. A node also carries the box
  * state layout, style and paint use. Text, comments and fragments never cascade rules of their
  * own (a text run takes its parent's computed style), but they are boxes all the same.
@@ -2680,6 +2691,12 @@ export class Node extends EventTarget {
   /** The track sizes the last layout resolved, per axis: what an auto repeat printed back needs. */
   gridUsedCols: number[] = [];
   gridUsedRows: number[] = [];
+  /**
+   * The tracks the last layout used, line names and all, which is the resolved value of
+   * grid-template-columns/rows; null when the box wasn't laid out as a grid (CSS Grid 1 §7.2.6).
+   */
+  gridUsedColTracks: UsedTrack[] | null = null;
+  gridUsedRowTracks: UsedTrack[] | null = null;
   /** What a grid's items ask of each column, before the tracks resolve them, and its own gutter. */
   gridColMin: number[] = [];
   gridColMax: number[] = [];
