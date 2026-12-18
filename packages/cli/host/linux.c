@@ -22,6 +22,7 @@
 #include <strings.h>
 #include "svg-filter.h"
 #include "premultiply.h"
+#include "gauss-blur.h"
 #include "linux_window.h"
 #include "compositor/backend.h"
 #include "compositor/vulkan.h"
@@ -5328,8 +5329,6 @@ static void draw_surface_part(cairo_t *cr, cairo_surface_t *surf, double x, doub
 
 #define MAX_MARKS 4096
 
-static void gauss_blur(unsigned char *px, size_t w, size_t h, size_t stride, double sigma);
-
 /**
  * Draws a text run's shadow: the glyphs painted into a layer of their own, blurred and tinted
  * with the shadow colour, then laid under the run at its offset.
@@ -5536,90 +5535,6 @@ static void ensure_channels(void) {
     done = 1;
     detect_channels();
   }
-}
-
-/**
- * A box blur of `radius` pixels on each side, one direction at a time. Everything outside the
- * bitmap counts as transparent, so a shape's edge fades into nothing as a blurred edge does.
- */
-static void box_blur(const unsigned char *src, unsigned char *dst, size_t w, size_t h, size_t stride,
-                     int radius, int horizontal) {
-  const long n = 2 * (long)radius + 1;
-  if (horizontal) {
-    for (size_t y = 0; y < h; y++) {
-      const unsigned char *in = src + y * stride;
-      unsigned char *out = dst + y * stride;
-      long s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-      for (int k = -radius; k <= radius; k++) {
-        if (k < 0 || (size_t)k >= w) continue;
-        s0 += in[k * 4]; s1 += in[k * 4 + 1]; s2 += in[k * 4 + 2]; s3 += in[k * 4 + 3];
-      }
-      for (size_t x = 0; x < w; x++) {
-        out[x * 4] = (unsigned char)((s0 + n / 2) / n);
-        out[x * 4 + 1] = (unsigned char)((s1 + n / 2) / n);
-        out[x * 4 + 2] = (unsigned char)((s2 + n / 2) / n);
-        out[x * 4 + 3] = (unsigned char)((s3 + n / 2) / n);
-        long drop = (long)x - radius, add = (long)x + radius + 1;
-        if (drop >= 0 && (size_t)drop < w) {
-          s0 -= in[drop * 4]; s1 -= in[drop * 4 + 1]; s2 -= in[drop * 4 + 2]; s3 -= in[drop * 4 + 3];
-        }
-        if (add >= 0 && (size_t)add < w) {
-          s0 += in[add * 4]; s1 += in[add * 4 + 1]; s2 += in[add * 4 + 2]; s3 += in[add * 4 + 3];
-        }
-      }
-    }
-    return;
-  }
-  for (size_t x = 0; x < w; x++) {
-    long s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-    for (int k = -radius; k <= radius; k++) {
-      if (k < 0 || (size_t)k >= h) continue;
-      const unsigned char *p = src + (size_t)k * stride + x * 4;
-      s0 += p[0]; s1 += p[1]; s2 += p[2]; s3 += p[3];
-    }
-    for (size_t y = 0; y < h; y++) {
-      unsigned char *out = dst + y * stride + x * 4;
-      out[0] = (unsigned char)((s0 + n / 2) / n);
-      out[1] = (unsigned char)((s1 + n / 2) / n);
-      out[2] = (unsigned char)((s2 + n / 2) / n);
-      out[3] = (unsigned char)((s3 + n / 2) / n);
-      long drop = (long)y - radius, add = (long)y + radius + 1;
-      if (drop >= 0 && (size_t)drop < h) {
-        const unsigned char *p = src + (size_t)drop * stride + x * 4;
-        s0 -= p[0]; s1 -= p[1]; s2 -= p[2]; s3 -= p[3];
-      }
-      if (add >= 0 && (size_t)add < h) {
-        const unsigned char *p = src + (size_t)add * stride + x * 4;
-        s0 += p[0]; s1 += p[1]; s2 += p[2]; s3 += p[3];
-      }
-    }
-  }
-}
-
-/**
- * A Gaussian blur of standard deviation `sigma`, as three box blurs in each direction: the box
- * widths are chosen so their repeated convolution matches the Gaussian (Kutskir's sizes).
- */
-static void gauss_blur(unsigned char *px, size_t w, size_t h, size_t stride, double sigma) {
-  if (!(sigma > 0) || w == 0 || h == 0) return;
-  double ideal = sqrt((12.0 * sigma * sigma / 3.0) + 1.0);
-  int wl = (int)floor(ideal);
-  if (wl % 2 == 0) wl--;
-  if (wl < 1) wl = 1;
-  int wu = wl + 2;
-  double mIdeal = (12.0 * sigma * sigma - 3.0 * wl * wl - 12.0 * wl - 9.0) / (-4.0 * wl - 4.0);
-  int m = (int)round(mIdeal);
-  int sizes[3];
-  for (int i = 0; i < 3; i++) sizes[i] = i < m ? wl : wu;
-  unsigned char *tmp = (unsigned char *)malloc(h * stride);
-  if (!tmp) return;
-  for (int i = 0; i < 3; i++) {
-    int radius = (sizes[i] - 1) / 2;
-    if (radius < 1) continue;
-    box_blur(px, tmp, w, h, stride, radius, 1);
-    box_blur(tmp, px, w, h, stride, radius, 0);
-  }
-  free(tmp);
 }
 
 /**
@@ -6415,14 +6330,18 @@ static void layer_end(Layer *L, Replay *r, double alpha, cairo_operator_t op) {
   L->ok = 0;
 }
 
-/** Blurs a layer's pixels by a CSS blur radius, measured in user units. */
-static void layer_blur(Layer *L, double sigma) {
-  if (!L->ok || !(sigma > 0)) return;
+/** Blurs a layer's pixels by a CSS blur radius, measured in user units. Answers whether the
+ *  layer now holds the blurred pixels: 0 when it had no pixels to reach or the blur could not
+ *  get its scratch memory. */
+static int layer_blur(Layer *L, double sigma) {
+  if (!L->ok) return 0;
+  if (!(sigma > 0)) return 1;
   cairo_surface_flush(L->surf);
   unsigned char *px = cairo_image_surface_get_data(L->surf);
-  if (!px) return;
-  gauss_blur(px, (size_t)L->w, (size_t)L->h, (size_t)cairo_image_surface_get_stride(L->surf), sigma);
+  if (!px) return 0;
+  int ok = gauss_blur(px, (size_t)L->w, (size_t)L->h, (size_t)cairo_image_surface_get_stride(L->surf), sigma);
   cairo_surface_mark_dirty(L->surf);
+  return ok;
 }
 
 // A box a perspective ancestor projects. The commands up to the pop paint the box where the page
@@ -6600,6 +6519,112 @@ static double current_scale(Replay *r) {
   return sqrt(fabs(m.xx * m.yy - m.xy * m.yx));
 }
 
+// ---------------------------------------------------------------------------
+// Blurred outer shadows, kept from one frame to the next.
+//
+// A blurred shadow's layer is the shape painted into a bitmap of its own, blurred and punched:
+// every pixel of it follows from the command's geometry, colour and blur, the transform it is
+// painted under and the target's size (which clamps the layer). A frame that repaints the same
+// shadow, as every full repaint of a page with an animation does, draws the layer it kept instead
+// of blurring the shape again.
+
+#define SHADOW_CACHE_SLOTS 64
+#define SHADOW_CACHE_BYTES ((size_t)64 << 20)
+#define SHADOW_KEY 26
+
+typedef struct {
+  double key[SHADOW_KEY];
+  cairo_surface_t *surf;
+  double x, y;
+  size_t bytes;
+  uint64_t stamp;
+} ShadowLayer;
+
+static ShadowLayer g_shadow_layers[SHADOW_CACHE_SLOTS];
+static size_t g_shadow_layer_bytes = 0;
+static uint64_t g_shadow_layer_stamp = 0;
+
+/** Whether shadow layers are kept: NATIVE_SHADOW_CACHE=0 turns it off, so a test can paint every
+ *  shadow fresh and compare. Read once. */
+static int shadow_layers_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *env = getenv("NATIVE_SHADOW_CACHE");
+    on = env == NULL || strcmp(env, "0") != 0;
+  }
+  return on;
+}
+
+/** Prints a line on stderr for every kept layer drawn and every layer kept, when
+ *  NATIVE_SHADOW_CACHE_STATS is set, so a test can tell the kept layers were used. */
+static void shadow_layer_note(const char *what) {
+  static int on = -1;
+  if (on < 0) on = getenv("NATIVE_SHADOW_CACHE_STATS") != NULL;
+  if (on) fprintf(stderr, "native: shadow layer %s\n", what);
+}
+
+/** Everything a blurred outer shadow's layer follows from, as one key. */
+static void shadow_layer_key(Replay *r, const Cmd *c, double *key) {
+  cairo_matrix_t m;
+  cairo_get_matrix(r->cr, &m);
+  int k = 0;
+  key[k++] = c->x; key[k++] = c->y; key[k++] = c->w; key[k++] = c->h;
+  for (int i = 0; i < 8; i++) key[k++] = c->r[i];
+  key[k++] = c->line_width; key[k++] = c->dx; key[k++] = c->dy; key[k++] = c->blur;
+  key[k++] = (double)c->color;
+  key[k++] = m.xx; key[k++] = m.yx; key[k++] = m.xy; key[k++] = m.yy; key[k++] = m.x0; key[k++] = m.y0;
+  key[k++] = r->transforms > 0;
+  key[k++] = cairo_image_surface_get_width(r->surface);
+  key[k++] = cairo_image_surface_get_height(r->surface);
+}
+
+static ShadowLayer *shadow_layer_find(const double *key) {
+  for (int i = 0; i < SHADOW_CACHE_SLOTS; i++) {
+    ShadowLayer *s = &g_shadow_layers[i];
+    if (s->surf != NULL && memcmp(s->key, key, sizeof(s->key)) == 0) return s;
+  }
+  return NULL;
+}
+
+static void shadow_layer_drop(ShadowLayer *s) {
+  cairo_surface_destroy(s->surf);
+  s->surf = NULL;
+  g_shadow_layer_bytes -= s->bytes;
+  s->bytes = 0;
+}
+
+/** Keeps a finished shadow layer, making room by dropping the least recently drawn ones.
+ *  Answers whether it was kept. */
+static int shadow_layer_store(const double *key, const Layer *L) {
+  size_t bytes = (size_t)cairo_image_surface_get_stride(L->surf) * (size_t)L->h;
+  // One shadow may take a quarter of the budget, so a few huge ones don't push out the rest.
+  if (bytes > SHADOW_CACHE_BYTES / 4) return 0;
+  ShadowLayer *slot = NULL;
+  for (;;) {
+    ShadowLayer *oldest = NULL;
+    slot = NULL;
+    for (int i = 0; i < SHADOW_CACHE_SLOTS; i++) {
+      ShadowLayer *s = &g_shadow_layers[i];
+      if (s->surf == NULL) {
+        if (slot == NULL) slot = s;
+      } else if (oldest == NULL || s->stamp < oldest->stamp) {
+        oldest = s;
+      }
+    }
+    if (slot != NULL && g_shadow_layer_bytes + bytes <= SHADOW_CACHE_BYTES) break;
+    if (oldest == NULL) return 0;
+    shadow_layer_drop(oldest);
+  }
+  memcpy(slot->key, key, sizeof(slot->key));
+  slot->surf = cairo_surface_reference(L->surf);
+  slot->x = L->x;
+  slot->y = L->y;
+  slot->bytes = bytes;
+  slot->stamp = ++g_shadow_layer_stamp;
+  g_shadow_layer_bytes += bytes;
+  return 1;
+}
+
 /**
  * An outer box-shadow: the border box grown by the spread, moved by the offset and, when it has a
  * blur, blurred; the border box itself is then cleared back out, as an outer shadow is clipped
@@ -6615,6 +6640,25 @@ static void paint_outer_shadow(Replay *r, const Cmd *c) {
   }
   const int hard = !(c->blur > 0);
   const int square = square_radii(grown);
+  double key[SHADOW_KEY];
+  const int keep = !hard && r->surface != NULL && shadow_layers_on();
+  if (keep) {
+    shadow_layer_key(r, c, key);
+    ShadowLayer *kept = shadow_layer_find(key);
+    if (kept != NULL) {
+      shadow_layer_note("drawn");
+      // The same composite layer_end makes.
+      kept->stamp = ++g_shadow_layer_stamp;
+      cairo_save(r->cr);
+      cairo_identity_matrix(r->cr);
+      cairo_set_source_surface(r->cr, kept->surf, kept->x, kept->y);
+      cairo_pattern_set_filter(cairo_get_source(r->cr), CAIRO_FILTER_NEAREST);
+      cairo_set_operator(r->cr, CAIRO_OPERATOR_OVER);
+      cairo_paint_with_alpha(r->cr, 1);
+      cairo_restore(r->cr);
+      return;
+    }
+  }
   double sx = c->x - s + c->dx, sy = c->y - s + c->dy;
   double pad = hard ? 1 : c->blur * 3 * current_scale(r) + 1;
   Layer L;
@@ -6631,7 +6675,8 @@ static void paint_outer_shadow(Replay *r, const Cmd *c) {
     set_fill(L.cr, c->color);
     cairo_fill(L.cr);
   }
-  if (!hard) layer_blur(&L, c->blur * current_scale(r) / 2);
+  // A layer the blur could not finish is drawn as it is this once, but never kept.
+  int blurred = hard || layer_blur(&L, c->blur * current_scale(r) / 2);
   // Punch the border box back out: the shadow only shows outside it.
   cairo_new_path(L.cr);
   if (square_radii(c->r)) {
@@ -6647,6 +6692,12 @@ static void paint_outer_shadow(Replay *r, const Cmd *c) {
     cairo_set_operator(L.cr, CAIRO_OPERATOR_CLEAR);
     cairo_fill(L.cr);
     cairo_set_operator(L.cr, CAIRO_OPERATOR_OVER);
+  }
+  if (keep && blurred && cairo_status(L.cr) == CAIRO_STATUS_SUCCESS) {
+    cairo_surface_flush(L.surf);
+    if (cairo_surface_status(L.surf) == CAIRO_STATUS_SUCCESS) {
+      if (shadow_layer_store(key, &L)) shadow_layer_note("kept");
+    }
   }
   layer_end(&L, r, 1, CAIRO_OPERATOR_OVER);
 }
