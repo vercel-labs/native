@@ -3,7 +3,7 @@
 import * as P from "../../props.ts";
 import { BORDER_COLORS, BORDER_SIDES, BORDER_WIDTHS, borderColor, borderColors, borderShorthand, borderStyles, borderWidth, borderWidths } from "../borders.ts";
 import { parseColor } from "../colors.ts";
-import { colorDecl, kw, lengths, parseLength, single } from "../declarations.ts";
+import { calcNumber, colorDecl, kw, lengths, parseLength, single } from "../declarations.ts";
 import type { Len } from "../declarations.ts";
 import { splitValue } from "../fonts.ts";
 import type { Decl } from "../types.ts";
@@ -23,6 +23,24 @@ const JUSTIFY_CONTENT_WORDS: Record<string, number> = {
 
 /** justify-content's positions, which also take the physical edges left and right. */
 const JUSTIFY_CONTENT_POSITION: Record<string, number> = { ...CONTENT_POSITION, left: P.J_LEFT, right: P.J_RIGHT };
+
+/**
+ * The number a component stands for: a number token, or a math function that works out to a
+ * number. CSS types a math function by its result (CSS Values 4 §10.9), so `calc(2 + 3)` is the
+ * factor 5 while `calc(2px + 3px)` is a length. A factor is a `<number [0,∞]>`, and a math
+ * function that works out below zero is clamped to 0 at computed-value time instead of making the
+ * declaration invalid (CSS Values 4 §9.1), so `flex: calc(1 - 2) 1 20px` is grow 0; a literal
+ * `-1` is out of range and stays invalid. Null for anything else, and for a value that isn't
+ * finite, which no factor can be.
+ */
+function flexNumber(part: string): number | null {
+  if (/^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(part)) {
+    const lit = parseFloat(part);
+    return Number.isFinite(lit) ? lit : null;
+  }
+  const n = calcNumber(part);
+  return n !== null && Number.isFinite(n) ? Math.max(0, n) : null;
+}
 
 export function flexProperty(prop: string, value: string, out: Decl[]): string | null | undefined {
   if (P.WEBKIT_FLEX_ALIASES.has(prop)) prop = prop.slice("-webkit-".length);
@@ -97,8 +115,11 @@ export function flexProperty(prop: string, value: string, out: Decl[]): string |
     case "flex-grow":
     case "flex-shrink":
       {
-      const n = Number(value);
-      if (!Number.isFinite(n) || n < 0) return `'${prop}' must be a non-negative number`;
+      // A factor is a non-negative number, and a math function that works out to one is a factor
+      // too (CSS Values 4 §10.9).
+      const num = Number(value);
+      const n = Number.isFinite(num) ? num : flexNumber(value);
+      if (n === null || n < 0) return `'${prop}' must be a non-negative number`;
       out.push({ p: prop === "flex-grow" ? P.P_FLEX_GROW : P.P_FLEX_SHRINK, v: n, u: P.U_NONE });
       return null;
     }
@@ -107,7 +128,11 @@ export function flexProperty(prop: string, value: string, out: Decl[]): string |
       return single(prop, value, P.P_FLEX_BASIS, true, out, true, true);
     case "flex":
       {
-      const parts = value.split(/\s+/);
+      // The parts split on whitespace outside a function: a math function keeps the spaces of its
+      // own sum, so `flex: 0 0 calc(10px + 10%)` is three components and not five (CSS Syntax 3
+      // §5.5.8 component values; CSS Flexbox 1 §7.1 `flex: <grow> <shrink>? || <basis>`).
+      const parts = splitValue(value);
+      if (parts.length === 0) return `unsupported value '${value}' for 'flex'`;
       if (value === "none") {
         out.push({ p: P.P_FLEX_GROW, v: 0, u: 0 }, { p: P.P_FLEX_SHRINK, v: 0, u: 0 }, { p: P.P_FLEX_BASIS, v: 0, u: P.U_AUTO });
         return null;
@@ -117,34 +142,46 @@ export function flexProperty(prop: string, value: string, out: Decl[]): string |
         return null;
       }
       // `flex: <grow> <shrink>? || <basis>`: the basis is optional and comes either side of the
-      // two factors, and a factor left out is 1. A bare number fills the factor slots, in order;
-      // a factor left out of `flex: <number>` is `0%`, not zero pixels (CSS Flexbox 7.1.1). A
-      // third number, or a second basis, makes the declaration invalid.
+      // two factors, which are one side of the `||` and so stay together and in order. A factor
+      // left out is 1 and a basis left out is `0%` (CSS Flexbox 7.1.1). A factor may be written
+      // as a math function whose result is a number, so `flex: calc(2 + 3) 1 20px` is grow 5. A
+      // third factor, a second basis, or a factor where the group is closed — `flex: 1
+      // calc(10px + 10%) 2` has its basis between the two factors — is invalid CSS, which drops
+      // the declaration.
       let grow = 1;
       let shrink = 1;
-      let growSet = false;
-      let shrinkSet = false;
       let basis: Len = { v: 0, u: P.U_PCT };
+      let growSet = false;
+      // The group is open from its grow until its shrink, and a basis after the grow closes it:
+      // only a basis written before the grow leaves the shrink free to follow it.
+      let groupOpen = false;
       let basisSet = false;
       for (const part of parts) {
         const l = parseLength(part, true, true);
-        const numeric = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(part);
-        // A bare zero is a factor while a factor slot is free, and the basis `0` once both are
-        // taken: the grammar reads it as a length only where no factor can go.
-        if (numeric && !(growSet && shrinkSet && !basisSet && l !== null)) {
-          const n = Number(part);
-          // A negative factor, a third one, or a second basis is invalid CSS, which drops the
-          // declaration; a token that is neither a number nor a length is a value this build
-          // doesn't know and keeps its diagnostic.
+        const n = flexNumber(part);
+        // A number fills the next factor slot while one is free, and a bare zero is the basis `0`
+        // once both are taken: the grammar reads it as a length only where no factor can go.
+        if (n !== null) {
+          // A literal negative factor is out of range, which is invalid CSS and drops the
+          // declaration; a math function that works out negative has already been clamped by
+          // flexNumber (CSS Values 4 §9.1).
           if (!(n >= 0)) return null;
-          if (!growSet) { grow = n; growSet = true; }
-          else if (!shrinkSet) { shrink = n; shrinkSet = true; }
+          if (!growSet) { grow = n; growSet = true; groupOpen = true; }
+          else if (groupOpen) { shrink = n; groupOpen = false; }
+          else if (!basisSet && l !== null) { basis = l; basisSet = true; }
+          // A factor with no slot left is a third factor, or one written after the basis, which is
+          // invalid CSS as well.
           else return null;
         } else if (l !== null) {
+          // A second basis is invalid CSS.
           if (basisSet) return null;
           basis = l;
           basisSet = true;
-        } else return `unsupported value '${value}' for 'flex'`;
+          groupOpen = false;
+        }
+        // A component that is neither a number nor a length is a value this build doesn't know, so
+        // it keeps its diagnostic instead of dropping the declaration.
+        else return `unsupported value '${value}' for 'flex'`;
       }
       out.push({ p: P.P_FLEX_GROW, v: grow, u: 0 }, { p: P.P_FLEX_SHRINK, v: shrink, u: 0 }, { p: P.P_FLEX_BASIS, v: basis.v, u: basis.u });
       return null;
