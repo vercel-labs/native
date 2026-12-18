@@ -498,6 +498,11 @@ export function onScripts(loader: { run(file: string): string; reset(): void }):
   if (files.scriptsFile === "") return;
   scriptsHandler = () => {
     const token = files.scripts;
+    // The dev command's stage log says when it asked for this reload; these two lines say when
+    // the host began applying it and when the page had the new bundle.
+    const trace = process.env.NATIVE_DEV_TRACE === "1";
+    const started = performance.now();
+    if (trace) process.stderr.write("native: dev trace: reload-start 0ms\n");
     try {
       saveState();
       loader.reset();
@@ -514,6 +519,7 @@ export function onScripts(loader: { run(file: string): string; reset(): void }):
       // Whatever the reload did, the hand-over is not left behind for a later process.
       removeDevState(stateFile);
       acknowledgeScripts(token);
+      if (trace) process.stderr.write(`native: dev trace: reload-done ${Math.round(performance.now() - started)}ms\n`);
     }
   };
 }

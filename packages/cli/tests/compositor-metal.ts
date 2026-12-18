@@ -7,6 +7,7 @@ import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { prepareMetalShaders } from "../compiler/native-host.ts";
+import { spawnClang } from "./mac/clang.ts";
 
 if (process.platform !== "darwin") {
   console.log("ok   the Metal backend is macOS's (skipped)");
@@ -19,7 +20,7 @@ if (shaders !== null && !shaders.precompiled) {
   console.log(`note the compositor's shaders are not precompiled: ${shaders.note}`);
 }
 const exe = join(dir, "compositor-metal");
-const build = spawnSync("clang", [
+const build = spawnClang([
   "-fobjc-arc", "-O2", "-Wall",
   "-I", "host/compositor",
   "-I", dir,

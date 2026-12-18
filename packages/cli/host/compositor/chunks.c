@@ -662,6 +662,18 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
       cl.w = fabs(x1 - x0);
       cl.h = fabs(y1 - y0);
       cl.r = c.kind == COMP_CMD_CLIP_ROUND ? c.radius * scale : 0;
+      // The corners the GPU cuts each fragment by, in device pixels. A host that only filled the
+      // single radius (an older lowering) still rounds all four corners with it.
+      for (int k = 0; k < 8; k++) cl.radii[k] = 0.0f;
+      if (c.kind == COMP_CMD_CLIP_ROUND) {
+        double sx = fabs(s->m.m[0]), sy = fabs(s->m.m[5]);
+        int any = 0;
+        for (int k = 0; k < 8; k++) any |= c.radii[k] > 0.0;
+        for (int k = 0; k < 8; k++) {
+          double r = any ? c.radii[k] : c.radius;
+          cl.radii[k] = (float)(r > 0.0 ? r * (k & 1 ? sy : sx) : 0.0);
+        }
+      }
       cl.transforms = s->transforms; // how many transforms were open when the clip was pushed
       CompWalkClip *top = s->clip_count > 0 ? &s->clips[s->clip_count - 1] : NULL;
       if (nested && cl.r <= 0 && top != NULL && top->r <= 0) {
@@ -842,3 +854,14 @@ int comp_compose_chunks(CompFrame *f, CompBackend *b, const int *tex) {
   return drawn;
 }
 
+
+/** Whether a page the nested walk can't split falls back to the grouped walk. On by default;
+ *  NATIVE_COMPOSITOR_GROUPED=0 keeps the old flat replay, for measuring the difference. */
+int compositor_grouped_fallback(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *env = getenv("NATIVE_COMPOSITOR_GROUPED");
+    on = !(env != NULL && env[0] == '0' && env[1] == 0);
+  }
+  return on;
+}

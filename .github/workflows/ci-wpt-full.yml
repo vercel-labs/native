@@ -1,0 +1,149 @@
+# The full WPT suite, weekly. The post-merge smoke lane covers every directory with a sample;
+# this run takes every runnable page, sharded the same way (about 45 minutes of pages a shard),
+# so the whole suite still runs without any lane approaching the job cap. Weekly rather than
+# nightly because the repository is private and a full run is about two hundred runner-hours:
+# one a week, on Sunday morning, on top of the canary runs' minutes.
+#
+# The plan comes from scripts/ci/plan-canary.mjs --full on the canary branch. Run it by hand with
+# workflow_dispatch when a change needs the whole suite before Sunday.
+name: ci-wpt-full
+
+on:
+  schedule:
+    - cron: "0 6 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: ci-wpt-nightly
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      wpt_matrix: ${{ steps.plan.outputs.wpt_matrix }}
+      wpt_shards: ${{ steps.plan.outputs.wpt_shards }}
+      wpt_pages: ${{ steps.plan.outputs.wpt_pages }}
+      wpt_dirs: ${{ steps.plan.outputs.wpt_dirs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: canary
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Plan the full run's shards
+        id: plan
+        run: node scripts/ci/plan-canary.mjs --full --github-output "$GITHUB_OUTPUT"
+
+  wpt-full:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.wpt_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: canary
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install the host's build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld pkg-config \
+            libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
+            libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core
+          sudo apt-get clean
+      - run: pnpm install --frozen-lockfile
+      - name: Restore the WPT checkout
+        id: wpt-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/native/wpt
+          key: wpt-checkout-${{ hashFiles('packages/cli/compiler/wpt-pin.ts', 'packages/cli/compiler/wpt.ts') }}
+      - name: Fetch the pinned WPT
+        working-directory: packages/cli
+        run: node compiler/cli.ts wpt fetch
+      - name: Read the compiler version
+        id: scriptc
+        working-directory: packages/cli
+        run: echo "version=$(node -p 'require("./node_modules/scriptc/package.json").version')" >> "$GITHUB_OUTPUT"
+      - name: Restore the compiler's object cache
+        id: scriptc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
+          restore-keys: |
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}-
+      - name: Fetch the latest WPT baselines
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/wpt-baseline"
+          node scripts/ci/wpt-baseline.mjs --repo "$GITHUB_REPOSITORY" --branch next \
+            --workflow ci-next.yml --prefix wpt-results-linux --name wpt-results-linux.json \
+            --out "$RUNNER_TEMP/wpt-baseline"
+          node scripts/ci/wpt-baseline.mjs --repo "$GITHUB_REPOSITORY" --branch next \
+            --workflow ci-next.yml --prefix wpt-chrome-baseline --out "$RUNNER_TEMP/wpt-baseline" --optional
+      - name: Save the compiler's object cache
+        if: always() && matrix.shard.shard == 1 && steps.scriptc-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}-wpt-${{ github.sha }}
+      - name: Run this shard of the full suite
+        working-directory: packages/cli
+        env:
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          SCRIPTC_LANES: "4"
+          SHARD: ${{ matrix.shard.shard }}/${{ needs.plan.outputs.wpt_shards }}
+          WPT_DIRS: ${{ needs.plan.outputs.wpt_dirs }}
+        run: |
+          args=($WPT_DIRS --shard "$SHARD" --batch 10 --jobs 2)
+          node compiler/cli.ts wpt run "${args[@]}" --out "$RUNNER_TEMP/wpt-${{ matrix.shard.shard }}.json"
+      - name: Check the WPT result
+        working-directory: packages/cli
+        env:
+          NATIVE_BASELINE: ${{ runner.temp }}/wpt-baseline/wpt-results-linux.json
+        run: |
+          baseline=()
+          # `next` has no ci-next run until it is promoted from a green canary, so the artifact can
+          # be missing. The results the repository carries at this commit are the baseline then, so
+          # an error the baseline already knows stays known instead of failing the shard as new.
+          if [ -f "$NATIVE_BASELINE" ]; then
+            echo "wpt baseline: ci-next artifact $NATIVE_BASELINE"
+            baseline+=(--native-baseline "$NATIVE_BASELINE")
+          else
+            # The committed results are the macOS run: their failures are known here, but their
+            # passes are not authoritative for a Linux run, so the gate reads them as the base
+            # branch's known non-pass rows rather than as the native baseline. A page macOS passes
+            # and this run skips is a platform difference, not a lost pass.
+            echo "wpt baseline: committed packages/cli/wpt/results.json on canary (no ci-next artifact on next)"
+            baseline+=(--base-ref canary)
+          fi
+          CHROME_BASELINE=$(ls "$RUNNER_TEMP"/wpt-baseline/wpt-chrome-baseline*.json 2>/dev/null | head -1 || true)
+          [ -n "$CHROME_BASELINE" ] && baseline+=(--chrome-baseline "$CHROME_BASELINE")
+          node ../../scripts/ci/wpt-gate.mjs --results "$RUNNER_TEMP/wpt-${{ matrix.shard.shard }}.json" \
+            "${baseline[@]}" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Save the WPT checkout
+        if: matrix.shard.shard == 1 && steps.wpt-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/native/wpt
+          key: ${{ steps.wpt-cache.outputs.cache-primary-key }}
