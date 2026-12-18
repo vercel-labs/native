@@ -17,20 +17,22 @@ function shrinksToFit(el: Node): boolean {
   return isButtonBox(el) && sizeUnit(el, P.P_WIDTH) === P.U_AUTO;
 }
 
-/** Horizontal offset of a block-level child: its left margin, solving auto margins. */
-function blockOffset(c: Node, innerW: number): number {
-  return blockOffsetIn(c, innerW, innerW);
-}
-
-/** The same, when the space the box has is narrower than the containing block (floats). */
-function blockOffsetIn(c: Node, avail: number, cbW: number): number {
-  let ml = zeroIfNaN(len(c, P.P_MARGIN_LEFT, cbW));
+/** Solve the left margin for a block's used border-box width (CSS 2.1 §10.3.3).
+ * Percentages use the containing block; floats can reduce the space available. */
+export function blockOffset(parent: Node, c: Node, cbW: number, avail = cbW): number {
   const autoL = sizeUnit(c, P.P_MARGIN_LEFT) === P.U_AUTO;
   const autoR = sizeUnit(c, P.P_MARGIN_RIGHT) === P.U_AUTO;
-  const spare = avail - c.w - marginH(c, cbW);
-  if (autoL && autoR) ml += spare / 2;
-  else if (autoL) ml += spare;
-  return ml;
+  const ml = autoL ? 0 : zeroIfNaN(len(c, P.P_MARGIN_LEFT, cbW));
+  const mr = autoR ? 0 : zeroIfNaN(len(c, P.P_MARGIN_RIGHT, cbW));
+  const spare = avail - c.w - ml - mr;
+  // If the box overflows, auto margins first become zero. With no auto margin left to
+  // solve for, the containing block's direction determines which margin absorbs the excess.
+  if (spare >= 0) {
+    if (autoL && autoR) return spare / 2;
+    if (autoL) return spare;
+    if (autoR) return ml;
+  }
+  return parent.sv[P.P_DIRECTION] === P.DIR_RTL ? avail - c.w - mr : ml;
 }
 
 /** The rendered legend of a fieldset: its first legend child, unless that one is hidden. The
@@ -532,9 +534,9 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       // the float absorbs as much of the start margin as it covers (CSS 2.1 10.3.3). Only an auto
       // margin, which shares out the space beside the float, is measured against that space.
       const autoM = sizeUnit(c, P.P_MARGIN_LEFT) === P.U_AUTO || sizeUnit(c, P.P_MARGIN_RIGHT) === P.U_AUTO;
-      const off = blockOffsetIn(c, innerW, innerW);
+      const off = blockOffset(el, c, innerW);
       c.x = pl + (Number.isNaN(spec) ? xoff
-        : autoM ? slotL + blockOffsetIn(c, sw, innerW)
+        : autoM ? slotL + blockOffset(el, c, innerW, sw)
           : slotL > 0.01 ? Math.max(slotL, off) : off);
       c.y = pt + top;
       place(c);
@@ -615,7 +617,7 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
         at = clearY;
         cleared = true;
       }
-      c.x = pl + blockOffset(c, innerW);
+      c.x = pl + blockOffset(el, c, innerW);
       c.y = pt + at;
       place(c);
       c.x += entry.shiftX;
@@ -692,7 +694,7 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
     pendN = 0;
     fixedPend = false;
     leading = false;
-    const xLeft = pl + blockOffset(c, innerW);
+    const xLeft = pl + blockOffset(el, c, innerW);
     c.x = xLeft;
     c.y = pt + top;
     if (isReplaced(c)) {

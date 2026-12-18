@@ -5,6 +5,7 @@ import { boxKids } from "../dom.ts";
 
 import * as P from "../../shared/props.ts";
 import type { Node } from "../dom.ts";
+import { blockOffset } from "./block.ts";
 import { layoutBox } from "./box.ts";
 import { display, isOutOfFlow, len, padV, place, zeroIfNaN } from "./box-model.ts";
 import { fragmentedRun } from "./fragment.ts";
@@ -79,15 +80,20 @@ export function layoutMulticol(el: Node, innerW: number, innerH: number, pl: num
   const kids = boxKids(el).filter((c) => display(c) !== P.D_NONE && !isOutOfFlow(c) &&
     !(c.isTextNode && /^[ \t\n\r\f]*$/.test(c.ownText)));
 
-  // Measure every child once, at the width its column gives it, to know how much room it takes.
+  // Measure every child once, at the width its containing block gives it, to know how much room it
+  // takes: a column's width, or the box's own for a spanner.
   const pieces: Piece[] = [];
   for (const c of kids) {
     const span = c.sv[P.P_COLUMN_SPAN] === P.CS_ALL;
-    layoutBox(c, span ? innerW : w, Number.isNaN(innerH) ? NaN : innerH, NaN, NaN, false);
+    // A child inside a column has that column as its containing block, so its `%` margins measure
+    // the column; a spanner is laid out across the columns, and its containing block is the box's
+    // content box (CSS Multi-column 1 §column-span, CSS 2.1 §8.3), which its margins measure.
+    const cbW = span ? innerW : w;
+    layoutBox(c, cbW, Number.isNaN(innerH) ? NaN : innerH, NaN, NaN, false);
     pieces.push({
       c, span, h: c.h,
-      ml: zeroIfNaN(len(c, P.P_MARGIN_LEFT, w)), mr: zeroIfNaN(len(c, P.P_MARGIN_RIGHT, w)),
-      mt: zeroIfNaN(len(c, P.P_MARGIN_TOP, w)), mb: zeroIfNaN(len(c, P.P_MARGIN_BOTTOM, w)),
+      ml: zeroIfNaN(len(c, P.P_MARGIN_LEFT, cbW)), mr: zeroIfNaN(len(c, P.P_MARGIN_RIGHT, cbW)),
+      mt: zeroIfNaN(len(c, P.P_MARGIN_TOP, cbW)), mb: zeroIfNaN(len(c, P.P_MARGIN_BOTTOM, cbW)),
       bb: c.sv[P.P_BREAK_BEFORE], ba: c.sv[P.P_BREAK_AFTER],
     });
   }
@@ -113,11 +119,26 @@ export function layoutMulticol(el: Node, innerW: number, innerH: number, pl: num
 
   // A run of columns, then a spanner, then another run: each run is laid out on its own and the
   // whole content stacks down the box.
+  // Adjoining spanner margins form one group: keep its largest positive and most negative
+  // contributions separate until a box or a column run separates them (CSS 2.1 §8.3.1).
+  let pending = false;
+  let pendBase = 0;
+  let pendP = 0;
+  let pendN = 0;
   let i = 0;
   while (i < pieces.length) {
     let j = i;
     while (j < pieces.length && !pieces[j].span) j++;
     const run = pieces.slice(i, j);
+    if (run.length > 0 && pending) {
+      // The columns below a spanner start at its bottom margin edge, on the next row boundary; the
+      // margin does not collapse with the column content. A negative margin pulls that edge above
+      // the spanner's border box (CSS Multi-column 1 §6.1, CSS 2.1 §8.3), so the cursor takes the
+      // signed edge rather than the lowest point anything has reached.
+      pending = false;
+      base = pendBase + pendP + pendN;
+      if (rowStep > 0) base = Math.ceil((base - 1e-6) / rowStep) * rowStep;
+    }
     if (run.length > 0) {
       const frag = fragmentedRun(run);
       let total = 0;
@@ -174,20 +195,37 @@ export function layoutMulticol(el: Node, innerW: number, innerH: number, pl: num
       // The spanner takes the whole width below the columns it follows. It takes whole rows of
       // them, so the columns after it start at the next row boundary below it (CSS Multicol 2).
       const p = pieces[j];
-      // A spanner takes whole rows: it starts at the row boundary below the row before it.
-      if (rowStep > 0 && base > 1e-6) base = Math.ceil((base - 1e-6) / rowStep) * rowStep;
-      const top = base + p.mt;
-      p.c.x = pl + p.ml;
+      if (!pending) {
+        if (rowStep > 0 && base > 1e-6) base = Math.ceil((base - 1e-6) / rowStep) * rowStep;
+        pendBase = base;
+        pendP = 0;
+        pendN = 0;
+      }
+      pendP = Math.max(pendP, p.mt);
+      pendN = Math.min(pendN, p.mt);
+      // A self-collapsing box's top edge is placed as if it had a bottom border, but its
+      // bottom margin still joins the same group for the next box (CSS 2.1 §8.3.1).
+      const top = pendBase + pendP + pendN;
+      p.c.x = pl + blockOffset(el, p.c, innerW);
       p.c.y = pt + top;
       place(p.c);
-      contentH = Math.max(contentH, top + p.h);
-      base = contentH;
-      if (rowStep > 0) base = Math.ceil((base - 1e-6) / rowStep) * rowStep;
+      if (!p.c.collapsesThrough) {
+        pendBase = top + p.h;
+        pendP = 0;
+        pendN = 0;
+      }
+      pendP = Math.max(pendP, p.mb);
+      pendN = Math.min(pendN, p.mb);
+      pending = true;
       i = j + 1;
     } else {
       i = j;
     }
   }
+  // An auto height ends at the bottom margin edge of the last spanner, even when a negative margin
+  // puts it above the spanner's border box (CSS 2.1 §10.6.3, §10.6.7); the part of the spanner
+  // below that edge overflows the box.
+  if (pending) contentH = Math.max(contentH, pendBase + pendP + pendN);
   if (wrapped) {
     // Every row of columns drew its own rules, a row of columns tall.
     if (!Number.isNaN(own) && own > el.colRulesH) el.colRulesH = own;
