@@ -798,17 +798,17 @@ importers:
         specifier: workspace:*
         version: link:../dev-host-win32-x64
       '@scriptc/libnode-darwin-arm64':
-        specifier: ^0.5.1
-        version: 0.5.1
+        specifier: ^0.5.2
+        version: 0.5.2
       '@scriptc/libnode-darwin-x64':
-        specifier: ^0.5.1
-        version: 0.5.1
+        specifier: ^0.5.2
+        version: 0.5.2
       '@scriptc/libnode-linux-arm64-gnu':
-        specifier: ^0.5.1
-        version: 0.5.1
+        specifier: ^0.5.2
+        version: 0.5.2
       '@scriptc/libnode-linux-x64-gnu':
-        specifier: ^0.5.1
-        version: 0.5.1
+        specifier: ^0.5.2
+        version: 0.5.2
 
   packages/dev-host-darwin-arm64: {}
 
@@ -2508,24 +2508,24 @@ packages:
     resolution: {integrity: sha512-eGunqwtGGX3KriRBYyqzbFBipD/6QNwuSBUjtB2jQDKJ1yTD5lTH1HJeC+MDlomVz6LohRgSi7psJQ+NEgtXYQ==}
     engines: {node: '>=24.0.0'}
 
-  '@scriptc/libnode-darwin-arm64@0.5.1':
-    resolution: {integrity: sha512-sUeKGw9G/IkyP/UwSIja2mOSBX5gEG5knGJOydE/C9vjRsezKUaySyrRSK5wuOTaVO1fVAZqZ3qAaue65wMBBg==}
+  '@scriptc/libnode-darwin-arm64@0.5.2':
+    resolution: {integrity: sha512-/s2RWfswGd4JHL0w4ksyZgI9Q4LUQrFIdAPzXHOeel+typRcy12ggMjGGsvJjk9tR+50nvb24JfMfyutHAd5cQ==}
     cpu: [arm64]
     os: [darwin]
 
-  '@scriptc/libnode-darwin-x64@0.5.1':
-    resolution: {integrity: sha512-ZOFYrKIKYnWAYi3JKvMnjWqhBoDf5uzAMulLXVdanmHZhxGogk3+Ip7YXWHpX/tJ+Vk5FvQGwYXKiY6ulx308w==}
+  '@scriptc/libnode-darwin-x64@0.5.2':
+    resolution: {integrity: sha512-1mJD22JmHfK7o7EJNURmlSGTTqlct5GFs1PvjTZaVVPG9jbGQAAFkYOL+dHbGFXhTiIW1PeVGEfO59rSr/jMBw==}
     cpu: [x64]
     os: [darwin]
 
-  '@scriptc/libnode-linux-arm64-gnu@0.5.1':
-    resolution: {integrity: sha512-U/MOoi/8TB74u1Sk5wpjxEuzvF6DmtuKoNFTzylOqiWGSQA5b9uWwMnS1vjLFM6dI7eF/t5Rq6N1zttQ2xY5jA==}
+  '@scriptc/libnode-linux-arm64-gnu@0.5.2':
+    resolution: {integrity: sha512-VXNe1Q7pwfRcnod2a+Ye/JL1t2TPNvify5JLd1+5FGC8nAdqV0OqN74TvCUg/0qaPn5LiThuxDS0SxFHqkYP/A==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@scriptc/libnode-linux-x64-gnu@0.5.1':
-    resolution: {integrity: sha512-QM5ja4bAbfCY71ZYbMUOMCImct9dToo+74Ru7VSE7inci09hlfOAz/49vAGEZAkO9CD3Btnxj2tqS7ClulsodQ==}
+  '@scriptc/libnode-linux-x64-gnu@0.5.2':
+    resolution: {integrity: sha512-8Ah/jsWFiATF4hXx+Vgtq0P9BnsTl4xOQ4eIh82CFmsb+TmF0XXwsDdc5thmG8yEfwLDICVs3waba+Y+k8tpaQ==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
@@ -6676,16 +6676,16 @@ snapshots:
     dependencies:
       '@scriptc/threads': 0.5.1
 
-  '@scriptc/libnode-darwin-arm64@0.5.1':
+  '@scriptc/libnode-darwin-arm64@0.5.2':
     optional: true
 
-  '@scriptc/libnode-darwin-x64@0.5.1':
+  '@scriptc/libnode-darwin-x64@0.5.2':
     optional: true
 
-  '@scriptc/libnode-linux-arm64-gnu@0.5.1':
+  '@scriptc/libnode-linux-arm64-gnu@0.5.2':
     optional: true
 
-  '@scriptc/libnode-linux-x64-gnu@0.5.1':
+  '@scriptc/libnode-linux-x64-gnu@0.5.2':
     optional: true
 
   '@scriptc/llvm-darwin-arm64@0.5.2':

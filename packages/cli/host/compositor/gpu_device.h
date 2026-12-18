@@ -76,6 +76,11 @@ typedef struct {
   void (*fallback_end_frame)(void *impl);
   /** Waits until no in-flight frame samples `tex`, so the host can destroy or rewrite it. */
   void (*wait_texture)(void *impl, int tex);
+  /** Draws a built scene into the presenter stage texture set with `set_stage_texture`, keeping
+   *  the picture there and drawing only inside each device-space rectangle (`x, y, w, h` per
+   *  rect): a damaged frame's patch through the scene builder. Optional; NULL falls back. */
+  int (*draw_scene_damaged)(void *impl, const struct GpuScene *scene, const int *rects, int count,
+                            int pw, int ph);
 } GpuRasterDeviceOps;
 
 struct GpuRasterDevice {
@@ -180,6 +185,12 @@ typedef struct {
    *  that runs sets `color` when it has a colour step the pass applies after the blur; none is
    *  wired into the encoder yet, so a host answers 0 for those. */
   int (*backdrop_spec)(void *ctx, const void *cmd, struct GpuBackdropSpec *out);
+
+  /** The damaged rectangles of a damage-limited frame, in device pixels: the display list then
+   *  holds only those regions, and the scene is built one rectangle at a time so a canvas that
+   *  must be rastered doesn't drag the primitives beside it through the fallback. Answers how
+   *  many were written; 0 for a whole frame. */
+  int (*damage_rects)(void *ctx, CompRect *out, int max);
 } GpuHostHooks;
 
 #ifdef __cplusplus
