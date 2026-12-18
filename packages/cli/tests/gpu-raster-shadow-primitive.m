@@ -25,7 +25,7 @@
 #include <string.h>
 
 #include "gpu_shadow.h"
-#include "shader_manifest.h"
+#include "shader_manifest_metal.h"
 
 // The bitmap both sides draw into: 140x110 CSS px at 2x.
 static const int VIEW_W = 140, VIEW_H = 110, SCALE = 2;

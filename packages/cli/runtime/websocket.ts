@@ -11,6 +11,7 @@
 // bufferedAmount; and binaryType choosing a Blob or an ArrayBuffer for binary messages.
 
 import { createHash, randomBytes } from "node:crypto";
+import { registerNetwork } from "./net-registry.ts";
 import { request as httpRequest } from "node:http";
 import type { ClientRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -715,3 +716,5 @@ function plainArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   for (let i = 0; i < bytes.length; i++) out[i] = bytes[i];
   return copy;
 }
+
+registerNetwork("WebSocket", WebSocket);
