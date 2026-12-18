@@ -12,9 +12,22 @@ export interface RegisteredProperty {
 
 const REGISTERED: Map<string, RegisteredProperty> = new Map();
 
+// Moves on every change to the registrations, so what the style engine derives from them (the
+// base custom properties an element starts from) can be kept until it does.
+let version = 0;
+// `registrations()` as of `listVersion`: the same array until a registration changes.
+let list: RegisteredProperty[] = [];
+let listVersion = 0;
+
 /** Registers a custom property; the caller has checked the name and that it isn't taken. */
 export function registerCustomProperty(name: string, syntax: string, inherits: boolean, initialValue: string | null): void {
   REGISTERED.set(name, { name, syntax, inherits, initialValue });
+  version++;
+}
+
+/** A number that changes whenever a registration is added, replaced or dropped. */
+export function registrationVersion(): number {
+  return version;
 }
 
 export function registeredProperty(name: string): RegisteredProperty | null {
@@ -26,10 +39,13 @@ export function registrationCount(): number {
   return REGISTERED.size;
 }
 
-/** Every registration, in the order they were made. */
+/** Every registration, in the order they were made. The array is shared: callers only read it. */
 export function registrations(): RegisteredProperty[] {
+  if (listVersion === version) return list;
   const out: RegisteredProperty[] = [];
   for (const p of REGISTERED.values()) out.push(p);
+  list = out;
+  listVersion = version;
   return out;
 }
 
@@ -68,12 +84,16 @@ export function removeRuntimeProperty(name: string): void {
     return;
   }
   RUNTIME.delete(name);
-  if (OWNED.delete(name) || COMPILED.delete(name)) REGISTERED.delete(name);
+  if (OWNED.delete(name) || COMPILED.delete(name)) {
+    REGISTERED.delete(name);
+    version++;
+  }
 }
 
 /** Forgets every registration: a new document in this process registers its own. */
 export function clearRegistrations(): void {
   REGISTERED.clear();
+  version++;
   RUNTIME.clear();
   OWNED.clear();
   COMPILED.clear();

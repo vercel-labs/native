@@ -87,7 +87,11 @@ function commaOf(s: string): number {
 
 /** Is `ch` a name character in a CSS identifier (ASCII letter, digit, dash, underscore, non-ASCII)? */
 function nameChar(ch: string): boolean {
-  return /[A-Za-z0-9_\-]/.test(ch) || ch.charCodeAt(0) >= 0x80;
+  // [A-Za-z0-9_-] or anything past ASCII, compared by code unit: this runs for every character
+  // of every var() name a style pass reads.
+  const c = ch.charCodeAt(0);
+  return (c >= 0x61 && c <= 0x7a) || (c >= 0x41 && c <= 0x5a) || (c >= 0x30 && c <= 0x39) ||
+    c === 0x5f || c === 0x2d || c >= 0x80;
 }
 
 /**
@@ -129,6 +133,7 @@ function escapeEnd(s: string, i: number): number {
 
 /** `name` with its CSS escapes decoded; an out-of-range or surrogate code point is U+FFFD. */
 export function unescapeName(name: string): string {
+  if (name.indexOf("\\") < 0) return name;
   let out = "";
   let i = 0;
   while (i < name.length) {
@@ -279,8 +284,16 @@ export function substituteVars(text: string, lookup: (name: string) => string | 
       i = close + 1;
       continue;
     }
-    appendText(ch);
-    i++;
+    // Plain text up to the next character that can start a string, an escape, a var() or an
+    // env() goes in as one run.
+    let end = i + 1;
+    while (end < value.length) {
+      const c = value[end];
+      if (c === '"' || c === "'" || c === "\\" || c === "v" || c === "V" || c === "e" || c === "E") break;
+      end++;
+    }
+    appendText(end === i + 1 ? ch : value.slice(i, end));
+    i = end;
   }
   return out.length > (1 << 20) ? null : out;
 }
