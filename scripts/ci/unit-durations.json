@@ -136,6 +136,8 @@
     "eventtarget.ts": 138,
     "exact-optional-property-types.ts": 14,
     "example-coverage.ts": 0,
+    "file-input.ts": 280,
+    "file-picker.ts": 260,
     "filter-list-adjacent.ts": 127,
     "filters.ts": 130,
     "first-letter-float.ts": 140,
