@@ -42,6 +42,7 @@ import { animationTick, flushAnimationEvents, resetAnimations, resetKeyframes, s
 import { nextPage } from "./page-clock.ts";
 import { setImageBase, setImageFiles, setInlineImages, setSvgImages } from "../images.ts";
 import { setFetchBase } from "../fetch-base.ts";
+import { markStorageReady } from "../storage-boot.ts";
 import { setStoreAppName } from "../sqlite.ts";
 import { assetPath, assetRoot, setAssetRoot } from "../assets.ts";
 import { setPaintUrls } from "../svg-paint.ts";
@@ -596,6 +597,9 @@ export function mount(t: AppTables): void {
   // executable put them (the .app's Resources on macOS, the directory beside it elsewhere). This
   // happens before any table that names a file is read.
   if (t.bundled === true) hostBundleDir((dir) => setAssetRoot(dir));
+  // The bundle's path is known now, so the app's data directory can be keyed by its identifier:
+  // a storage installer loaded before the mount (net-all.ts) opens the store here, not earlier.
+  markStorageReady();
   // A page is parsed before it is interactive: scripts run while the document is still loading.
   document.readyState = "loading";
   config.width = t.width;

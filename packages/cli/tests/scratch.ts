@@ -18,7 +18,10 @@ if (command === undefined) {
 const dir = mkdtempSync(join(tmpdir(), "native-run-"));
 const cleanup = (): void => rmSync(dir, { recursive: true, force: true });
 
-const child = spawn(command, args, { stdio: "inherit", env: { ...process.env, TMPDIR: dir } });
+// A test app starts with an empty, session-only cookie jar: it neither reads nor writes the
+  // developer's jars, and one test file's cookies can't reach another's. A test of the jar's own
+  // persistence names its database with NATIVE_COOKIES.
+  const child = spawn(command, args, { stdio: "inherit", env: { ...process.env, TMPDIR: dir, NATIVE_COOKIES: "off" } });
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
   process.on(signal, () => child.kill(signal));
 }
