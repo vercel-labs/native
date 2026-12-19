@@ -1407,11 +1407,16 @@ function addValue(p: number, v: number, u: number): void {
     return;
   }
   outSeen[p] = outStamp;
-  outIndex[p] = outCount;
-  outP[outCount] = p;
-  outV[outCount] = v;
-  outU[outCount] = u;
-  outCount++;
+  // The counter reaches the three arrays through a local: this module is part of an import cycle
+  // (dom.ts imports it and it imports dom.ts), so the compiler checks the counter's initialization
+  // wherever the cycle can reach it first, and it can only do that for a binding read as a value,
+  // not one that spells an element index.
+  const at = outCount;
+  outIndex[p] = at;
+  outP[at] = p;
+  outV[at] = v;
+  outU[at] = u;
+  outCount = at + 1;
 }
 
 /** The direction-adjusted progress of one iteration. */

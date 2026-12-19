@@ -11,14 +11,18 @@
 
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { IMPORT_CONDITIONS, REQUIRE_CONDITIONS } from "./conditions.ts";
 
 /** How the specifier is loaded: an ES module import, or a CommonJS require. */
 export type ResolveMode = "import" | "require";
 
-/** The conditions Node 24 matches in "exports" and "imports" for each mode. */
+/** The conditions an "exports" or "imports" map is read with, for a build and for the dev bundle
+ *  alike: the set conditions.ts names (the runtime's `native`, then the loading mode, `node`,
+ *  `browser`, `default`), plus Node 24's own `module-sync`, which the running Node matches too. The
+ *  list names what is accepted, not an order: the map's own key order decides among them. */
 const CONDITIONS: { [mode in ResolveMode]: string[] } = {
-  import: ["node", "import", "module-sync", "default"],
-  require: ["node", "require", "module-sync", "default"],
+  import: [...IMPORT_CONDITIONS, "module-sync"],
+  require: [...REQUIRE_CONDITIONS, "module-sync"],
 };
 
 /** Node's builtin modules, which a bare specifier names before any installed package. */

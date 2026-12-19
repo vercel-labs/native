@@ -7,7 +7,7 @@ import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, exis
 import { dirname, join, relative, resolve, basename, extname, sep } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { availableParallelism, tmpdir, totalmem } from "node:os";
-import { createRequire, registerHooks } from "node:module";
+import { createRequire } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { installedPackage, nodeModulesDirs } from "./installed.ts";
@@ -25,6 +25,8 @@ import { BuildCache, cacheEnabled, fastKey, hashText, programIdentity, programKe
 import { FEATURES_FILE, FEATURES_SPECIFIER, below, featuresSource, scanFeatures, transparentRenderer, type FeatureScan, type Source as FeatureSource } from "./features.ts";
 import { findScriptc } from "./scriptc.ts";
 export { findScriptc } from "./scriptc.ts";
+import { IMPORT_CONDITIONS, REQUIRE_CONDITIONS } from "./conditions.ts";
+export { IMPORT_CONDITIONS, REQUIRE_CONDITIONS } from "./conditions.ts";
 import { PAGE_TABLES_DIR, PAGE_TABLES_FILE } from "../shared/page-tables.ts";
 import { writeUpdateConfig } from "./updates.ts";
 import { BuildProgress, parseTimingLine, type TimingEvent } from "./progress.ts";
@@ -152,6 +154,11 @@ function resolveSpecifier(spec: string, fromFile: string, appDir: string): strin
  *  through the extensions and index files require tries. A path Node won't resolve, but a bundler
  *  would have (an extensionless import of a .ts source), is tried as a source file. */
 function resolveRequired(spec: string, fromFile: string, appDir: string): string | null {
+  // A bare require, and one the runtime's conditions choose, resolves through the same resolver an
+  // import does, with the conditions a require takes here (see resolve.ts): a package that ships a
+  // native CommonJS build beside its plain one is read the same way by the build and the dev
+  // bundle's esbuild.
+  const bareSpec = !spec.startsWith(".") && !spec.startsWith("/") && !/^[a-z][a-z0-9+.-]*:/i.test(spec);
   const from = (parent: string): string | null => {
     const dir = dirname(parent);
     const found = resolveModule(spec, parent, "require");
@@ -162,8 +169,7 @@ function resolveRequired(spec: string, fromFile: string, appDir: string): string
   };
   const hit = from(fromFile);
   if (hit !== null) return hit;
-  const bare = !spec.startsWith(".") && !spec.startsWith("/") && !/^[a-z][a-z0-9+.-]*:/i.test(spec);
-  return bare ? from(join(appDir, "_.js")) : null;
+  return bareSpec ? from(join(appDir, "_.js")) : null;
 }
 
 /** The file itself when this build can copy it, null when it holds nothing to copy ("" included,
@@ -296,9 +302,10 @@ function importsDeclarationTarget(value: any, dir: string): string | null {
   }
   if (value !== null && typeof value === "object") {
     // `types` names the declaration; the other conditions name the JavaScript that runs, whose
-    // sibling declares it. Node's object order decides between them, as it does for exports.
+    // sibling declares it. Node's object order decides between them, as it does for exports, and
+    // the runtime's own condition is one of the ones a declaration accepts.
     for (const key of Object.keys(value)) {
-      if (key !== "types" && key !== "node" && key !== "import" && key !== "default" && key !== "browser") continue;
+      if (!acceptedCondition(key, IMPORT_CONDITIONS)) continue;
       const hit = importsDeclarationTarget(value[key], dir);
       if (hit !== null) return hit;
     }
@@ -1029,18 +1036,6 @@ function packageManifest(pkg: string, file: string): { dir: string; data: any } 
     dir = up;
   }
 }
-
-/** The type declarations an exports-map entry names. Only a `types` condition names one: the
- *  other conditions name the JavaScript that runs, which a copy must not be checked against. The
- *  condition's own value may be an object, as DefinitelyTyped writes it. */
-/** The conditions a bare import resolves with: a CommonJS declaration takes the package's
- *  `require` build, an ES module declaration its `import` build. A dual package names different
- *  types for the two, and picking the wrong one hands the program the other module's types.
- *  `node` is a condition of the runtime scriptc produces and `default` is the catch-all; the
- *  map's own key order decides among the conditions the importing declaration accepts, as Node
- *  and TypeScript resolve an exports object, so these lists name what is accepted, not an order. */
-export const IMPORT_CONDITIONS = ["import", "node", "browser", "default"] as const;
-export const REQUIRE_CONDITIONS = ["require", "node", "browser", "default"] as const;
 
 /** Whether an exports or imports map key is a condition this resolution accepts: `types` names a
  *  declaration outright, `default` is the fallback, and the rest are the importing module's. */

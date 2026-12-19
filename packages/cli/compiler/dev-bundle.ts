@@ -8,6 +8,7 @@ import { context, type BuildContext, type BuildOptions } from "esbuild";
 import { prepareBuildDir, writeBuildFile } from "./build-dir.ts";
 import type { AppBuild } from "./build.ts";
 import { jsxSettings } from "./build.ts";
+import { DEV_CONDITIONS, DEV_EXTERNALS } from "./conditions.ts";
 import { importPath } from "./scripts.ts";
 
 export interface ScriptBundler {
@@ -94,10 +95,36 @@ function writeScriptSources(built: AppBuild): string {
 }
 
 /**
- * Builds the esbuild context that bundles the page's scripts into `.native/dev-bundle.js`, and
- * writes that bundle's sources from `built`. Each rebuild takes the build it is given, so an
- * edit to any of the page's scripts — a concatenated classic one included — is what runs next.
+ * The esbuild options one dev bundle is built with. They are separate from the context so a test
+ * can run esbuild with exactly what `native dev` uses: the runtime's condition (with Node's) and
+ * every Node builtin left to the host, so a package resolves to the same file here as in a build
+ * and `import "fs/promises"` is not a bundle-time error.
  */
+export function devBundleOptions(
+  entry: string,
+  outfile: string,
+  appDir: string,
+  jsx: ReturnType<typeof jsxSettings>,
+): Parameters<typeof context>[0] {
+  const automatic = jsx.jsx !== "react";
+  // Each JSX mode is its own object literal: the bundle is built by the compiled CLI too, and
+  // scriptc reads an object literal's shape at compile time, so the options can't be assigned
+  // afterwards or spread from a conditional.
+  return automatic
+    ? {
+        ...bundleOptions(entry, outfile, appDir),
+        jsx: "automatic",
+        jsxImportSource: jsx.jsxImportSource,
+        jsxDev: jsx.jsx === "react-jsxdev",
+      }
+    : {
+        ...bundleOptions(entry, outfile, appDir),
+        jsx: "transform",
+        jsxFactory: jsx.jsxFactory,
+        jsxFragment: jsx.jsxFragmentFactory,
+      };
+}
+
 /** The options every dev bundle is built with, whatever its JSX mode. */
 function bundleOptions(entry: string, bundle: string, appDir: string): BuildOptions {
   return {
@@ -107,12 +134,17 @@ function bundleOptions(entry: string, bundle: string, appDir: string): BuildOpti
     format: "iife",
     platform: "browser",
     target: "es2023",
+    // A package resolves with the runtime's own condition, as a build resolves it, so `native dev`
+    // and `native build` pick the same file from a package that ships more than one build.
+    conditions: [...DEV_CONDITIONS],
     // Node builtins and native addons stay loads rather than becoming bundle-time errors: the
     // island installs Node's require and scriptc's load hook before the bundle runs, so a
-    // module a build refuses is refused here, with the compiler's own diagnostic.
-    external: ["node:*", "*.node"],
-    sourcemap: "linked",
-    logLevel: "silent",
+    // module a build refuses is refused here, with the compiler's own diagnostic. Every builtin
+    // is external, not only the `node:` spelling, so a page may import "fs/promises" the way a
+    // Node program does.
+    external: [...DEV_EXTERNALS],
+    sourcemap: "linked" as const,
+    logLevel: "silent" as const,
     absWorkingDir: appDir,
     // esbuild hands its output back rather than writing it, so every file the bundle and its map
     // consist of lands through the build directory's own write: a fresh exclusive name and a
@@ -122,30 +154,18 @@ function bundleOptions(entry: string, bundle: string, appDir: string): BuildOpti
   };
 }
 
+/**
+ * Builds the esbuild context that bundles the page's scripts into `.native/dev-bundle.js`, and
+ * writes that bundle's sources from `built`. Each rebuild takes the build it is given, so an
+ * edit to any of the page's scripts — a concatenated classic one included — is what runs next.
+ */
 export async function createScriptBundler(built: AppBuild): Promise<ScriptBundler> {
   const appDir = built.appDir;
   const buildDir = prepareBuildDir(appDir);
   const entry = writeScriptSources(built);
   const jsx = jsxSettings(appDir, true);
-  const automatic = jsx.jsx !== "react";
   const bundle = join(buildDir, "dev-bundle.js");
-  // Each JSX mode is its own object literal: the bundle is built by the compiled CLI too, and
-  // scriptc reads an object literal's shape at compile time, so the options can't be assigned
-  // afterwards or spread from a conditional.
-  const options: BuildOptions = automatic
-    ? {
-        ...bundleOptions(entry, bundle, appDir),
-        jsx: "automatic",
-        jsxImportSource: jsx.jsxImportSource,
-        jsxDev: jsx.jsx === "react-jsxdev",
-      }
-    : {
-        ...bundleOptions(entry, bundle, appDir),
-        jsx: "transform",
-        jsxFactory: jsx.jsxFactory,
-        jsxFragment: jsx.jsxFragmentFactory,
-      };
-  let ctx: BuildContext | null = await context(options);
+  let ctx: BuildContext | null = await context(devBundleOptions(entry, bundle, appDir, jsx));
 
   return {
     bundle,

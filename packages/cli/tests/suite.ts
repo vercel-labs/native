@@ -75,6 +75,8 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "linux-window-x11-live.ts",
   "linux-window.ts",
   "metallib-target.ts",
+  "native-conditions.ts",
+  "native-types.ts",
   "package-imports.ts",
   "package-linux.ts",
   "png-decode.ts",
