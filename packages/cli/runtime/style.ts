@@ -3620,12 +3620,28 @@ function styleQueryRulesExist(): boolean {
  * rule on or off for everything inside it.
  */
 function containerQueryRulesExist(): boolean {
-  if (tables.ruleContainer.length > 0 || runtimeContainerRules()) return true;
+  if (runtimeContainerRules()) return true;
+  // One entry per compiled rule, "" for a rule with no container condition: the answer is whether
+  // any entry names one. A page with plain rules has entries, so only a scan tells them apart.
+  if (containerRulesSeen) return true;
+  for (const c of tables.ruleContainer) {
+    if (c !== "") {
+      containerRulesSeen = true;
+      return true;
+    }
+  }
   for (const entry of activeSheets) {
-    for (const r of entry.sheet.styleRules) if (r.container !== "") return true;
+    for (const r of entry.sheet.styleRules) {
+      if (r.container !== "") {
+        containerRulesSeen = true;
+        return true;
+      }
+    }
   }
   return false;
 }
+/** True once a scan found a container condition: a sheet that adds none can only leave it true. */
+let containerRulesSeen = false;
 
 function descendantsCanSeeChange(el: Element, ident: IdentityChange, stateDelta: number): boolean {
   // A child list moved: `:nth-child` below it, `:empty`, and a flex or grid run that has to merge
