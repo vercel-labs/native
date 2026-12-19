@@ -11,7 +11,7 @@ import { parseSelector, splitTopLevel } from "../shared/css/selectors.ts";
 import { COMB_ADJACENT, COMB_GENERAL } from "../shared/css/types.ts";
 import { animKeyframes, animNames, wideCode } from "../shared/css/anim.ts";
 import { longhandIds } from "../shared/css/shorthands.ts";
-import type { ContentContext, Decl, FontContext, Selector } from "../shared/css/types.ts";
+import type { Compound, ContentContext, Decl, FontContext, Selector } from "../shared/css/types.ts";
 import { invalidateStyle, stateUsage } from "./invalidation.ts";
 import { decodeCounterStyle, encodeCounterStyle, parseCounterStyle } from "../shared/css/counter-styles.ts";
 import { parsePropertyRule } from "../shared/css/property.ts";
@@ -184,6 +184,16 @@ let runtimeRulesWritten = false;
  */
 let runtimeRulesExistFlag = false;
 
+/**
+ * True once a script has written a rule that reads where an element sits among its siblings, or
+ * what its siblings hold: a position count (`:nth-child`, `:first-child`, `:last-child`, and the
+ * -of-type forms), `:empty`, `:has()`, a `:not()` argument asking any of the same, a sibling
+ * combinator, `::first-letter`/`::first-line` (computed from the element's own text), or a
+ * counter. Those live in the runtime sheet rather than in the compiled tables, so the child-list
+ * restyle has to ask this before it styles one appended or removed box on its own.
+ */
+let runtimeChildListWritten = false;
+
 /** True when one of `rules` holds a selector that reaches past a single element's subtree. */
 function rulesReachBeyond(rules: readonly SheetRule[]): boolean {
   for (const rule of rules) {
@@ -197,6 +207,51 @@ function rulesReachBeyond(rules: readonly SheetRule[]): boolean {
 
 export function runtimeRulesReachBeyond(): boolean {
   return runtimeRulesWritten;
+}
+
+/**
+ * Whether one compound reads the child list around it. `nthStart`/`nthEnd` hold the position
+ * counts (`:first-child` is `0n+1` there), `empty` is `:empty`, `has` is `:has()`, and `notSels`
+ * is a `:not()` whose argument is a complex selector. A compound inside `:not()` asks the same
+ * question of the same siblings, so the walk follows it.
+ */
+function compoundReadsChildList(c: Compound): boolean {
+  if (c.nthStart.length > 0 || c.nthEnd.length > 0) return true;
+  if (c.empty === true) return true;
+  if (c.has.length > 0) return true;
+  if (c.notSels !== undefined && c.notSels.length > 0) return true;
+  for (const n of c.nots) if (compoundReadsChildList(n)) return true;
+  return false;
+}
+
+/** True when one of `rules` reads the child list around the elements it matches. */
+function rulesSeeChildList(rules: readonly SheetRule[]): boolean {
+  for (const rule of rules) {
+    // A counter's value comes from the elements before it, and `content` can draw it: a rule that
+    // names one sees the child list whatever its selector says. The property is matched in any
+    // case, as CSS matches a property name.
+    if (rule.cssText.toLowerCase().indexOf("counter") >= 0) return true;
+    for (const sel of rule.selectors) {
+      // The first line and the first letter are worked out from the element's own text.
+      if (sel.pseudo === P.PE_FIRST_LETTER || sel.pseudo === P.PE_FIRST_LINE) return true;
+      if (compoundReadsChildList(sel)) return true;
+      for (const link of sel.chain) {
+        if (link.comb === COMB_ADJACENT || link.comb === COMB_GENERAL) return true;
+        if (compoundReadsChildList(link)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** True once a runtime sheet's rules read the child list (see runtimeChildListWritten). */
+export function runtimeChildListRules(): boolean {
+  return runtimeChildListWritten;
+}
+
+/** Forgets the rules a page wrote, as the next page starts with its own sheets. */
+export function resetRuntimeChildListRules(): void {
+  runtimeChildListWritten = false;
 }
 
 /** True once a script has written any style rule: its selectors aren't in the compiled tables. */
@@ -224,6 +279,7 @@ export function runtimeStyleQueryRules(): boolean {
 function noteRuntimeRules(rules: readonly SheetRule[]): void {
   if (rules.length > 0) runtimeRulesExistFlag = true;
   if (rulesReachBeyond(rules)) runtimeRulesWritten = true;
+  if (rulesSeeChildList(rules)) runtimeChildListWritten = true;
   for (const rule of rules) {
     if (rule.container !== "") {
       runtimeContainerRulesFlag = true;
@@ -377,6 +433,7 @@ export class CSSRuleDeclaration {
     } else {
       return;
     }
+    noteRuntimeRules([rule]);
     makeLive(sheet);
     noteSheetStates();
     invalidateStyle();
@@ -1042,6 +1099,7 @@ export class CSSStyleSheet {
       }
       runtimeRulesExistFlag = true;
       if (rulesReachBeyond([rule0])) runtimeRulesWritten = true;
+      if (rulesSeeChildList([rule0])) runtimeChildListWritten = true;
       this.styleRules.splice(si, 0, rule0);
       const facade = new CSSRule(rule0.cssText, rule0.selectorText);
       facade.rule = rule0;
@@ -1181,6 +1239,7 @@ export class CSSStyleSheet {
     }
     if (flat.length > 0) runtimeRulesExistFlag = true;
     if (rulesReachBeyond(flat)) runtimeRulesWritten = true;
+    if (rulesSeeChildList(flat)) runtimeChildListWritten = true;
     this.styleRules = flat;
     invalidateStyle();
   }

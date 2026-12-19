@@ -9,7 +9,7 @@ import {
 } from "../shared/css/counter-styles.ts";
 import type { CounterStyleSpec, StyleLookup } from "../shared/css/counter-styles.ts";
 import { firstLetterLength } from "../shared/css/first-letter.ts";
-import { contentText } from "../shared/css/content.ts";
+import { CONTENT_SEP, contentText } from "../shared/css/content.ts";
 import type { CounterLookup } from "../shared/css/content.ts";
 import { COMB_ADJACENT, COMB_CHILD, COMB_DESCENDANT, COMB_GENERAL, genericFamily } from "../shared/css/types.ts";
 import type { ChainLink, Compound, ContentContext, Decl, Selector } from "../shared/css/types.ts";
@@ -34,7 +34,7 @@ import { hostBackingScale, hostFontAscentDevice, hostFontDescentDevice, hostFont
 import { mediaMatches } from "./media.ts";
 import { containerMatches } from "./container.ts";
 import { hintDecls } from "./hints.ts";
-import { ADOPTED, getSheetFonts, refreshSheet, runtimeContainerRules, runtimeRulesExist, runtimeRulesReachBeyond, runtimeStyleQueryRules, setCompiledSheetMediaSink, setCompiledSheetOffSink, setCounterStyleSink, setSheetContent, sheetLayerRank, sheetLayerTotal } from "./sheets.ts";
+import { ADOPTED, getSheetFonts, refreshSheet, runtimeChildListRules, runtimeContainerRules, runtimeRulesExist, runtimeRulesReachBeyond, runtimeStyleQueryRules, setCompiledSheetMediaSink, setCompiledSheetOffSink, setCounterStyleSink, setSheetContent, sheetLayerRank, sheetLayerTotal } from "./sheets.ts";
 import type { CSSStyleSheet, SheetRule } from "./sheets.ts";
 import { registrationCount, registeredProperty, registrations } from "./registered.ts";
 import { viewport } from "./viewport.ts";
@@ -1752,17 +1752,41 @@ function resetMediaPass(): void {
 /** -1 until asked, then 1 when a subtree a script appends can be styled on its own. */
 let insertStylesAlone = -1;
 
+/** -1 until asked, then 1 when a compiled `content` reads a counter. */
+let contentCounter = -1;
+
 /**
- * True when appending an element to the end of a parent cannot change any other element's style,
- * so only the new subtree has to be styled: no rule depends on what has an element as a
- * descendant (`:has()`), on counters (a new reset changes what follows it), or on the marker boxes
- * the style pass makes beside a scroll container. Positions counted from either end are fine:
- * adding at the end leaves every earlier box where it was.
+ * True when a rule's generated text reads a counter: `content: counter(name)` or `counters(...)`
+ * draws a number that counts the elements before it, so a box that arrives or leaves moves it.
+ * A list's own `list-item` counter is one of these, whatever the rule's selector says.
+ */
+function contentReadsCounter(): boolean {
+  if (contentCounter >= 0) return contentCounter === 1;
+  let found = false;
+  for (let i = 0; !found && i < tables.contentItems.length; i++) {
+    for (const item of tables.contentItems[i].split(CONTENT_SEP)) {
+      const kind = item.charAt(0);
+      if (kind === "c" || kind === "s") { found = true; break; }
+    }
+  }
+  contentCounter = found ? 1 : 0;
+  return found;
+}
+
+/**
+ * True when a box a script appends or removes cannot change any other element's style: no rule
+ * depends on what an element has as a descendant (`:has()`, in a rule or inside a `:not()`), on
+ * counters (a new reset changes what follows it), on `:empty` (the parent starts or stops being
+ * empty), on the element's own text (`::first-letter`, `::first-line`), or on the marker boxes the
+ * style pass makes beside a scroll container. Position counts are the caller's question: an append
+ * leaves every earlier box's count from the start where it was, a removal in the middle does not
+ * (see positionalRulesExist).
  */
 export function appendedSubtreeStylesAlone(): boolean {
   if (insertStylesAlone >= 0) return insertStylesAlone === 1;
   let ok = true;
   if (tables.counterItems.length > 0) ok = false;
+  if (contentReadsCounter()) ok = false;
   for (let r = 0; ok && r < tables.ruleHas.length; r++) if (tables.ruleHas[r].length > 0) ok = false;
   for (let r = 0; ok && r < tables.chainHas.length; r++) {
     for (const l of tables.chainHas[r]) if (l.length > 0) ok = false;
@@ -1771,9 +1795,118 @@ export function appendedSubtreeStylesAlone(): boolean {
   for (let r = 0; ok && r < tables.rulePseudo.length; r++) {
     const p = tables.rulePseudo[r];
     if (p === P.PE_SCROLL_MARKER || p === P.PE_SCROLL_MARKER_GROUP || p === P.PE_TARGET_TEXT) ok = false;
+    // A drop cap is computed from the element's own first letter, which a change to its children
+    // can move.
+    if (p === P.PE_FIRST_LETTER || p === P.PE_FIRST_LINE) ok = false;
   }
   insertStylesAlone = ok ? 1 : 0;
   return ok;
+}
+
+/**
+ * True when an encoded `:not()` argument reads the child list: a position count (an `a`/`z`
+ * token, with its `f`/`g` filter tokens when it counts only the siblings a selector matches),
+ * `:empty` (`e`), `:has()` (`h`), or a complex selector (`n`), which can hold any of them.
+ * `endOnly` says the change leaves every count from the start where it was, so only the counts
+ * taken from the end can move.
+ */
+function notArgSeesChildList(enc: string, endOnly: boolean): boolean {
+  if (enc === "") return false;
+  for (const tok of notTokensOf(enc)) {
+    const kind = tok.charAt(0);
+    // A filter ("of S") reads the siblings the selector names, from either end of the list.
+    if (kind === "z" || kind === "g" || kind === "f") return true;
+    if (kind === "e" || kind === "h" || kind === "n") return true;
+    if (!endOnly && kind === "a") return true;
+  }
+  return false;
+}
+
+/** -1 until asked, then 1 when a rule reads a position counted from either end. */
+let positionalAnyEnd = -1;
+/** -1 until asked, then 1 when a rule reads a position counted from the start. */
+let positionalStart = -1;
+
+/**
+ * True when a rule reads where an element sits among its siblings, or what its siblings hold:
+ * `:nth-child`, `:first-child`, `:last-child`, `:only-child` and the -of-type forms, `:empty`,
+ * `:has()`, a `:not()` argument asking the same, `::first-letter`/`::first-line`, and the `of S`
+ * filters of a position count. `endOnly` asks the narrower question an append leaves open: every
+ * element before the new one keeps its count from the start, so only counts from the end move.
+ */
+function positionalRulesExist(endOnly: boolean): boolean {
+  if (endOnly && positionalAnyEnd >= 0) return positionalAnyEnd === 1;
+  if (!endOnly && positionalStart >= 0) return positionalStart === 1;
+  let found = nthOfRulesExist();
+  for (let r = 0; !found && r < tables.ruleNthEnd.length; r++) if (tables.ruleNthEnd[r].length > 0) found = true;
+  for (let r = 0; !found && r < tables.chainNthEnd.length; r++) {
+    for (const l of tables.chainNthEnd[r]) if (l.length > 0) found = true;
+  }
+  if (!endOnly) {
+    for (let r = 0; !found && r < tables.ruleNthStart.length; r++) if (tables.ruleNthStart[r].length > 0) found = true;
+    for (let r = 0; !found && r < tables.chainNthStart.length; r++) {
+      for (const l of tables.chainNthStart[r]) if (l.length > 0) found = true;
+    }
+  }
+  for (let r = 0; !found && r < tables.ruleEmpty.length; r++) if (tables.ruleEmpty[r]) found = true;
+  for (let r = 0; !found && r < tables.chainEmpty.length; r++) {
+    for (const e of tables.chainEmpty[r]) if (e) found = true;
+  }
+  for (let r = 0; !found && r < tables.ruleNots.length; r++) {
+    for (const enc of tables.ruleNots[r]) if (notArgSeesChildList(enc, endOnly)) found = true;
+  }
+  for (let r = 0; !found && r < tables.chainNots.length; r++) {
+    for (const nots of tables.chainNots[r]) for (const enc of nots) if (notArgSeesChildList(enc, endOnly)) found = true;
+  }
+  // A `:not()` argument that is a complex selector can hold any of the conditions above.
+  for (let r = 0; !found && r < tables.ruleNotSels.length; r++) if (tables.ruleNotSels[r].length > 0) found = true;
+  for (let r = 0; !found && r < tables.chainNotSels.length; r++) {
+    for (const list of tables.chainNotSels[r]) if (list.length > 0) found = true;
+  }
+  for (let r = 0; !found && r < tables.rulePseudo.length; r++) {
+    const p = tables.rulePseudo[r];
+    if (p === P.PE_FIRST_LETTER || p === P.PE_FIRST_LINE) found = true;
+  }
+  if (endOnly) positionalAnyEnd = found ? 1 : 0;
+  else positionalStart = found ? 1 : 0;
+  return found;
+}
+
+/** `NATIVE_CHILD_LIST_RESTYLE=0` keeps the page pass, for a comparison run or a page it misdraws. */
+const childListFastPathOn = process.env.NATIVE_CHILD_LIST_RESTYLE !== "0";
+
+/** -1 until asked, then 1 when one appended box can be styled on its own. */
+let appendAlone = -1;
+/** -1 until asked, then 1 when one inserted box can be styled on its own. */
+let childListAlone = -1;
+
+/**
+ * True when a script appending one element at the end of a parent only has to style that element's
+ * subtree: nothing on the page reads the end of a child list, `:has()`, `:empty`, a counter, or the
+ * text below the parent, and no rule a page wrote at runtime reads the child list. A page that
+ * fails this takes the restyle it took before, which is a pass over the page.
+ */
+export function appendStylesAlone(): boolean {
+  if (!childListFastPathOn) return false;
+  // A runtime sheet a script writes is not in the compiled tables the answer below reads, so the
+  // question is asked on every call even once the tables' answer is known.
+  if (runtimeChildListRules()) return false;
+  if (appendAlone < 0) appendAlone = appendedSubtreeStylesAlone() && !positionalRulesExist(true) ? 1 : 0;
+  return appendAlone === 1;
+}
+
+/**
+ * True when a script inserting or removing one element among a parent's children only has to style
+ * that one element's subtree: the same questions as an append, plus every neighbor rule, since
+ * moving one element moves the position of every sibling after it.
+ */
+export function childListStylesAlone(): boolean {
+  if (!childListFastPathOn) return false;
+  if (runtimeChildListRules()) return false;
+  if (childListAlone < 0) {
+    childListAlone = appendedSubtreeStylesAlone() && !siblingRulesExist() && !positionalRulesExist(false) ? 1 : 0;
+  }
+  return childListAlone === 1;
 }
 
 /** Forgets the answer, as a newly applied table set may carry different selectors. */
@@ -1784,6 +1917,11 @@ export function resetAppendedSubtreeCheck(): void {
   nthOf = -1;
   chainNthOf = -1;
   textSelectors = -1;
+  appendAlone = -1;
+  childListAlone = -1;
+  positionalAnyEnd = -1;
+  positionalStart = -1;
+  contentCounter = -1;
 }
 
 /** -1 until asked, then 1 when a change to one element stays inside its own subtree. */
@@ -1800,6 +1938,9 @@ export function subtreeRestyleReach(): number {
   if (subtreeAlone < 0) {
     let ok = true;
     if (tables.counterItems.length > 0) ok = false;
+    // A counter read in generated text counts from the scope it starts in: a restyle of one box
+    // would begin its count there, so the pass starts at the root that holds the scope.
+    if (contentReadsCounter()) ok = false;
     if (runtimeRulesReachBeyond()) ok = false;
     for (let r = 0; ok && r < tables.ruleHas.length; r++) if (tables.ruleHas[r].length > 0) ok = false;
     for (let r = 0; ok && r < tables.chainHas.length; r++) {
