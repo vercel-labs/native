@@ -7,7 +7,7 @@
 // Nothing here runs until a page opens a picker or walks a handle: an app that does neither takes
 // the path it took before the API existed.
 
-import { lstat, mkdir, open, readFile, readdir, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, type Stats } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
@@ -107,6 +107,18 @@ export class FileSystemHandle {
   }
 }
 
+/** Reads the whole of an open file: `size` bytes, or the bytes it holds when it was cut short. */
+function readAll(fd: number, size: number): Uint8Array {
+  const out = new Uint8Array(size);
+  let at = 0;
+  while (at < size) {
+    const n = readSync(fd, out, at, size - at, at);
+    if (n <= 0) break;
+    at += n;
+  }
+  return at === size ? out : out.subarray(0, at);
+}
+
 /** The bytes of a file whose identity was checked at getFile, re-checked on every read: a path
  *  swapped for a link, FIFO or a different file since then is a NotReadableError. */
 function readValidatedFile(path: string, dev: number, ino: number): Uint8Array {
@@ -117,21 +129,36 @@ function readValidatedFile(path: string, dev: number, ino: number): Uint8Array {
       if (!info.isFile() || info.dev !== dev || info.ino !== ino) {
         throw new Error("NotReadableError: The file changed after it was opened.");
       }
-      const size = info.size < 0 ? 0 : info.size;
-      const out = new Uint8Array(size);
-      let at = 0;
-      while (at < size) {
-        const n = readSync(fd, out, at, size - at, at);
-        if (n <= 0) break;
-        at += n;
-      }
-      return at === size ? out : out.subarray(0, at);
+      return readAll(fd, info.size < 0 ? 0 : info.size);
     } finally {
       closeSync(fd);
     }
   } catch (error) {
     if (error instanceof Error && error.message.indexOf("NotReadableError") >= 0) throw error;
     throw new Error("NotReadableError: The file changed after it was opened.");
+  }
+}
+
+/** The bytes a writer keeps from the file it writes: none for a file that does not exist yet, and
+ *  an error for one that is there but cannot be read as a regular file, so a stream never starts
+ *  from nothing and saves that over contents it was asked to keep. */
+function readKeptBytes(path: string): Uint8Array {
+  let fd = -1;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | fsConstants.O_NOFOLLOW);
+    const info = fstatSync(fd);
+    if (!info.isFile()) {
+      throw new Error("TypeMismatchError: Failed to execute 'createWritable' on 'FileSystemFileHandle': The entry is not a regular file.");
+    }
+    return readAll(fd, info.size < 0 ? 0 : info.size);
+  } catch (error) {
+    if (error instanceof Error && error.message.indexOf("TypeMismatchError") >= 0) throw error;
+    // Only a file that is not there yet has no contents to keep; anything else that stopped the
+    // read fails here rather than at close, where it would replace the file with a partial one.
+    if (error !== null && error !== undefined && String((error as any).code) === "ENOENT") return new Uint8Array(0);
+    throw namedError(error, "NotReadableError", "Failed to execute 'createWritable' on 'FileSystemFileHandle': The file could not be read.");
+  } finally {
+    if (fd >= 0) { try { closeSync(fd); } catch {} }
   }
 }
 
@@ -187,15 +214,8 @@ export class FileSystemFileHandle extends FileSystemHandle {
 
   /** A stream that writes the file, from nothing or from its current bytes. */
   async createWritable(options?: any): Promise<FileSystemWritableFileStream> {
-    let data = new Uint8Array(0);
-    if (options !== null && options !== undefined && options.keepExistingData === true) {
-      try {
-        data = new Uint8Array(await readFile(this.path));
-      } catch {
-        data = new Uint8Array(0);
-      }
-    }
-    return new FileSystemWritableFileStream(this.path, data);
+    const keep = options !== null && options !== undefined && options.keepExistingData === true;
+    return new FileSystemWritableFileStream(this.path, keep ? readKeptBytes(this.path) : new Uint8Array(0));
   }
 }
 

@@ -28,6 +28,7 @@ button { position: absolute; left: 10px; width: 100px; height: 24px; }
 #blob { top: 112px; } #pending { top: 112px; left: 220px; }
 #special { top: 180px; } #mode { top: 214px; } #swap { top: 248px; }
 #order { top: 180px; left: 220px; } #fail { top: 214px; left: 220px; }
+#keep { top: 248px; left: 220px; }
 #drop { position: absolute; left: 10px; top: 130px; width: 200px; height: 60px; background: #eeeeee; }
 </style></head><body>
 <button id="open">open</button>
@@ -40,6 +41,7 @@ button { position: absolute; left: 10px; width: 100px; height: 24px; }
 <button id="swap">swap</button>
 <button id="order">order</button>
 <button id="fail">fail</button>
+<button id="keep">keep</button>
 <div id="drop">drop here</div>
 <script src="app.ts"></script>
 </body></html>`;
@@ -139,6 +141,15 @@ document.getElementById("mode")!.addEventListener("click", () => {
   showSaveFilePicker({ suggestedName: "mode.txt" }).then((handle: any) => {
     return handle.createWritable().then((w: any) => w.write("mode bytes").then(() => w.close()));
   }).then(() => log("mode wrote")).catch((e: any) => fail("mode err", e));
+});
+
+document.getElementById("keep")!.addEventListener("click", () => {
+  showSaveFilePicker({ suggestedName: "keep.txt" }).then((handle: any) => {
+    log("keep handle " + handle.kind + " " + handle.name);
+    return handle.createWritable({ keepExistingData: true }).then((w: any) => {
+      return w.seek(6).then(() => w.write("EDITED")).then(() => w.close());
+    });
+  }).then(() => log("keep wrote")).catch((e: any) => fail("keep err", e));
 });
 
 document.getElementById("dir")!.addEventListener("click", () => {
@@ -290,6 +301,26 @@ const modeRun = body(run("click #mode | wait 300", { NATIVE_PICKER_FILES: modeOu
 for (const line of modeRun) console.log(`     got ${line}`);
 check("close keeps a 0600 file's mode", existsSync(modeOut) && (statSync(modeOut).mode & 0o777) === 0o600,
   existsSync(modeOut) ? (statSync(modeOut).mode & 0o777).toString(8) : "no file");
+
+// A writer that keeps the file's data starts from its bytes; one that cannot read the entry it
+// writes fails there, instead of starting from nothing and saving that over the contents it was
+// asked to keep.
+const keepOut = join(fixtures, "keep.txt");
+writeFileSync(keepOut, "old contents");
+const keepRun = body(run("click #keep | wait 300", { NATIVE_PICKER_FILES: keepOut }));
+for (const line of keepRun) console.log(`     got ${line}`);
+check("keepExistingData writes over the bytes it keeps",
+  existsSync(keepOut) && readFileSync(keepOut, "utf8") === "old coEDITED",
+  existsSync(keepOut) ? JSON.stringify(readFileSync(keepOut, "utf8")) : "no file");
+
+const keepPipe = join(fixtures, "keep-pipe");
+if (spawnSync("mkfifo", [keepPipe]).status === 0) {
+  const pipeRun = body(run("click #keep | wait 300", { NATIVE_PICKER_FILES: keepPipe }));
+  for (const line of pipeRun) console.log(`     got ${line}`);
+  check("a writer that cannot read the entry fails",
+    pipeRun.join("\n").indexOf("keep err TypeMismatchError") >= 0, pipeRun.join("\n"));
+  check("and the entry it could not read is still there", statSync(keepPipe).isFIFO());
+}
 
 const victim = join(fixtures, "writable-victim.txt");
 writeFileSync(victim, "keep");
