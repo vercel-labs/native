@@ -1561,11 +1561,11 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
   const decls = text === null ? null : compiledText(prop, text);
   if (decls === null) {
     // `all` applies its keyword to every property, at the place the declaration has in the
-    // cascade. `direction` is the one property it leaves alone.
+    // cascade. `direction` and `unicode-bidi` are the properties it leaves alone (CSS Cascade 4).
     if (prop === "all") {
       if (keyword === "") return;
       for (const name of P.PROPERTY_NAMES) {
-        if (name === "direction") continue;
+        if (name === "direction" || name === "unicode-bidi") continue;
         applyText(el, name, keyword, parent, important, author);
       }
       return;
@@ -3290,6 +3290,11 @@ const inheritedFastPathOn = process.env.NATIVE_INHERITED_ONLY !== "0";
  *  own cascade what it was, so only the box is styled again. */
 let paintOnlyCache: Uint8Array | null = null;
 
+/** Whether a change to this property only changes what the box paints: layout never reads it. */
+export function paintOnlyProp(p: number): boolean {
+  return paintOnlyTable()[p] === 1;
+}
+
 function paintOnlyTable(): Uint8Array {
   if (paintOnlyCache !== null) return paintOnlyCache;
   const paint = new Uint8Array(P.PROP_COUNT);
@@ -3298,8 +3303,11 @@ function paintOnlyTable(): Uint8Array {
     if (n === "color" || n === "fill" || n === "stroke" || n === "fill-opacity" ||
       n === "stroke-opacity" || n === "opacity" || n.endsWith("-color") ||
       n.startsWith("background") || n === "box-shadow" || n === "text-shadow" ||
-      n === "filter" || n === "backdrop-filter" || n === "mix-blend-mode" || n === "isolation" ||
-      n.startsWith("mask") || n.startsWith("clip-path") || n.startsWith("outline") ||
+      // A filter, a clip-path or a mask makes the box a containing block for its fixed and
+      // absolute descendants (Filter Effects 2, CSS Masking), so none of them is a painted value
+      // a restyle can leave layout alone for.
+      n === "mix-blend-mode" || n === "isolation" ||
+      n.startsWith("outline") ||
       n.startsWith("text-decoration") || n.startsWith("text-emphasis") ||
       n === "cursor" || n === "pointer-events" || n === "user-select" ||
       // A transform reaches a descendant's corners through layout and not through its style: the
