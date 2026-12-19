@@ -21,6 +21,13 @@ export const dirty = { style: true, layout: true, paint: true, composite: false 
 export const textVersion = { n: 0 };
 
 /**
+ * Scroll containers that held a box the last full paint skipped because its ink missed the clip.
+ * Their recorded content is incomplete, so a scroll of one of them paints the page again instead
+ * of moving a layer the display list only partly holds (see scrollInstant).
+ */
+export const culledScrollers: Set<Node> = new Set();
+
+/**
  * The pseudo-class state bits the app's rules ask about: the compiled tables' rule and ancestor
  * states, and every form state a runtime sheet may name. A script that changes a control's state
  * reads it to know whether a restyle is due. There is no per-element record of who cares, since
@@ -423,10 +430,11 @@ export function markPaintDirty(node: Node, fresh: boolean = false): void {
   // and asks for the page-wide answer below.
   stampDirty(node);
   if (paintDamage.full) return;
-  if (!node.isConnected) {
-    markFullPaint("dirty-disconnected");
-    return;
-  }
+  // A node the document doesn't hold has no painted span, so a change to it paints nothing. It
+  // is painted when it is put in the document: the layout pass that follows records its box. This
+  // is the scratch-canvas path — an app samples a picture into a canvas made with createElement
+  // every frame, and its draws must not paint the page.
+  if (!node.isConnected) return;
   if (paintDamage.nodes.length < 256) {
     paintDamage.nodes.push(node);
     // A box that arrived this frame has no old pixels; its bounds before layout would resolve to
