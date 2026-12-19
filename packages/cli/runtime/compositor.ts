@@ -152,6 +152,11 @@ class ScrollRecord {
   content: number = -1;
   /** Whether the list holding the content transform is the whole page, which a frame can present. */
   full: boolean = false;
+  /** Whether the paint culled content inside the scrollport, or painted something there that a
+   *  scroll of it cannot carry: the miss trace names which, or the damaged list the paint held
+   *  instead, as the reason a scroll had to paint the page again. */
+  culled: boolean = false;
+  unsafe: boolean = false;
   barV: number = -1;
   barH: number = -1;
   /** Transforms around inline content held back for floats: they reapply the scroll the content
@@ -201,12 +206,17 @@ const barStates = new Map<Node, number>();
  *  a complete list again. */
 const culledScrollers = new Set<Node>();
 
+/** The scroll containers the paint placed something against the viewport inside, or painted a box
+ *  a scroll of them cannot move before they registered: their list can answer for no scroll. */
+const unsafeScrollers = new Set<Node>();
+
 /** Forgets the commands a full paint is about to replace. */
 export function clearRecorded(): void {
   recorded.clear();
   scrollRecords.clear();
   barStates.clear();
   culledScrollers.clear();
+  unsafeScrollers.clear();
 }
 
 /** The paint pass drew this element's scrollbars, left them out, or has none to draw. */
@@ -238,7 +248,9 @@ function scrollRecordFor(el: Node): ScrollRecord {
 export function noteScroll(el: Node, index: number, full: boolean): void {
   const r = scrollRecordFor(el);
   r.content = index;
-  r.full = full && !culledScrollers.has(el);
+  r.culled = culledScrollers.has(el);
+  r.unsafe = unsafeScrollers.has(el);
+  r.full = full && !r.culled && !r.unsafe;
 }
 
 /**
@@ -251,6 +263,24 @@ export function noteScrollCulled(el: Node): void {
   const r = scrollRecords.get(el);
   if (r !== undefined && r.content >= 0) {
     culledScrollers.add(el);
+    r.culled = true;
+    r.full = false;
+  }
+}
+
+/**
+ * The paint placed something inside `el` that a scroll of it cannot carry: a box held against the
+ * viewport instead of the content, or a clip that would stay where the paint left it. A scroll
+ * edits the recorded transforms and moves the pixels already recorded, so it can only answer for a
+ * list whose every command moves with the content; from here a scroll of this container paints the
+ * scrollport instead of compositing it. Marked whether or not the container has registered its
+ * content yet, since a box can be painted before the container it sits in.
+ */
+export function noteScrollUnsafe(el: Node): void {
+  unsafeScrollers.add(el);
+  const r = scrollRecords.get(el);
+  if (r !== undefined && r.content >= 0) {
+    r.unsafe = true;
     r.full = false;
   }
 }
@@ -375,7 +405,22 @@ export function setScrollBarVisible(el: Node, visible: boolean): boolean {
 export function updateScroll(el: Node, x: number, y: number, viewW: number, viewH: number,
                             totalW: number, totalH: number): boolean {
   const r = scrollRecords.get(el);
-  if (r === undefined || r.content < 0 || !r.full) return false;
+  if (r === undefined || r.content < 0) return scrollMiss("no-record");
+  if (!r.full) {
+    return scrollMiss(r.culled ? "not-full:culled" : r.unsafe ? "not-full:unsafe" : "not-full:partial");
+  }
+  if (!moveScrollTransforms(r, x, y, viewW, viewH, totalW, totalH)) return scrollMiss("host");
+  // The scroll moves content inside the scrollport: that box is what the host has to present.
+  const p = absolutePosition(el);
+  compositeDamage.rects.push([p[0], p[1], el.w, el.h]);
+  dirty.composite = true;
+  return true;
+}
+
+/** Edits every command the scroll moves to its new offsets. Answers false when one of them is not
+ *  in the list any more, and the frame has to be painted. */
+function moveScrollTransforms(r: ScrollRecord, x: number, y: number, viewW: number, viewH: number,
+    totalW: number, totalH: number): boolean {
   if (hostUpdateTransform(r.content, 1, 0, 0, 1, -x, -y) === 0) return false;
   for (let i = 0; i < r.textCmds.length; i++) {
     if (hostUpdateTransform(r.textCmds[i], 1, 0, 0, 1, -x, -y) === 0) return false;
@@ -393,11 +438,25 @@ export function updateScroll(el: Node, x: number, y: number, viewW: number, view
     hostUpdateTransform(r.barV, 1, 0, 0, 1, 0, thumbShift(viewH, totalH, y)) === 0) return false;
   if (r.barH >= 0 &&
     hostUpdateTransform(r.barH, 1, 0, 0, 1, thumbShift(viewW, totalW, x), 0) === 0) return false;
-  // The scroll moves content inside the scrollport: that box is what the host has to present.
-  const p = absolutePosition(el);
-  compositeDamage.rects.push([p[0], p[1], el.w, el.h]);
-  dirty.composite = true;
   return true;
+}
+
+/** NATIVE_DAMAGE_STATS names why a scroll could not be composited, as it names the frame's own
+ *  figures; unset or "0" keeps the trace off, as it keeps those off. */
+let missTrace = -1;
+function traceMisses(): boolean {
+  if (missTrace < 0) {
+    const env = process.env.NATIVE_DAMAGE_STATS;
+    missTrace = env !== undefined && env !== "0" ? 1 : 0;
+  }
+  return missTrace === 1;
+}
+
+/** A scroll the recorded list can't answer for, on a line of its own so it never disturbs the
+ *  frame's own stats lines. The reason is the first thing that stopped it. */
+function scrollMiss(reason: string): boolean {
+  if (traceMisses()) console.error(`native: scroll miss reason=${reason}`);
+  return false;
 }
 
 /**
