@@ -433,6 +433,7 @@ export class CSSRuleDeclaration {
     } else {
       return;
     }
+    noteRuntimeRules([rule]);
     makeLive(sheet);
     noteSheetStates();
     invalidateStyle();

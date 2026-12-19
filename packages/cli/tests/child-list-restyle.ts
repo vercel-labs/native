@@ -741,11 +741,40 @@ function tick(): void {
 requestAnimationFrame(tick);
 `;
 
+// A plain runtime rule edited via CSSRule.style to use counters before a row is removed.
+const EDIT_COUNTER_SCRIPT = `
+const list = document.getElementById("list")!;
+const style = document.createElement("style");
+style.textContent = "#list > div { color: #111111; } #list > div::before { color: #111111; }";
+document.head.appendChild(style);
+let at = 0;
+const steps: (() => void)[] = [
+  () => {
+    const sheet = document.styleSheets[document.styleSheets.length - 1];
+    (sheet.cssRules[0] as CSSRule).style.setProperty("counter-increment", "k");
+    (sheet.cssRules[1] as CSSRule).style.setProperty("content", "counter(k)");
+  },
+  () => {
+    const first = list.firstElementChild;
+    if (first !== null) list.removeChild(first);
+  },
+];
+function tick(): void {
+  if (at < steps.length) {
+    console.log("step " + at);
+    steps[at++]();
+  }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+`;
+
 const counterSteps = "frame 100 | frame 200 | frame 300";
 
 for (const [name, page, script, step] of [
   ["counter-css", COUNTER_CSS_PAGE, COUNTER_SCRIPT, 0],
   ["counter-rt", COUNTER_RT_PAGE, RT_COUNTER_SCRIPT, 1],
+  ["counter-edit", COUNTER_RT_PAGE, EDIT_COUNTER_SCRIPT, 1],
 ] as [string, string, string, number][]) {
   build(name, page, script);
   const shot = join(dir, `${name}.png`);
