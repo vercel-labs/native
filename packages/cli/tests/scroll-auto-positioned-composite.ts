@@ -3,7 +3,9 @@
 // rows the new offset exposes, and the picture has to be the one a full paint draws at that offset.
 // That holds only while every command in the pane's list moves with its content: a sticky bar, a
 // layer held against the viewport, a clip inside the pane or a box painted before the pane's list
-// existed all stay where the paint left them, so the pane paints the scrollport instead.
+// existed all stay where the paint left them, so the pane paints the scrollport instead. A box
+// painted before the list existed and below the pane's first screen is culled before any of that
+// runs, and the pane has to hear about it all the same: what was skipped is what the list misses.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -21,8 +23,9 @@ function ok(name: string, cond: boolean, detail = ""): void {
 const ROW_H = 60;
 const ROWS = 30;
 const PANE_H = 400;
-const VIEW_W = 1160;
+const VIEW_W = 1400;
 const THUMB = [203, 213, 225]; // #cbd5e1
+const NEGZ = [124, 58, 237]; // #7c3aed
 const dir = mkdtempSync(join(tmpdir(), "native-scroll-auto-positioned-"));
 
 /** A pane, where it sits, and where a scroll of it stops. */
@@ -32,6 +35,7 @@ const PANES: Array<[string, number, number]> = [
   ["C", 470, 1160],
   ["D", 700, 200],
   ["E", 930, 40],
+  ["F", 1160, 500],
 ];
 
 const paneRules = PANES.map(([id, left]) =>
@@ -58,6 +62,10 @@ ${paneRules}
            display: flex; align-items: center; padding: 0 10px; font-weight: 600; }
 /* A box the context paints before the pane's list exists: the negative z-index pass runs first. */
 #negz { z-index: -1; position: absolute; left: 0; top: 100px; width: 220px; height: 40px; background: #7c3aed; }
+/* The same box, below the pane's first screen: the paint culls it before the pane's list exists. */
+#paneF { background: none; }
+#paneF .row { background: none; }
+#negzF { z-index: -1; position: absolute; left: 0; top: 620px; width: 220px; height: 60px; background: #7c3aed; }
 .thumb { flex: 0 0 auto; width: 24px; height: 24px; border-radius: 6px; background: #cbd5e1; }
 .line { margin-left: 8px; font-weight: 600; white-space: nowrap; }
 .btns { position: fixed; right: 4px; top: 4px; z-index: 99; font: 10px monospace; }
@@ -71,6 +79,7 @@ ${paneRules}
 <div id="paneC"><div class="col" id="colC"></div></div>
 <div id="paneD"><div id="clipcol"></div></div>
 <div id="paneE"></div>
+<div id="paneF"><div class="col" id="colF"></div></div>
 <div id="flash"></div>
 <div class="btns" id="btns"></div>
 <script type="module" src="app.ts"></script>
@@ -82,6 +91,7 @@ writeFileSync(join(dir, "app.ts"), `const panes: Record<string, HTMLElement> = {
   C: document.getElementById("paneC")!,
   D: document.getElementById("paneD")!,
   E: document.getElementById("paneE")!,
+  F: document.getElementById("paneF")!,
 };
 function rowsInto(col: HTMLElement, withStick: boolean, withLine: boolean): void {
   for (let i = 0; i < ${ROWS}; i++) {
@@ -129,8 +139,24 @@ for (let i = 0; i < ${ROWS}; i++) {
 const negz = document.createElement("div");
 negz.id = "negz";
 paneE.appendChild(negz);
+// The pane whose negative z-index box sits below its first screen: the paint culls the box before
+// the pane records the list the scroll would composite.
+const colF = document.getElementById("colF")!;
+for (let i = 0; i < ${ROWS}; i++) {
+  const row = document.createElement("div");
+  row.className = "row";
+  row.style.top = String(i * ${ROW_H}) + "px";
+  const line = document.createElement("div");
+  line.className = "line";
+  line.textContent = "Row " + String(i + 1);
+  row.appendChild(line);
+  colF.appendChild(row);
+}
+const negzF = document.createElement("div");
+negzF.id = "negzF";
+colF.appendChild(negzF);
 const stops: Record<string, number> = { ${PANES.map(([id, , offset]) => `${id}: ${offset}`).join(", ")} };
-for (const id of ["A", "B", "C", "D", "E"]) {
+for (const id of ["A", "B", "C", "D", "E", "F"]) {
   const btn = document.createElement("div");
   btn.id = id.toLowerCase();
   btn.textContent = id.toLowerCase();
@@ -262,6 +288,13 @@ for (const [id, left, offset] of PANES) {
     // The gradient runs red to yellow across the window, so a row shows a colour no plain row has.
     const warm = countIn(img, scale, left + 150, left + 210, 20 + 26, 20 + 54, (r, g, b) => r > 200 && b < 140);
     ok("C: the fixed layer paints over the row", warm > 1000, `${warm} warm pixels`);
+  }
+  if (id === "F") {
+    // The box the paint culled is below the pane's first screen. A composited scroll moves the pixels
+    // the list holds and nothing else, so the box has to be on screen once the offset reaches it.
+    const purple = countIn(img, scale, left + 150, left + 210, 20 + 125, 20 + 195, (r, g, b) =>
+      Math.abs(r - NEGZ[0]) <= 12 && Math.abs(g - NEGZ[1]) <= 12 && Math.abs(b - NEGZ[2]) <= 12);
+    ok("F: the offscreen negative-z box shows at the new offset", purple > 500, `${purple} purple pixels`);
   }
 }
 

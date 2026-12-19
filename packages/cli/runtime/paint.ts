@@ -3764,6 +3764,26 @@ function pushOutsideScrollTransforms(el: Node): Element[] {
   return pushed;
 }
 
+/**
+ * The paint culled a positioned box a scroll of a container around it could otherwise reveal, and
+ * that container has not recorded its content yet: the negative z-index pass paints before the
+ * container's in-flow content, so the guard in `pushOutsideScrollTransforms` never sees this box
+ * and `noteCulled` finds no list to mark. The box holds no pixels in the list that container is
+ * about to record, so the container is marked here and keeps the mark when it registers
+ * (compositor.ts, noteScrollUnsafe): a scroll of it paints the scrollport instead of moving a list
+ * the box is missing from.
+ */
+function noteCulledOutsideScrollers(el: Node): void {
+  for (let p: Node | null = el.parentElement; p !== null; p = p.parentElement) {
+    if (p instanceof Element && wrappedScrollers.indexOf(p) < 0 && scrolledContent.indexOf(p) < 0 &&
+      !scrollContentPainted(p) && scrollComposites(p) &&
+      (p === document.documentElement || scrollsContent(p))) {
+      noteScrollUnsafe(p);
+    }
+    if (p instanceof Element && paintsItsOwnLayer(p)) break;
+  }
+}
+
 /** Whether a scroll step of `el` moves the recorded list instead of painting the scrollport again:
  *  the last paint left nothing on screen that the step itself has to draw. `overflow: scroll`
  *  keeps its bar drawn, and a faded `overflow: auto` bar is recorded transparent, so the step puts
@@ -3824,6 +3844,7 @@ function paintPositioned(el: Node, parentOpacity: number): void {
   // when the clip misses that rectangle, as the in-flow walk skips its children.
   if (cullingOn() && !moving && subtreeFitsBox(el) && !screenInClip(p[0], p[1], el.w, el.h)) {
     noteCulled(el);
+    if (position !== P.POS_FIXED) noteCulledOutsideScrollers(el);
     return;
   }
   const clipHolders: Element[] = [];
