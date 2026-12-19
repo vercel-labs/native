@@ -1,5 +1,6 @@
 import { svgDetach } from "./svg-detach.ts";
 import { autoLayerDetach } from "./auto-layer-detach.ts";
+import { ownDetach } from "./own-detach.ts";
 import { textRunDependence } from "./text-runs.ts";
 // The DOM subset native supports. Anything not declared here is a type error at build time,
 // which is how unsupported DOM APIs get reported.
@@ -35,7 +36,7 @@ import type { Decl, Selector } from "../shared/css/types.ts";
 import type { CanvasRenderingContext2D, ImageData } from "./canvas.ts";
 import type { WebGL2RenderingContext, WebGLContextAttributes } from "./webgl.ts";
 import { canvasFeatures, webglFeatures } from "./features.ts";
-import { StyleDeclaration, getComputedStyle, styleView } from "./cssom.ts";
+import { StyleDeclaration, styleView } from "./cssom.ts";
 import type { CSSStyleDeclaration } from "./cssom.ts";
 import { hostFileRead, hostSetTitle, hostVideoCanPlay, hostWindowFullscreen, hostWindowFullscreenState } from "./host.ts";
 import { queryEditCommandState, runEditCommand, supportsEditCommand } from "./editing.ts";
@@ -57,8 +58,7 @@ import { pointHitsHook } from "./point-hook.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { cancelSmoothScrollHook, smoothScrollHook } from "./smooth-hook.ts";
 import { snapScrollPositionHook } from "./snap-hook.ts";
-import { svgComputedTextLengthHook, svgNumberOfCharsHook } from "./svg-text-length-hook.ts";
-import { Animation, KeyframeEffect, KeyframeRun, cancelTransitionOnDetach, elementAnimations, startScriptRun } from "./animation.ts";
+import { Animation, DocumentTimeline, KeyframeEffect, KeyframeRun, cancelTransitionOnDetach, documentTimeline, elementAnimations, startScriptRun } from "./animation.ts";
 export { KeyframeEffect };
 export type { ComputedEffectTiming, EffectTiming, KeyframeAnimationOptions } from "./animation.ts";
 import type { KeyframeAnimationOptions } from "./animation.ts";
@@ -111,7 +111,7 @@ export interface GetAnimationsOptions {
 }
 
 // The objects getAnimations() reports, re-exported so user code finds them with the DOM.
-export type { Animation } from "./animation.ts";
+export type { Animation, DocumentTimeline } from "./animation.ts";
 
 /**
  * Every event native dispatches, and the base of the specific kinds below. The constructor takes
@@ -3454,6 +3454,8 @@ export class Node extends EventTarget {
     if (wasConnected && CUSTOM_DEFS > 0) disconnectedSubtree(child);
     if (wasConnected && svgDetach.fn !== null) svgDetach.fn(child);
     if (wasConnected && autoLayerDetach.fn !== null) autoLayerDetach.fn(child);
+    // The painter's record of where each box painted goes with the boxes that leave the page.
+    if (wasConnected && ownDetach.fn !== null) ownDetach.fn(child);
     // A transition doesn't survive the element leaving the document: it is canceled there.
     if (wasConnected) cancelTransitionOnDetach(child);
     noteStructureChange(this);
@@ -3558,6 +3560,7 @@ export class Node extends EventTarget {
     if (wasConnected && CUSTOM_DEFS > 0) for (const c of removed) disconnectedSubtree(c);
     if (wasConnected && svgDetach.fn !== null) for (const c of removed) svgDetach.fn(c);
     if (wasConnected && autoLayerDetach.fn !== null) for (const c of removed) autoLayerDetach.fn(c);
+    if (wasConnected && ownDetach.fn !== null) for (const c of removed) ownDetach.fn(c);
     // One childList record carries both sides: replace all is a single mutation, as a browser
     // reports it (removedChildren and addedChildren together), so inserting the new nodes one by
     // one through appendChild would report one record per node instead.
@@ -4803,12 +4806,6 @@ function makeFocusGroupList(el: Element): FocusGroupTokenList {
   return list;
 }
 
-/** The namespace an SVG element carries. */
-const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
-
-
-
-
 /** Whether a box is rendered: nothing above it, or on it, says display: none or hides its
  *  contents with content-visibility. A picker can't open for a field the page doesn't draw. */
 function isBeingRendered(el: Element): boolean {
@@ -4870,26 +4867,6 @@ export class Element extends Node {
     if (this.localName !== "path") return new DOMPoint(0, 0);
     const p = pathPointAtLength(this.getAttribute("d") ?? "", Number(distance));
     return new DOMPoint(p.x, p.y);
-  }
-
-  /** The advance width of an SVG <text>'s content in user units, as Chrome's
-   *  `getComputedTextLength()` reports it; another element answers 0. */
-  getComputedTextLength(): number {
-    if (this.namespaceURI !== SVG_NAMESPACE) return 0;
-    // The measurement lays the text out from the computed font, so the style pass has to have run
-    // even when the page asks before its first paint.
-    getComputedStyle(this);
-    return svgComputedTextLengthHook === null ? 0 : svgComputedTextLengthHook(this);
-  }
-
-  /** How many characters an SVG <text>'s content holds, as Chrome's `getNumberOfChars()`
-   *  reports it; another element answers 0. */
-  getNumberOfChars(): number {
-    if (this.namespaceURI !== SVG_NAMESPACE) return 0;
-    // The count follows the computed display of the text and its descendants, so the style pass
-    // has to have run: a visibility change made a moment ago must be reflected here.
-    getComputedStyle(this);
-    return svgNumberOfCharsHook === null ? 0 : svgNumberOfCharsHook(this);
   }
 
   /** An element's listeners are typed by ElementEventMap, as the DOM lib types them. */
@@ -6334,6 +6311,9 @@ export class Element extends Node {
     const old = this.hiddenFlag ? "" : null;
     this.hiddenFlag = value;
     noteAttribute(this, "hidden", old);
+    // The used display is part of the style this element was given, so a pass has to read it
+    // again: without one the box keeps the display it had, and so does getComputedStyle.
+    invalidateStyleOf(this);
     invalidateLayout();
   }
 
@@ -6643,13 +6623,6 @@ function dragsByDefault(el: Element): boolean {
  *  geometry methods live on Element; this names the type a path's ref has, and merges with the
  *  empty interface a framework's global declarations already make for it. */
 export interface SVGPathElement extends HTMLElement {}
-
-/** What SVG text is typed as: the runtime builds it as an ordinary element, and the measurements
- *  (`getComputedTextLength()`, `getNumberOfChars()`) live on Element, next to a path's geometry. */
-export interface SVGTextContentElement extends HTMLElement {}
-export interface SVGTextElement extends SVGTextContentElement {}
-export interface SVGTSpanElement extends SVGTextContentElement {}
-export interface SVGTextPathElement extends SVGTextContentElement {}
 
 export class HTMLElement extends Element {
   get [Symbol.toStringTag](): string { return "HTMLElement"; }
@@ -11734,6 +11707,30 @@ export function materializeText(node: Node): void {
   node.flat = null;
 }
 
+/**
+ * Gives an element whose content is one run of text the #text child a browser has, with the style
+ * that run lays out with: the text a selection point names has to draw like any other. A run
+ * materialize makes without this has no display at all (a text node's values start empty), so an
+ * inline box holding it collapses to nothing until some later pass happens to style it.
+ */
+export function materializeTextForRead(node: Node): void {
+  if (node.nodeType !== 1 || node.ownText === "" || hasRealChild(node)) return;
+  const el = node as Element;
+  materializeText(el);
+  const t = el.ownTextNode;
+  if (t === null) return;
+  // The point a read makes in this frame needs the characters now, whether or not a style pass
+  // follows; the run lays out with its own text from here.
+  t.layoutText = t.ownText;
+  if (!el.isConnected) return;
+  if (!isTablePart(el) && !textDataMovesStyle(el)) {
+    computeStyles(t, el);
+    invalidateLayout(el);
+    return;
+  }
+  invalidateStyle();
+}
+
 /** A text node. Its data is the text layout formats, so a change repaints the page. */
 /**
  * The boxes a node's children stand for. A shadow host's content is the shadow tree, and each
@@ -16534,6 +16531,11 @@ export class Document extends Node {
   /** Every transition and animation running anywhere in the document. */
   getAnimations(): Animation[] {
     return elementAnimations(this.documentElement, true);
+  }
+
+  /** The timeline every animation in the document runs on, as Chrome's document.timeline is. */
+  get timeline(): DocumentTimeline {
+    return documentTimeline;
   }
 
   /** The element the page scrolls with: the root element, as in a standards-mode document. */
