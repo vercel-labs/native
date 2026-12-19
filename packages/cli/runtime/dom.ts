@@ -2,6 +2,7 @@ import { svgDetach } from "./svg-detach.ts";
 import { autoLayerDetach } from "./auto-layer-detach.ts";
 import { ownDetach } from "./own-detach.ts";
 import { textRunDependence } from "./text-runs.ts";
+import { stampSubtree } from "./retained.ts";
 // The DOM subset native supports. Anything not declared here is a type error at build time,
 // which is how unsupported DOM APIs get reported.
 //
@@ -47,7 +48,7 @@ import type { SelectPopupRow } from "./select-popup.ts";
 import { isQuirks } from "./quirk.ts";
 import { decodedImageNow, imageId, imageSizeById, resolveImageSource, whenImageReady } from "./images.ts";
 import { borderBottom, borderTop, display, isReplaced, len, scriptScrollsX, scriptScrollsY, zeroIfNaN, padV } from "./layout/box-model.ts";
-import { appendedSubtreeStylesAlone, restyleForState, fontBoxHeight, fontBoxLeading, computeStyles, fontKey, lineAlign, lineHeightPx, selectorMatches, usedWritingMode } from "./style.ts";
+import { appendStylesAlone, childListStylesAlone, restyleForState, fontBoxHeight, fontBoxLeading, computeStyles, fontKey, lineAlign, lineHeightPx, selectorMatches, usedWritingMode } from "./style.ts";
 import { letterSpacingPx, spacingPx, textWidth, wordSpacingPx } from "./layout/text.ts";
 import { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, invalidatePaintOf, markFullPaint, markPaintDirty, markPaintRectsScrolled, stateUsage, textVersion, LAYOUT_SELF, boxChanges, markLayoutDirty, noteBoxKindChanged, noteClassChange, noteOtherIdentityChange, noteStructureChange } from "./invalidation.ts";
 import { ADOPTED, getSheetFonts, refreshSheet, refreshSubtree, refreshTextOwner, setCompiledSheetMediaByIndex, setCompiledSheetOffByIndex } from "./sheets.ts";
@@ -3408,7 +3409,7 @@ export class Node extends EventTarget {
     // A sheet element joining the page changes the cascade for everything its rules reach; a pass
     // from the root rebuilds the sheet list.
     if (noteSheetsConnected([node], true)) return node;
-    if (styleInsertedText(this, node)) return node;
+    if (styleInsertedText(this, node) || styleInsertedBox(this, node)) return node;
     noteStructureChange(this);
     invalidateStyleOf(this);
     return node;
@@ -3423,6 +3424,9 @@ export class Node extends EventTarget {
     // Asked before the node leaves, since a custom element reports itself disconnected only when
     // it was connected.
     const wasConnected = child.isConnected;
+    // Asked while the node still has its place: a page whose rules never read the child list around
+    // this one leaves every other box with the style it has, and only the boxes below move.
+    const alone = wasConnected && childListGuardsOk(this, child) && childListStylesAlone();
     // An iterator's pre-remove steps run while the node still has its place: the pointer they
     // retarget reads the removed node's parent and its siblings.
     if (liveIterators.length > 0) iteratorsSawRemoval(child);
@@ -3455,6 +3459,13 @@ export class Node extends EventTarget {
     if (wasConnected && ownDetach.fn !== null) ownDetach.fn(child);
     // A transition doesn't survive the element leaving the document: it is canceled there.
     if (wasConnected) cancelTransitionOnDetach(child);
+    // Nothing outside the boxes below this one had a style to lose: the parent lays its content out
+    // again, and the removed box's pixels are painted over. The subtree carries no sheet of its
+    // own, which the guards that let it this far have already ruled out.
+    if (alone && !dirty.style) {
+      invalidateLayout(this);
+      return child;
+    }
     noteStructureChange(this);
     // A sheet that leaves the document takes its rules with it: a compiled sheet's rows stand
     // down, and a runtime sheet leaves the pass's sheet list, which only a pass from the root
@@ -11598,16 +11609,205 @@ function isTablePart(el: Node): boolean {
   return false;
 }
 
-/** Styles an element a script appended at the end of a parent, on its own, when nothing else on
- *  the page can see it: the new subtree is the only thing whose cascade can have moved. */
-function styleAppendedBox(parent: Node, node: Node): boolean {
-  if (node.nodeType !== 1 || dirty.style) return false;
+/**
+ * The parents whose child list something other than the styles the new box brings reads: a list
+ * numbers its items from the start of the list, a <details> shows its first <summary>, a fieldset
+ * checks its controls, a form's option lists and media elements pick among their children, and the
+ * head's children set the document up.
+ */
+const SPECIAL_PARENTS = new Set([
+  "details", "summary", "fieldset", "legend", "select", "optgroup", "datalist", "option",
+  "picture", "video", "audio", "object", "ruby", "map", "slot", "ol", "ul", "menu", "head",
+]);
+
+/**
+ * The elements whose arrival or departure moves something outside the styles they bring: a list
+ * item's marker is numbered among its siblings, a slot reassigns the host's children, a <details>
+ * picks its summary, and a sheet, meta, base or title is read by the document itself.
+ */
+const PRIVATE_BREAKERS = new Set([
+  "li", "slot", "details", "meta", "base", "title", "style", "link", "script", "template", "noscript",
+]);
+
+/**
+ * True when attaching or detaching `n` moves nothing outside the styles its own subtree brings.
+ * A list item counts its marker from the list's start, so a box styled into one would renumber
+ * its siblings (see the post-check in styleAppendedBox).
+ */
+function subtreeStaysPrivate(n: Node): boolean {
+  if (n.nodeType === 1 && (PRIVATE_BREAKERS.has(n.localName) || n.sv[P.P_DISPLAY] === P.D_LIST_ITEM)) return false;
+  for (const k of n.kids) {
+    if (k.pseudoKind !== P.PE_NONE) continue;
+    if (!subtreeStaysPrivate(k)) return false;
+  }
+  return true;
+}
+
+/** True when `target` is `n` or sits inside it. */
+function holdsNode(n: Node, target: Node): boolean {
+  for (let a: Node | null = target; a !== null; a = a.parentNode) if (a === n) return true;
+  return false;
+}
+
+/** True when the subtree holds a box the top layer paints, or an open popover: their style reads
+ *  whether they are on top, which a pass over the page settles and a restyle of one box does not. */
+function holdsTopLayerBox(n: Node): boolean {
+  if (topLayer.length > 0 && isInTopLayer(n)) return true;
+  if (openPopoverCount > 0 && n instanceof Element && (n.state & P.S_POPOVER_OPEN) !== 0) return true;
+  for (const k of n.kids) {
+    if (k.pseudoKind === P.PE_NONE && holdsTopLayerBox(k)) return true;
+  }
+  return false;
+}
+
+/**
+ * True when a control in `n`'s subtree carries a state the group around it answers, and the app's
+ * rules read that state: a radio's `:checked` (its group by name, a form owner or not), an
+ * option's `:checked`/`:default` (its select's answer), a submit button's `:default` and a listed
+ * control's `:valid`/`:invalid` (its form's answers).
+ */
+function subtreeMovesGroupState(n: Node, mask: number, inGroup: boolean, inSelect: boolean): boolean {
+  if (n.nodeType === 1 && n.pseudoKind === P.PE_NONE) {
+    const el = n as Element;
+    const local = el.localName;
+    const type = (el.attrMap.get("type") ?? "").toLowerCase();
+    // A control's own `form` attribute names the group it joins, wherever it sits.
+    const grouped = inGroup || el.hasAttribute("form");
+    if (local === "input") {
+      if ((type === "radio" || type === "checkbox") && (mask & (P.S_CHECKED | P.S_INDETERMINATE)) !== 0) return true;
+      if (grouped && (type === "submit" || type === "image") && (mask & P.S_DEFAULT) !== 0) return true;
+      if (grouped && (mask & (P.S_VALID | P.S_INVALID)) !== 0) return true;
+    } else if (local === "button") {
+      // Only an explicit button or reset is not a submit button; anything else, a stray space
+      // included, is the keyword HTMLButtonElement.type falls back to.
+      const declared = (el.attrMap.get("type") ?? "").toLowerCase();
+      const submit = declared !== "button" && declared !== "reset";
+      if (grouped && submit && (mask & P.S_DEFAULT) !== 0) return true;
+      if (grouped && (mask & (P.S_VALID | P.S_INVALID)) !== 0) return true;
+    } else if (local === "option") {
+      if (inSelect && (mask & (P.S_CHECKED | P.S_DEFAULT)) !== 0) return true;
+    } else if (local === "select" || local === "textarea" || local === "object" || local === "output") {
+      if (grouped && (mask & (P.S_VALID | P.S_INVALID)) !== 0) return true;
+    }
+  }
+  for (const k of n.kids) {
+    if (k.pseudoKind !== P.PE_NONE) continue;
+    if (subtreeMovesGroupState(k, mask, inGroup, inSelect)) return true;
+  }
+  return false;
+}
+
+/** The box a group state is answered in: the outermost form, fieldset or select above `parent`. */
+function groupRestyleRoot(parent: Node): Node | null {
+  let root: Node | null = null;
+  for (let a: Node | null = parent; a !== null && !(a instanceof ShadowRoot); a = a.parentNode) {
+    if (a.nodeType !== 1) continue;
+    const local = a.localName;
+    if (local === "form" || local === "fieldset" || local === "select" || local === "optgroup") root = a;
+  }
+  return root;
+}
+
+/**
+ * True when a control joining or leaving `parent` moves a state another element carries, and a
+ * rule reads that state: `:checked` over a radio group, `:default` for a form's first submit
+ * button, `:valid`/`:invalid` on the form or fieldset a listed control belongs to.
+ */
+function formGroupSensitive(parent: Node, node: Element): boolean {
+  const mask = stateUsage.mask & (P.S_CHECKED | P.S_INDETERMINATE | P.S_DEFAULT | P.S_VALID | P.S_INVALID);
+  if (mask === 0) return false;
+  let inGroup = false;
+  let inSelect = false;
+  for (let a: Node | null = parent; a !== null; a = a.parentNode) {
+    if (a.nodeType === 1) {
+      const local = a.localName;
+      if (local === "form" || local === "fieldset") inGroup = true;
+      else if (local === "select" || local === "optgroup") inSelect = true;
+    }
+    if (a instanceof ShadowRoot) break;
+  }
+  if (!inGroup && !inSelect && (mask & (P.S_CHECKED | P.S_INDETERMINATE)) === 0) return false;
+  return subtreeMovesGroupState(node, mask, inGroup, inSelect);
+}
+
+/**
+ * True when attaching `node` under `parent` or detaching it from there can leave every other box
+ * with the style it has: the parent is an ordinary HTML box, the node is an element whose own box
+ * the restyle computes, and nothing the tree's shape feeds (a slot, a top-layer box, a list marker,
+ * a form group) is in the way.
+ */
+function childListGuardsOk(parent: Node, node: Node): boolean {
+  if (dirty.style) return false;
+  if (!(node instanceof Element) || node.pseudoKind !== P.PE_NONE) return false;
+  if (!(parent instanceof Element) || parent === document.documentElement) return false;
+  // Only HTML boxes: an SVG or MathML subtree brings rules of its own (see the foreign content
+  // fixups), and a namespace change moves what an attribute or a tag matches.
+  if (parent.namespaceURI !== HTML_NS || node.namespaceURI !== HTML_NS) return false;
   if (isTablePart(parent) || isTablePart(node)) return false;
+  if (SPECIAL_PARENTS.has(parent.localName)) return false;
   if (textDataMovesStyle(parent)) return false;
   // A scroll container makes one marker box per child, so a new child moves them.
   if (parent.sv[P.P_SCROLL_MARKER_GROUP] !== P.SG_NONE) return false;
-  if (!appendedSubtreeStylesAlone()) return false;
+  if (node.scrollMarkerGroup !== null) return false;
+  // A slot can take the node, and `::slotted()` rules and the flat tree's order then see it; with a
+  // shadow tree anywhere on the page, the node's place in the flattened tree is a pass's question.
+  if (shadowTrees > 0) return false;
+  if (holdsTopLayerBox(node)) return false;
+  // A box that generates none of its own puts its children in the boxes around it, so the damage
+  // the restyle records is the parent's, not a span of its own.
+  if (node.sv[P.P_DISPLAY] === P.D_CONTENTS) return false;
+  // A subtree that carries the focused element into a new home starts `:focus-within` matching in
+  // the boxes above it, wrappers included, so those boxes are worked out by a pass over the page.
+  if ((stateUsage.mask & P.S_FOCUS_WITHIN) !== 0 && focusState.el !== null &&
+    holdsNode(node, focusState.el)) {
+    invalidateStyle();
+    return false;
+  }
+  // moveBefore() keeps the focus of the subtree it moves, and the place it leaves answers
+  // `:focus-within` differently. Only a pass over the page settles that one.
+  if (atomicMove && (stateUsage.mask & P.S_FOCUS_WITHIN) !== 0) return false;
+  if (!subtreeStaysPrivate(node)) return false;
+  if (formGroupSensitive(parent, node)) {
+    // The state moves for a control in any branch of the group, and the box that changed holds
+    // none of them: the group is restyled whole where it stands, and the page when it lives
+    // elsewhere. The note is what makes its descendants style again, since the group's own
+    // declarations may not have moved.
+    const owner = groupRestyleRoot(parent);
+    if (owner === null) {
+      invalidateStyle();
+    } else {
+      noteStructureChange(owner);
+      invalidateStyleOf(owner);
+    }
+    return false;
+  }
+  return true;
+}
+
+/** Styles an element a script appended at the end of a parent, on its own, when nothing else on
+ *  the page can see it: the new subtree is the only thing whose cascade can have moved. */
+function styleAppendedBox(parent: Node, node: Node): boolean {
+  if (!childListGuardsOk(parent, node) || !appendStylesAlone()) return false;
   computeStyles(node, parent);
+  // A class the node carries can make it a list item, which numbers it among its siblings after
+  // all: the caller takes the restyle it would have taken.
+  if (!subtreeStaysPrivate(node)) return false;
+  if (node.sv[P.P_DISPLAY] === P.D_CONTENTS) return false;
+  // A subtree that painted somewhere else has to record again: its inherited values may have
+  // moved, and a replay of its old commands would draw them.
+  stampSubtree(node);
+  invalidateLayout(parent, node, true);
+  return true;
+}
+
+/** Styles an element a script inserted among a parent's children, on its own, when the child list
+ *  it joined is not something the page's rules read. */
+function styleInsertedBox(parent: Node, node: Node): boolean {
+  if (!childListGuardsOk(parent, node) || !childListStylesAlone()) return false;
+  computeStyles(node, parent);
+  if (!subtreeStaysPrivate(node)) return false;
+  if (node.sv[P.P_DISPLAY] === P.D_CONTENTS) return false;
+  stampSubtree(node);
   invalidateLayout(parent, node, true);
   return true;
 }
