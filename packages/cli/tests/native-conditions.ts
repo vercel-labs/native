@@ -29,7 +29,7 @@ check("a require takes native, require, node, browser and default",
   JSON.stringify(REQUIRE_CONDITIONS) === JSON.stringify(["native", "require", "node", "browser", "default"]),
   JSON.stringify(REQUIRE_CONDITIONS));
 check("the dev bundle adds native and node to the browser platform's conditions",
-  JSON.stringify(DEV_CONDITIONS) === JSON.stringify(["native", "node"]), JSON.stringify(DEV_CONDITIONS));
+  JSON.stringify(DEV_CONDITIONS) === JSON.stringify(["native", "node", "module-sync"]), JSON.stringify(DEV_CONDITIONS));
 check("the dev bundle leaves node: specifiers to the host", DEV_EXTERNALS.includes("node:*"));
 check("the dev bundle leaves a bare builtin to the host", DEV_EXTERNALS.includes("fs/promises"));
 check("the dev bundle leaves native addons to the host", DEV_EXTERNALS.includes("*.node"));
@@ -55,6 +55,14 @@ packageWith("native-first", { native: "./native.js", node: "./node.js", browser:
 packageWith("browser-first", { browser: "./browser.js", native: "./native.js", default: "./default.js" });
 // No `native` condition: both fall through to node's build, which precedes the browser one.
 packageWith("node-only", { node: "./node.js", browser: "./browser.js", default: "./default.js" });
+// `module-sync` before `native`: Node 24 matches module-sync for an import and reads the map in its
+// own key order, so both resolvers must take the synchronously-loadable ESM build. The build adds
+// node's module-sync to the conditions it accepts and so does the dev bundle.
+packageWith("module-sync-first", { "module-sync": "./sync.js", native: "./native.js", node: "./node.js", default: "./default.js" });
+writeFileSync(join(appDir, "node_modules", "module-sync-first", "sync.js"), `export const pick = "sync";\n`);
+// `native` before `module-sync`: the package's key order picks the runtime's own build in both.
+packageWith("module-sync-after", { native: "./native.js", "module-sync": "./sync.js", default: "./default.js" });
+writeFileSync(join(appDir, "node_modules", "module-sync-after", "sync.js"), `export const pick = "sync";\n`);
 
 // A CommonJS package with a native build beside its require one, reached through a require() in a
 // vendored package: the build reads the exports map with the require conditions, so it and the
@@ -128,8 +136,10 @@ writeFileSync(join(appDir, "app.ts"),
   `import { pick as a } from "native-first";\n` +
   `import { pick as b } from "browser-first";\n` +
   `import { pick as c } from "node-only";\n` +
-  `console.log(a, b, c);\n`);
-for (const pkg of ["native-first", "browser-first", "node-only"]) {
+  `import { pick as d } from "module-sync-first";\n` +
+  `import { pick as e } from "module-sync-after";\n` +
+  `console.log(a, b, c, d, e);\n`);
+for (const pkg of ["native-first", "browser-first", "node-only", "module-sync-first", "module-sync-after"]) {
   writeFileSync(join(appDir, `${pkg}.ts`), `import { pick } from "${pkg}";\nconsole.log(pick);\n`);
 }
 
@@ -151,6 +161,10 @@ check("a build follows the package's key order when browser comes first",
   vendoredPick("browser-first").includes('"browser"'), vendoredPick("browser-first"));
 check("a build without a native condition takes the node build",
   vendoredPick("node-only").includes('"node"'), vendoredPick("node-only"));
+check("a build whose module-sync precedes native takes the module-sync build",
+  vendoredPick("module-sync-first").includes('"sync"'), vendoredPick("module-sync-first"));
+check("a build whose native precedes module-sync takes the native build",
+  vendoredPick("module-sync-after").includes('"native"'), vendoredPick("module-sync-after"));
 check("a require takes the package's native build", vendoredPick("dual-req").includes('"native"'), vendoredPick("dual-req"));
 check("a require of a package's # import takes its native build", vendoredPick("internal-user").includes("native.cjs"), vendoredPick("internal-user"));
 check("a # import naming another package takes that package's native build",
@@ -175,6 +189,8 @@ const devPick = async (pkg: string): Promise<string> => {
 check("dev takes the package's native build", (await devPick("native-first")) === "native");
 check("dev follows the package's key order when browser comes first", (await devPick("browser-first")) === "browser");
 check("dev without a native condition takes the node build", (await devPick("node-only")) === "node");
+check("dev whose module-sync precedes native takes the module-sync build", (await devPick("module-sync-first")) === "sync");
+check("dev whose native precedes module-sync takes the native build", (await devPick("module-sync-after")) === "native");
 const requiredInDev = await devOutput(join(appDir, "require-app.ts"));
 check("dev takes the native build through a require()", /"native"/.test(requiredInDev), requiredInDev.slice(0, 500));
 const internalInDev = await devOutput(join(appDir, "internal-app.ts"));
@@ -206,7 +222,7 @@ try {
 check("dev bundles a node:-prefixed builtin", prefixed.includes('__require("node:fs/promises")'), prefixed.slice(0, 300));
 
 // --- The two resolvers agree, package by package: the file each picks is the same.
-for (const pkg of ["native-first", "browser-first", "node-only"]) {
+for (const pkg of ["native-first", "browser-first", "node-only", "module-sync-first", "module-sync-after"]) {
   const buildPick = /pick = "(\w+)"/.exec(vendoredPick(pkg))?.[1];
   const fromDev = await devPick(pkg);
   check(`build and dev agree on ${pkg}`, buildPick !== undefined && buildPick === fromDev, `${buildPick} vs ${fromDev}`);

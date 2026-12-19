@@ -23,9 +23,11 @@ export const IMPORT_CONDITIONS = [NATIVE_CONDITION, "import", "node", "browser",
 export const REQUIRE_CONDITIONS = [NATIVE_CONDITION, "require", "node", "browser", "default"] as const;
 
 /** The conditions the dev bundle's esbuild build adds on top of its platform's own (`browser`,
- *  for platform "browser"). It includes Node's condition as well as the runtime's, so the same
- *  package answers the same file in dev and in a build. */
-export const DEV_CONDITIONS = [NATIVE_CONDITION, "node"] as const;
+ *  for platform "browser"). It includes Node's condition and Node's `module-sync` as well as the
+ *  runtime's, so the same package answers the same file in dev and in a build: a package that
+ *  lists `module-sync` before `native` takes its synchronously-loadable ESM build in both, as
+ *  Node 24 resolves an import. */
+export const DEV_CONDITIONS = [NATIVE_CONDITION, "node", "module-sync"] as const;
 
 /**
  * Node's builtin modules as specifiers a dev bundle leaves to the host, which installs Node's
