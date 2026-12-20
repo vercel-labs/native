@@ -2629,6 +2629,10 @@ export class Node extends EventTarget {
   paintEpoch = 0;
   paintFirst = 0;
   paintCount = 0;
+  /** Whether the recorded range left boxes out of the list: the paint culled content its clip
+   *  hid, so what the range holds is not the whole of the box. A replay takes the omission on
+   *  again, and the scroll containers above it have to paint rather than composite. */
+  paintCulled = 0;
   /** The box as that paint saw it: a box that has moved, resized, faded or scrolled since records
    *  again instead of replaying what the old place held. */
   paintX = 0;

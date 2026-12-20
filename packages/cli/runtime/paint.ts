@@ -2551,6 +2551,7 @@ function inClip(x: number, y: number, w: number, h: number): boolean {
  * belongs to them, so the walk covers its ancestors either way.
  */
 function noteCulled(el: Node): void {
+  cullNotes++;
   for (let p: Node | null = el; p !== null;) {
     if (p instanceof Element && scrollContentPainted(p)) noteScrollCulled(p);
     // A shadow tree's root is not an element; what paints around its content is the host.
@@ -2903,6 +2904,13 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
       const n = hostPaintReplay(el.paintFirst, el.paintCount);
       if (n >= 0) {
         noteRange(el, at, n, x, y, parentOpacity, skipBg);
+        // The range stood in for a paint that left boxes out of the list: this frame holds the
+        // same omission, so the containers above it have to paint again on a scroll, as they
+        // had to on the frame that skipped the boxes (see paintCullByInk, noteCulled).
+        if (el.paintCulled !== 0) {
+          noteCulled(el);
+          noteCulledScrollers(el);
+        }
         retained.replays++;
         retained.replayCmds += n;
         carriedSubtree = carried;
@@ -2910,6 +2918,7 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
       }
     }
     const first = hostPaintIndex();
+    const culls = cullNotes;
     const specials = retained.specials;
     const jobs = textJobs.length;
     const bars = pendingBars.length;
@@ -2923,9 +2932,11 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
     if (count > 0 && layerDepth === 0 && retained.specials === specials &&
       textJobs.length === jobs && pendingBars.length === bars && heldBoxes.length === held) {
       noteRange(el, first, count, x, y, parentOpacity, skipBg);
+      el.paintCulled = cullNotes !== culls ? 1 : 0;
       retained.records++;
     } else {
       el.paintCount = 0;
+      el.paintCulled = 0;
     }
   } else {
     paintBoxBody(el, x, y, parentOpacity, skipBg, below, mode, wrapped, groupApplied);
@@ -3624,6 +3635,9 @@ let scrollDepth = 0;
 let cullIdle = false;
 let cullMark = -1;
 let cullSeen = 0;
+/** How many boxes and lines this paint has left out of the list: a box's own recording reads the
+ *  count before and after its paint to know whether its range holds all of it. */
+let cullNotes = 0;
 
 /** A number that changes with every full and local layout pass. */
 function layoutMark(): number {
@@ -3663,11 +3677,20 @@ function paintCullByInk(el: Node): boolean {
   const name = el.localName;
   if (name === "img" || name === "canvas" || name === "video" || name === "svg" ||
       name === "input" || name === "select" || name === "textarea") return false;
-  // A box inside a scroll container carries that container's scroll transform (a positioned box
-  // takes it when it is painted), so a later scroll can move it into view without a repaint. The
-  // containers that hold a skipped box are remembered, and a scroll of one paints the page again
-  // (see scrollInstant): nothing that was skipped can then be shown from a display list without it.
-  // Only a skipped box walks its ancestors, so a page that culls nothing pays nothing here.
+  noteCulledScrollers(el);
+  cullSeen++;
+  return true;
+}
+
+/**
+ * Remembers, for this paint, that content under `el` was left out of the list: every scroll
+ * container above it, and the document itself, has to paint the page again when it scrolls,
+ * since nothing the paint skipped can be shown from a display list (see scrollInstant).
+ * A positioned box taken in when it is painted carries the container's scroll transform with it,
+ * so a scroll can move a skipped box into view without a repaint. Only a skipped box walks its
+ * ancestors, so a page that culls nothing pays nothing here.
+ */
+function noteCulledScrollers(el: Node): void {
   for (let p: Node | null = el.parentElement; p !== null; p = p.parentElement) {
     if (p instanceof Element && isScrollContainer(p)) culledScrollers.add(p);
   }
@@ -3676,8 +3699,6 @@ function paintCullByInk(el: Node): boolean {
   // paint the page again, as a scroll of any other container does.
   const root = el.ownerDocument === null ? null : el.ownerDocument.documentElement;
   if (root !== null) culledScrollers.add(root);
-  cullSeen++;
-  return true;
 }
 
 /** Paints the floats of a box's children in tree order, each with its own content. */
