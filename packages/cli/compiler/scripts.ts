@@ -5,10 +5,10 @@
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { GLOBALS, WORKER_GLOBALS } from "./globals.ts";
+import { ROOT } from "./root.ts";
 import { NODE_SUPPLIED } from "./dom-globals.ts";
 import { rewriteWorkerConstructions } from "./worker-entries.ts";
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const RUNTIME = join(ROOT, "runtime");
 
 /** A source file scriptc compiles as JavaScript: no type checking, no type positions. */
@@ -477,7 +477,10 @@ function blankedText(text: string, blanked: Uint8Array): string {
   const parts: string[] = [];
   const CHUNK = 8192;
   for (let k = 0; k < n; k += CHUNK) {
-    parts.push(String.fromCharCode.apply(null, codes.subarray(k, Math.min(n, k + CHUNK)) as unknown as number[]));
+    const end = Math.min(n, k + CHUNK);
+    let chunk = "";
+    for (let j = k; j < end; j++) chunk += String.fromCharCode(codes[j]);
+    parts.push(chunk);
   }
   return parts.join("");
 }
@@ -731,7 +734,7 @@ const WINDOW_OWNED = new Set([
   "devicePixelRatio", "innerWidth", "innerHeight", "outerWidth", "outerHeight", "scrollX", "scrollY",
   "pageXOffset", "pageYOffset", "locationbar", "menubar", "personalbar", "scrollbars", "statusbar",
   "toolbar", "frameElement", "visualViewport", "speechSynthesis", "getSelection", "getComputedStyle",
-  "matchMedia", "requestAnimationFrame", "cancelAnimationFrame", "setTimeout", "clearTimeout",
+  "matchMedia", "reportError", "requestAnimationFrame", "cancelAnimationFrame", "setTimeout", "clearTimeout",
   "setInterval", "clearInterval", "queueMicrotask", "fetch", "alert", "confirm", "prompt", "print",
   "focus", "blur", "open", "close", "stop", "postMessage", "addEventListener",
   "removeEventListener", "dispatchEvent", "scroll", "scrollTo", "scrollBy", "structuredClone",
@@ -767,6 +770,9 @@ export function namedAccess(text: string, ids: string[]): string {
 export interface ScriptStatement {
   text: string;
   decl: boolean;
+  /** Where the statement starts in the script's text, so a copy of it can be reported against
+   *  the line the script wrote. */
+  at: number;
 }
 
 /** The next word after `i`, for the tokens that continue a statement past its closing brace. */
@@ -916,10 +922,11 @@ export function scriptStatements(text: string): ScriptStatement[] {
   let start = -1;
   const push = (end: number): void => {
     if (start < 0) return;
-    const s = text.slice(start, end).trim();
+    const at = start;
+    const s = text.slice(at, end).trim();
     start = -1;
     if (s === "") return;
-    out.push({ text: s, decl: isDeclaration(s) });
+    out.push({ text: s, decl: isDeclaration(s), at });
   };
   const begin = (at: number): void => {
     if (start < 0) start = at;

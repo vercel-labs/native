@@ -1408,9 +1408,14 @@ static const char *local_family_name(const uint8_t *name, size_t n) {
   return NULL;
 }
 
+/** A content epoch for the GPU rasterizer's fallback cache: a new or re-registered face bumps it,
+ *  so a picture that baked the old glyphs in is never served again. */
+static unsigned long g_raster_epoch = 1;
+
 int32_t host_register_font_local(const uint8_t *name, size_t name_len, double family, double lo,
                                  double hi, double italic, const uint8_t *ranges, size_t ranges_len,
                                  const uint8_t *features, size_t features_len, double stretch) {
+  g_raster_epoch++;
   (void)ranges;
   (void)ranges_len;
   (void)features;
@@ -1432,6 +1437,7 @@ int32_t host_register_font_local(const uint8_t *name, size_t name_len, double fa
 }
 
 int32_t host_register_font_named(const uint8_t *name, size_t name_len, double family) {
+  g_raster_epoch++;
   char key[256];
   if (name_len >= sizeof(key)) return 0;
   memcpy(key, name, name_len);
@@ -1445,6 +1451,7 @@ int32_t host_register_font_named(const uint8_t *name, size_t name_len, double fa
 void host_register_font(const uint8_t *path, size_t path_len, double family, double lo, double hi, double italic,
                         const uint8_t *ranges, size_t ranges_len,
                         const uint8_t *features, size_t features_len, double stretch) {
+  g_raster_epoch++;
   (void)ranges;
   (void)ranges_len;
   (void)features;
@@ -3909,6 +3916,70 @@ static void clear_list(CmdList *l) {
   l->count = 0;
 }
 
+// --- Retained display lists -------------------------------------------------
+// The last presented full frame's top-level list is kept, so a later frame can append a recorded
+// range of it instead of walking the boxes that made the commands.
+static Cmd *g_prev_cmds = NULL;
+static size_t g_prev_count = 0;
+static int g_prev_valid = 0;
+
+static void prev_list_clear(void) {
+  for (size_t i = 0; i < g_prev_count; i++) free(g_prev_cmds[i].text);
+  free(g_prev_cmds);
+  g_prev_cmds = NULL;
+  g_prev_count = 0;
+  g_prev_valid = 0;
+}
+
+static void prev_list_snapshot(void) {
+  prev_list_clear();
+  if (g_root.count == 0) return;
+  g_prev_cmds = (Cmd *)malloc(g_root.count * sizeof(Cmd));
+  if (g_prev_cmds == NULL) return;
+  memcpy(g_prev_cmds, g_root.cmds, g_root.count * sizeof(Cmd));
+  for (size_t i = 0; i < g_root.count; i++) {
+    Cmd *c = &g_prev_cmds[i];
+    if (c->text == NULL) continue;
+    char *copy = (char *)malloc(c->len + 1);
+    if (copy != NULL) {
+      memcpy(copy, c->text, c->len);
+      copy[c->len] = 0;
+    }
+    c->text = copy;
+  }
+  g_prev_count = g_root.count;
+  g_prev_valid = 1;
+}
+
+/** How many commands the frame's list holds so far: the end of a recorded range. */
+double host_paint_index(void) {
+  return (double)g_list->count;
+}
+
+/** Appends a copy of the last presented frame's commands `first .. first+count`, so a subtree that
+ *  recorded them need not be walked again. Answers the count appended, or -1 when the range is
+ *  not in the last presented list. */
+double host_paint_replay(double first_d, double count_d) {
+  int64_t first = (int64_t)first_d, count = (int64_t)count_d;
+  if (!g_prev_valid || first < 0 || count < 0 || (size_t)(first + count) > g_prev_count) return -1;
+  for (int64_t i = 0; i < count; i++) {
+    Cmd *src = &g_prev_cmds[first + i];
+    Cmd *dst = push_cmd();
+    int32_t handle = dst->handle;
+    *dst = *src;
+    dst->handle = handle;
+    if (dst->text != NULL) {
+      char *copy = (char *)malloc(dst->len + 1);
+      if (copy != NULL) {
+        memcpy(copy, dst->text, dst->len);
+        copy[dst->len] = 0;
+      }
+      dst->text = copy;
+    }
+  }
+  return count;
+}
+
 /** Starts a frame: every list is emptied and the page background set. */
 void host_begin(uint32_t background) {
   clear_list(&g_root);
@@ -3982,6 +4053,8 @@ static void window_present_damage(double width, double height);
 /** The headless host has no window: presenting keeps the verification's previous frame and the
  *  picture a later damaged frame patches over. */
 void host_present(double width, double height) {
+  // The frame's list is complete here: it is what a later frame replays recorded ranges from.
+  prev_list_snapshot();
   // With a window and a presenter the window's picture is the retained picture: one replay a
   // frame, not two, and the damage state the runtime reads is that picture's.
   if (g_vk_presenter != NULL) {
@@ -4119,6 +4192,15 @@ void host_fill_rect(double x, double y, double w, double h, double radius, uint3
   Cmd *c = push_cmd();
   c->kind = CMD_FILL;
   c->x = x; c->y = y; c->w = w; c->h = h; c->radius = radius; c->color = color;
+}
+
+/** The same fill, reporting the command's handle so a later frame can change its colour (an
+ *  overlay scrollbar made transparent or shown again without repainting the page). */
+int32_t host_fill_rect_indexed(double x, double y, double w, double h, double radius, uint32_t color) {
+  Cmd *c = push_cmd();
+  c->kind = CMD_FILL;
+  c->x = x; c->y = y; c->w = w; c->h = h; c->radius = radius; c->color = color;
+  return c->handle;
 }
 
 // A text-decoration line from x0 to x1, `thickness` tall, whose top edge is `y`. `style` is a
@@ -4708,6 +4790,15 @@ int32_t host_update_transform(int32_t handle, double a, double b, double cc, dou
   c->p0 = a; c->p1 = b; c->p2 = cc; c->p3 = d;
   c->r[0] = e;
   c->r[1] = f;
+  return 1;
+}
+
+/** Repaints a recorded fill in a new colour: an overlay scrollbar's thumb is faded out and back
+ *  by taking its alpha away and restoring it, with no page paint. */
+int32_t host_update_color(int32_t handle, uint32_t color) {
+  Cmd *c = find_command(handle);
+  if (c == NULL || c->kind != CMD_FILL) return 0;
+  c->color = color;
   return 1;
 }
 
@@ -5322,6 +5413,119 @@ static void paint_text_shadow(cairo_t *cr, const Cmd *c, cairo_path_t *glyphs,
   cairo_surface_destroy(layer);
 }
 
+/**
+ * Paints the current path — filled, or stroked when `stroke_width` is above zero — through an 8-bit
+ * coverage mask instead of letting Cairo composite its trapezoids straight into the target. Cairo's fill truncates the coverage blend where its mask
+ * composite rounds, so a shape painted in a colour the page already shows — a rounded box on a
+ * background of its own colour — lands one unit low on every antialiased edge. Rasterizing the
+ * same coverage into a mask and compositing that keeps every pixel and blends with rounding.
+ *
+ * The path is left current, so a caller that falls back (see the return) can still fill it itself.
+ * Only a solid source on an image surface takes the mask: a pattern's coordinates belong to a user
+ * space the mask paint leaves, and an unbounded operator would not read a mask as coverage.
+ */
+static int fill_path_covered(cairo_t *cr, double stroke_width) {
+  if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) return 0;
+  if (cairo_get_operator(cr) != CAIRO_OPERATOR_OVER) return 0;
+  cairo_pattern_t *src = cairo_get_source(cr);
+  if (src == NULL || cairo_pattern_get_type(src) != CAIRO_PATTERN_TYPE_SOLID) return 0;
+  cairo_surface_t *target = cairo_get_target(cr);
+  if (target == NULL || cairo_surface_get_type(target) != CAIRO_SURFACE_TYPE_IMAGE) return 0;
+  cairo_format_t format = cairo_image_surface_get_format(target);
+  if (format != CAIRO_FORMAT_ARGB32 && format != CAIRO_FORMAT_RGB24) return 0;
+  double ux0, uy0, ux1, uy1;
+  cairo_path_extents(cr, &ux0, &uy0, &ux1, &uy1);
+  if (!(ux1 > ux0) || !(uy1 > uy0)) return 0;
+  cairo_matrix_t m;
+  cairo_get_matrix(cr, &m);
+  double dx0 = 1e18, dy0 = 1e18, dx1 = -1e18, dy1 = -1e18;
+  double xs[2] = {ux0, ux1}, ys[2] = {uy0, uy1};
+  for (int i = 0; i < 2; i++) {
+    for (int j = 0; j < 2; j++) {
+      double X = xs[i], Y = ys[j];
+      cairo_matrix_transform_point(&m, &X, &Y);
+      if (X < dx0) dx0 = X;
+      if (X > dx1) dx1 = X;
+      if (Y < dy0) dy0 = Y;
+      if (Y > dy1) dy1 = Y;
+    }
+  }
+  // A stroke reaches half its width past the path on every side: the mask must hold that reach,
+  // or the outer half of a synthetic-bold glyph's stroke is cut off at the mask edge.
+  double scale = sqrt(fabs(m.xx * m.yy - m.xy * m.yx));
+  if (!(scale > 0)) scale = 1;
+  double pad = stroke_width > 0 ? stroke_width * scale / 2 : 0;
+  long bx = (long)floor(dx0 - pad - 1), by = (long)floor(dy0 - pad - 1);
+  long ex = (long)ceil(dx1 + pad + 1), ey = (long)ceil(dy1 + pad + 1);
+  long tw = cairo_image_surface_get_width(target), th = cairo_image_surface_get_height(target);
+  if (bx < 0) bx = 0;
+  if (by < 0) by = 0;
+  if (ex > tw) ex = tw;
+  if (ey > th) ey = th;
+  long bw = ex - bx, bh = ey - by;
+  // A box's fill is small; something larger is better painted directly than masked.
+  if (bw <= 0 || bh <= 0 || bw * bh > 64L * 1024 * 1024) return 0;
+  // A fill inside a shaped clip is composited through both coverages — the fill's own and the
+  // clip's — and that is what Chrome paints too: at a rounded corner coincident with its clip the
+  // arc's half-covered pixel comes out at about a quarter coverage, and the masked fill matches
+  // Chrome's pixel there while a direct fill (a single coverage) comes out visibly darker.
+  cairo_surface_t *mask = cairo_image_surface_create(CAIRO_FORMAT_A8, (int)bw, (int)bh);
+  if (cairo_surface_status(mask) != CAIRO_STATUS_SUCCESS) {
+    cairo_surface_destroy(mask);
+    return 0;
+  }
+  cairo_t *mc = cairo_create(mask);
+  if (cairo_status(mc) != CAIRO_STATUS_SUCCESS) {
+    cairo_destroy(mc);
+    cairo_surface_destroy(mask);
+    return 0;
+  }
+  cairo_matrix_t shift, nm;
+  cairo_matrix_init_translate(&shift, -(double)bx, -(double)by);
+  cairo_matrix_multiply(&nm, &m, &shift);
+  cairo_set_matrix(mc, &nm);
+  cairo_set_antialias(mc, cairo_get_antialias(cr));
+  cairo_set_fill_rule(mc, cairo_get_fill_rule(cr));
+  cairo_set_tolerance(mc, cairo_get_tolerance(cr));
+  cairo_path_t *path = cairo_copy_path(cr);
+  if (path) cairo_append_path(mc, path);
+  cairo_path_destroy(path);
+  cairo_set_source_rgba(mc, 1, 1, 1, 1);
+  if (stroke_width > 0) {
+    // A stroke reaches past the path with its joins and caps; the mask keeps the caller's line
+    // state so the coverage matches what a direct stroke would rasterize.
+    cairo_set_line_width(mc, stroke_width);
+    cairo_set_line_join(mc, cairo_get_line_join(cr));
+    cairo_set_line_cap(mc, cairo_get_line_cap(cr));
+    cairo_set_miter_limit(mc, cairo_get_miter_limit(cr));
+    // The mask copies the caller's dash pattern into an array this size. A longer one would be
+    // dropped and the mask would stroke a solid line where the caller asked for a dashed one, so
+    // that stroke goes back to the caller instead (nothing has been drawn yet).
+    int dashes = cairo_get_dash_count(cr);
+    double pattern[32], offset = 0;
+    if (dashes > (int)(sizeof(pattern) / sizeof(pattern[0]))) {
+      cairo_destroy(mc);
+      cairo_surface_destroy(mask);
+      return 0;
+    }
+    if (dashes > 0) {
+      cairo_get_dash(cr, pattern, &offset);
+      cairo_set_dash(mc, pattern, dashes, offset);
+    }
+    cairo_stroke(mc);
+  } else {
+    cairo_fill(mc);
+  }
+  cairo_destroy(mc);
+  cairo_surface_flush(mask);
+  cairo_save(cr);
+  cairo_identity_matrix(cr);
+  cairo_mask_surface(cr, mask, (double)bx, (double)by);
+  cairo_restore(cr);
+  cairo_surface_destroy(mask);
+  return 1;
+}
+
 /** Paints a text command: the glyphs in `color`, its emphasis marks in `emphasis_color`. */
 static void paint_text(cairo_t *cr, const Cmd *c, int shadowed) {
   double baseline = device_round(text_baseline(c->size, c->weight, c->y, c->line_height, g_scale), g_scale);
@@ -5344,14 +5548,16 @@ static void paint_text(cairo_t *cr, const Cmd *c, int shadowed) {
   FT_Face ft = paint_face(c->weight);
   if (ft && !face_is_bold(ft, c->weight)) {
     set_fill(cr, c->color);
-    cairo_fill_preserve(cr);
+    if (!fill_path_covered(cr, 0)) cairo_fill_preserve(cr);
     set_fill(cr, c->color);
     cairo_set_line_width(cr, c->size / 24.0);
-    cairo_stroke(cr);
+    if (!fill_path_covered(cr, c->size / 24.0)) cairo_stroke(cr);
   } else {
     set_fill(cr, c->color);
-    cairo_fill(cr);
+    if (!fill_path_covered(cr, 0)) cairo_fill(cr);
   }
+  // The mask paints leave the glyphs current; every path since the fill itself must start clean.
+  cairo_new_path(cr);
   if (count > 0) {
     set_fill(cr, c->emphasis_color);
     for (int i = 0; i < count; i++) {
@@ -6094,13 +6300,18 @@ static size_t replay_effect(Replay *r, size_t i) {
     return pop;
   }
   // The filter region is the border box grown by 10% on every side (CSS Filter Effects), mapped
-  // through the page's transform into the device pixels the layer is cut from.
+  // through the transform that reaches this box into the device pixels the layer is cut from. The
+  // current CTM, not the page's base, carries the box's own transform (and every transform above
+  // it): a box that isolates or filters *and* translates is painted where its transform puts it,
+  // so its layer has to be cut and replayed in that same space.
+  cairo_matrix_t ctm;
+  cairo_get_matrix(r->cr, &ctm);
   double ex = c->w * 0.1, ey = c->h * 0.1;
   double minx = 0, miny = 0, maxx = 0, maxy = 0;
   for (int k = 0; k < 4; k++) {
     double ux = k == 0 || k == 3 ? c->x - ex : c->x + c->w + ex;
     double uy = k < 2 ? c->y - ey : c->y + c->h + ey;
-    cairo_matrix_transform_point(&r->base, &ux, &uy);
+    cairo_matrix_transform_point(&ctm, &ux, &uy);
     if (k == 0 || ux < minx) minx = ux;
     if (k == 0 || uy < miny) miny = uy;
     if (k == 0 || ux > maxx) maxx = ux;
@@ -6108,7 +6319,7 @@ static size_t replay_effect(Replay *r, size_t i) {
   }
   double dx = floor(minx), dy = floor(miny);
   double dw = ceil(maxx) - dx, dh = ceil(maxy) - dy;
-  double scale = sqrt(fabs(r->base.xx * r->base.yy - r->base.xy * r->base.yx));
+  double scale = sqrt(fabs(ctm.xx * ctm.yy - ctm.xy * ctm.yx));
   if (!(scale > 0)) scale = 1;
   if (dw * dh > 16.0 * 1024 * 1024) return skip_layer(i);
   if (!(dw > 0 && dh > 0)) {
@@ -6124,7 +6335,7 @@ static size_t replay_effect(Replay *r, size_t i) {
   cairo_t *lcr = cairo_create(layer);
   cairo_matrix_t shift, sub_base;
   cairo_matrix_init_translate(&shift, -dx, -dy);
-  cairo_matrix_multiply(&sub_base, &r->base, &shift);
+  cairo_matrix_multiply(&sub_base, &ctm, &shift);
   cairo_set_matrix(lcr, &sub_base);
   Replay sub = {lcr, layer, sub_base, {0}, 0, 0};
   size_t pop = replay_range(&sub, i + 1);
@@ -6753,24 +6964,35 @@ static size_t replay_range(Replay *r, size_t i) {
         Box b = snapped_for_ctm(cr, c->x, c->y, c->w, c->h, r->transforms > 0);
         cairo_new_path(cr);
         rounded_rect_path(cr, b.x, b.y, b.w, b.h, c->radius);
-        cairo_fill(cr);
+        if (!fill_path_covered(cr, 0)) cairo_fill(cr);
       } else {
         Box b = snapped_for_ctm(cr, c->x, c->y, c->w, c->h, r->transforms > 0);
         cairo_new_path(cr);
-        fill_box_clamped(cr, b);
+        // A rect whose sides no longer line up with the device pixels — a rotation or skew — has
+        // antialiased edges like any other path, and filling it directly leaves the same
+        // one-unit-low blend over a background of its own colour. An axis-aligned rect covers
+        // whole pixels and keeps the direct path.
+        cairo_matrix_t rm;
+        cairo_get_matrix(cr, &rm);
+        if (fabs(rm.xy) > 1e-9 || fabs(rm.yx) > 1e-9) {
+          cairo_rectangle(cr, b.x, b.y, b.w, b.h);
+          if (!fill_path_covered(cr, 0)) cairo_fill(cr);
+        } else {
+          fill_box_clamped(cr, b);
+        }
       }
     } else if (c->kind == CMD_FILL_ROUND) {
       set_fill(cr, c->color);
       cairo_new_path(cr);
       round_path(cr, c->x, c->y, c->w, c->h, c->r);
-      cairo_fill(cr);
+      if (!fill_path_covered(cr, 0)) cairo_fill(cr);
     } else if (c->kind == CMD_RING_ROUND) {
       set_fill(cr, c->color);
       cairo_new_path(cr);
       round_path(cr, c->x, c->y, c->w, c->h, c->r);
       inner_round_path(cr, c->x, c->y, c->w, c->h, c->r, c->line_width);
       cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
-      cairo_fill(cr);
+      if (!fill_path_covered(cr, 0)) cairo_fill(cr);
       cairo_set_fill_rule(cr, CAIRO_FILL_RULE_WINDING);
     } else if (c->kind == CMD_SHADOW) {
       paint_outer_shadow(r, c);
@@ -6813,7 +7035,7 @@ static size_t replay_range(Replay *r, size_t i) {
       rounded_rect_path(cr, c->x, c->y, c->w, c->h, c->radius);
       rounded_rect_path(cr, c->x + b, c->y + b, c->w - 2 * b, c->h - 2 * b, c->radius - b);
       cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
-      cairo_fill(cr);
+      if (!fill_path_covered(cr, 0)) cairo_fill(cr);
       cairo_set_fill_rule(cr, CAIRO_FILL_RULE_WINDING);
     } else if (c->kind == CMD_LINE) {
       double x0 = c->x, span = c->w, y = c->y, t = c->line_width;
@@ -6876,7 +7098,7 @@ static size_t replay_range(Replay *r, size_t i) {
       set_fill(cr, c->color);
       cairo_new_path(cr);
       poly_path(cr, c->text, r->transforms > 0, 1);
-      cairo_fill(cr);
+      if (!fill_path_covered(cr, 0)) cairo_fill(cr);
     } else if (c->kind == CMD_CLIP_POLY) {
       cairo_save(cr);
       if (r->depth < 1024) { r->saved[r->depth++] = 2; r->clips++; }
@@ -6914,6 +7136,10 @@ static size_t replay_range(Replay *r, size_t i) {
         cairo_matrix_invert(&inv) == CAIRO_STATUS_SUCCESS;
       if (invertible) {
         cairo_transform(cr, &m);
+        // A filter, mask or backdrop region cut further in is the box mapped through this matrix:
+        // the element's own transform has to be in it, or the filtered picture is cut where the
+        // box sat before the transform and the transform inside the group paints it out of frame.
+        cairo_get_matrix(cr, &r->base);
       } else {
         cairo_new_path(cr);
         cairo_rectangle(cr, 0, 0, 0, 0);
@@ -6926,6 +7152,7 @@ static size_t replay_range(Replay *r, size_t i) {
         else if (state == 2) r->clips--;
       }
       cairo_restore(cr);
+      cairo_get_matrix(cr, &r->base); // the matrix the popped state saved is current again
     } else if (c->kind == CMD_IMAGE) {
       cairo_surface_t *surf = image_surface(c->image);
       if (surf && c->image >= 0 && c->image < g_image_count) {
@@ -9426,6 +9653,479 @@ static int snapshot_write_named(const uint8_t *path, size_t path_len, cairo_surf
   return snapshot_write_png(name, surface);
 }
 
+// ---------------------------------------------------------------------------
+// The GPU rasterizer
+#if COMP_VULKAN_BUILD
+
+// NATIVE_GPU_RASTER=1 (or NATIVE_GPU_SOFTWARE=1) asks for the Vulkan rasterizer: the frame's
+// display list is lowered by compositor/gpu_scene.c into quads and image quads, drawn by
+// compositor/gpu_vulkan.c over the Vulkan compositor backend, and read back for the snapshot. A
+// frame the rasterizer cannot express (text until the glyph stage, canvases, shadows, ...) takes
+// the Cairo path exactly as before, whole and unscaled, so the switch never paints half a frame.
+
+#include "compositor/gpu_atlas.c"
+#include "compositor/gpu_scene.c"
+#include "compositor/gpu_vulkan.h"
+
+static CompBackend *g_gpu_vk_backend;
+static GpuRasterDevice *g_gpu_vk_dev;
+static GpuScene g_gpu_scene;
+// The texture a snapshot reads back from, made once and reused: the Vulkan backend never reclaims
+// a texture slot or its device memory, so a snapshot that made its own would exhaust both and
+// leave every later snapshot on Cairo. A different snapshot size replaces it.
+static int g_gpu_snap_tex = -1;
+static int g_gpu_snap_w;
+static int g_gpu_snap_h;
+
+static int linux_gpu_ready(int pw, int ph);
+static void linux_gpu_shutdown(void);
+
+static uint64_t gpu_key_mix(uint64_t h, uint64_t v) {
+  h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+  return h;
+}
+
+static uint64_t gpu_key_double(uint64_t h, double d) {
+  uint64_t v = 0;
+  if (d == 0.0) d = 0.0; // fold -0 into +0, so equal geometry keys equally
+  memcpy(&v, &d, sizeof(v));
+  return gpu_key_mix(h, v);
+}
+
+static uint64_t gpu_key_cmd(uint64_t h, const Cmd *c) {
+  h = gpu_key_mix(h, (uint64_t)(uint32_t)c->kind | ((uint64_t)(uint32_t)c->pkind << 32));
+  h = gpu_key_mix(h, (uint64_t)(uint32_t)c->layer | ((uint64_t)(uint32_t)c->image << 32));
+  const double d[] = {c->x, c->y, c->w, c->h, c->radius, c->line_width, c->line_height, c->size,
+                      c->weight, c->sx, c->sy, c->sw, c->sh, c->p0, c->p1, c->p2, c->p3,
+                      c->dx, c->dy, c->blur, c->letter, c->word, c->alpha};
+  for (size_t i = 0; i < sizeof(d) / sizeof(d[0]); i++) h = gpu_key_double(h, d[i]);
+  for (int i = 0; i < 8; i++) h = gpu_key_double(h, c->r[i]);
+  for (int i = 0; i < 8; i++) h = gpu_key_double(h, c->q[i]);
+  h = gpu_key_mix(h, (uint64_t)c->color | ((uint64_t)c->shadow_color << 32));
+  h = gpu_key_mix(h, (uint64_t)c->emphasis | ((uint64_t)c->emphasis_color << 32));
+  h = gpu_key_mix(h, (uint64_t)(uint32_t)c->smooth | ((uint64_t)(uint32_t)c->alpha_override << 32));
+  h = gpu_key_mix(h, (uint64_t)c->len);
+  if (c->text != NULL) {
+    size_t i = 0;
+    for (; i + 8 <= c->len; i += 8) {
+      uint64_t v;
+      memcpy(&v, c->text + i, 8);
+      h = gpu_key_mix(h, v);
+    }
+    uint64_t tail = 0;
+    memcpy(&tail, c->text + i, c->len - i);
+    h = gpu_key_mix(h, tail);
+  }
+  return h;
+}
+
+/** Folds the pixels a run of commands rasters into `h`, following a layer reference into the list
+ *  it paints. Answers 0 when the run cannot be keyed (a canvas or video draws pixels its script
+ *  or its clock changes without a new command, and a key would then serve stale pixels). */
+static int gpu_key_range(uint64_t *out, CmdList *l, size_t first, size_t count, int depth) {
+  uint64_t h = *out;
+  for (size_t i = 0; i < count; i++) {
+    const Cmd *cmd = &l->cmds[first + i];
+    if (cmd->kind == CMD_CANVAS || cmd->kind == CMD_VIDEO) return 0;
+    if (cmd->kind == CMD_LAYER_REF) {
+      if (depth >= 6 || cmd->layer < 0 || cmd->layer >= g_layer_count) return 0;
+      CmdList *inner = &g_layers[cmd->layer].list;
+      h = gpu_key_mix(h, 0x6c62272e07bb0142ull);
+      if (!gpu_key_range(&h, inner, 0, inner->count, depth + 1)) return 0;
+      continue;
+    }
+    h = gpu_key_cmd(h, cmd);
+  }
+  *out = h;
+  return 1;
+}
+
+/** The key of a chunk rastered under `m` into a frame of `pw` x `ph`; 0 when its pixels are not
+ *  pinned down by its commands. */
+static uint64_t gpu_chunk_key(const CompWalkChunk *c, const CompMatrix *m, int pw, int ph) {
+  if (c->count <= 0 || c->list_id >= g_layer_count) return 0;
+  CmdList *l = c->list_id < 0 ? &g_root : &g_layers[c->list_id].list;
+  if ((size_t)(c->first + c->count) > l->count) return 0;
+  uint64_t h = 0x243f6a8885a308d3ull;
+  h = gpu_key_mix(h, (uint64_t)g_raster_epoch);
+  h = gpu_key_mix(h, (uint64_t)(c->list_id < 0) | ((uint64_t)(uint32_t)c->full << 2) |
+                         ((uint64_t)(uint32_t)c->transforms << 8));
+  h = gpu_key_mix(h, (uint64_t)(uint32_t)pw | ((uint64_t)(uint32_t)ph << 32));
+  for (int i = 0; i < 16; i++) h = gpu_key_double(h, m->m[i]);
+  h = gpu_key_double(h, c->bx);
+  h = gpu_key_double(h, c->by);
+  h = gpu_key_double(h, c->bw);
+  h = gpu_key_double(h, c->bh);
+  h = gpu_key_mix(h, (uint64_t)c->clip_count);
+  for (int k = 0; k < c->clip_count; k++) {
+    h = gpu_key_double(h, c->clips[k].x);
+    h = gpu_key_double(h, c->clips[k].y);
+    h = gpu_key_double(h, c->clips[k].w);
+    h = gpu_key_double(h, c->clips[k].h);
+    h = gpu_key_double(h, c->clips[k].r);
+    for (int i = 0; i < 8; i++) h = gpu_key_double(h, c->clips[k].radii[i]);
+  }
+  if (!gpu_key_range(&h, l, (size_t)c->first, (size_t)c->count, 0)) return 0;
+  return h == 0 ? 1 : h;
+}
+
+/** Rasters one chunk with the same replay the chunked snapshot uses, cropped to its ink.
+ *  Answers a surface the caller owns, or NULL when the chunk paints nothing. */
+static cairo_surface_t *linux_gpu_raster_chunk(const CompWalkChunk *c, double scale, int pw, int ph,
+                                               int *ox, int *oy, int *ow, int *oh) {
+  CmdList *ll = c->list_id < 0 ? &g_root : (c->list_id < g_layer_count ? &g_layers[c->list_id].list : NULL);
+  if (ll == NULL) return NULL;
+  cairo_surface_t *full = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
+  if (cairo_surface_status(full) != CAIRO_STATUS_SUCCESS) {
+    cairo_surface_destroy(full);
+    return NULL;
+  }
+  cairo_t *cr = cairo_create(full);
+  if (cairo_status(cr) == CAIRO_STATUS_SUCCESS) {
+    cairo_matrix_t cm;
+    cm.xx = c->m.m[0];
+    cm.yx = c->m.m[1];
+    cm.xy = c->m.m[4];
+    cm.yy = c->m.m[5];
+    cm.x0 = c->m.m[12];
+    cm.y0 = c->m.m[13];
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    // The chunk's clips are device-space rects: the replay draws under the page matrix, so they
+    // go on first, exactly as the compositor's own chunk raster does. Without them an inherited
+    // overflow clip would paint past its edge.
+    // Each clip intersects what is already on the context. Adding every rect to one path and
+    // clipping once would take their union under the nonzero rule, which lets content spill out
+    // of the inner clip.
+    for (int k = 0; k < c->clip_count; k++) {
+      const CompWalkClip *cl = &c->clips[k];
+      cairo_rectangle(cr, cl->x, cl->y, cl->w, cl->h);
+      cairo_clip(cr);
+    }
+    cairo_set_matrix(cr, &cm);
+    double saved_scale = g_scale;
+    g_scale = fabs(cm.xx) > 0 ? fabs(cm.xx) : scale;
+    CmdList *saved_list = g_list;
+    g_list = ll;
+    size_t saved_limit = g_replay_limit;
+    g_replay_limit = (size_t)(c->first + c->count);
+    Replay r;
+    memset(&r, 0, sizeof(r));
+    r.cr = cr;
+    r.surface = full;
+    r.base = cm;
+    r.transforms = c->transforms - c->scroll_transforms;
+    ensure_channels();
+    replay_range(&r, (size_t)c->first);
+    g_replay_limit = saved_limit;
+    g_list = saved_list;
+    g_scale = saved_scale;
+  }
+  cairo_destroy(cr);
+  int ix = 0, iy = 0, iw = 0, ih = 0;
+  cairo_surface_t *crop = NULL;
+  if (surface_ink(full, pw, ph, &ix, &iy, &iw, &ih)) {
+    crop = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, iw, ih);
+    if (cairo_surface_status(crop) == CAIRO_STATUS_SUCCESS) {
+      cairo_t *ccr = cairo_create(crop);
+      if (cairo_status(ccr) == CAIRO_STATUS_SUCCESS) {
+        cairo_set_operator(ccr, CAIRO_OPERATOR_SOURCE);
+        cairo_set_source_surface(ccr, full, -ix, -iy);
+        cairo_paint(ccr);
+      }
+      cairo_destroy(ccr);
+      *ox = ix;
+      *oy = iy;
+      *ow = iw;
+      *oh = ih;
+    } else {
+      cairo_surface_destroy(crop);
+      crop = NULL;
+    }
+  }
+  cairo_surface_destroy(full);
+  return crop;
+}
+
+static int linux_gpu_list_count(void *ctx) {
+  (void)ctx;
+  return g_layer_count;
+}
+
+static size_t linux_gpu_cmd_count(void *ctx, int list_id) {
+  (void)ctx;
+  CmdList *l = list_id < 0 ? &g_root : (list_id < g_layer_count ? &g_layers[list_id].list : NULL);
+  return l != NULL ? l->count : 0;
+}
+
+static const void *linux_gpu_cmd_at(void *ctx, int list_id, size_t index) {
+  (void)ctx;
+  CmdList *l = list_id < 0 ? &g_root : (list_id < g_layer_count ? &g_layers[list_id].list : NULL);
+  if (l == NULL || index >= l->count) return NULL;
+  return &l->cmds[index];
+}
+
+static const GpuCmdSource *linux_gpu_chunk_source(void *ctx) {
+  static GpuCmdSource source = { { chunk_cmd_count, chunk_cmd_view }, linux_gpu_list_count,
+                                 linux_gpu_cmd_at, linux_gpu_cmd_count, NULL };
+  source.ctx = ctx;
+  return &source;
+}
+
+static int linux_gpu_text_emit(void *ctx, GpuTextLine *line, const void *cmd) {
+  (void)ctx;
+  (void)line;
+  (void)cmd;
+  return -1; // no glyph atlas yet: the line stays on the host's raster, as a fallback span
+}
+
+/** Rasters a chunk the GPU could not lower, keeps the picture in the fallback cache, and leaves an
+ *  image quad in paint order. */
+static int linux_gpu_fallback_raster(void *ctx, GpuScene *s, GpuRasterDevice *dev,
+                                     const CompWalkChunk *c, int pw, int ph) {
+  (void)ctx;
+  if (dev == NULL || s == NULL || c == NULL || c->count <= 0) return 0;
+  // A rounded clip is the rounded-clip stage's work; until then the frame takes the replay.
+  for (int k = 0; k < c->clip_count; k++) {
+    const CompWalkClip *cl = &c->clips[k];
+    if (cl->r > 0.0) return 0;
+    for (int i = 0; i < 8; i++) if (cl->radii[i] > 0.0f) return 0;
+  }
+  uint64_t key = gpu_chunk_key(c, &c->m, pw, ph);
+  if (key == 0) return 0; // a canvas or video: the whole frame takes the replay
+  int x = 0, y = 0, w = 0, h = 0;
+  int tex = dev->ops->fallback_lookup(dev->impl, key, &x, &y, &w, &h);
+  if (tex < 0) {
+    double scale = c->m.m[0] != 0.0 ? fabs(c->m.m[0]) : 1.0;
+    int ox = 0, oy = 0, ow = 0, oh = 0;
+    cairo_surface_t *crop = linux_gpu_raster_chunk(c, scale, pw, ph, &ox, &oy, &ow, &oh);
+    if (crop == NULL) return 1; // the chunk paints nothing
+    cairo_surface_flush(crop);
+    int stride = cairo_image_surface_get_stride(crop);
+    const unsigned char *data = cairo_image_surface_get_data(crop);
+    unsigned char *rgba = (unsigned char *)malloc((size_t)ow * (size_t)oh * 4u);
+    if (data == NULL || rgba == NULL) {
+      free(rgba);
+      cairo_surface_destroy(crop);
+      return 0;
+    }
+    // Cairo keeps premultiplied BGRA; the seam's fallback pixels are premultiplied RGBA.
+    for (int row = 0; row < oh; row++) {
+      const unsigned char *src = data + (size_t)row * (size_t)stride;
+      unsigned char *dst = rgba + (size_t)row * (size_t)ow * 4u;
+      for (int col = 0; col < ow; col++) {
+        dst[col * 4 + 0] = src[col * 4 + 2];
+        dst[col * 4 + 1] = src[col * 4 + 1];
+        dst[col * 4 + 2] = src[col * 4 + 0];
+        dst[col * 4 + 3] = src[col * 4 + 3];
+      }
+    }
+    cairo_surface_destroy(crop);
+    tex = dev->ops->fallback_texture(dev->impl, key, rgba, ow, oh, ox, oy);
+    free(rgba);
+    if (tex < 0) return 0;
+    x = ox;
+    y = oy;
+    w = ow;
+    h = oh;
+  }
+  if (!gpu_scene_place_image(s, x, y, w, h, tex, c->alpha)) return 0;
+  gpu_scene_note_fallback_span(s, c, key, (CompRect){x, y, w, h});
+  return 1;
+}
+
+static int linux_gpu_fallback_flush(void *ctx, GpuScene *s, GpuRasterDevice *dev) {
+  (void)ctx;
+  (void)s;
+  (void)dev;
+  return 1; // every raster was uploaded as it was made
+}
+
+static void linux_gpu_fallback_cancel(void *ctx, GpuScene *s) {
+  (void)ctx;
+  (void)s;
+}
+
+static const GpuHostHooks g_linux_gpu_hooks = {
+  NULL, NULL, linux_gpu_chunk_source, linux_gpu_text_emit, NULL, NULL, NULL, NULL,
+  linux_gpu_fallback_raster, linux_gpu_fallback_flush, linux_gpu_fallback_cancel,
+};
+
+/** Whether the snapshot takes the Vulkan raster. Opt-in on Linux: NATIVE_GPU_RASTER=1 asks for it,
+ *  as the switch always did here. The shared gpu_raster_on() now defaults on for the macOS raster,
+ *  which draws every frame the CoreGraphics path does, and this one does not yet. */
+static int linux_gpu_raster_on(void) {
+  const char *on = getenv("NATIVE_GPU_RASTER");
+  return on != NULL && strcmp(on, "1") == 0;
+}
+
+/** Makes the Vulkan backend and its rasterizer on first use; 0 when the machine has no usable
+ *  device (then every frame takes the Cairo path). */
+static int linux_gpu_ready(int pw, int ph) {
+  if (!linux_gpu_raster_on() || pw <= 0 || ph <= 0) return 0;
+  if (g_gpu_vk_dev != NULL) return 1;
+  char why[256] = {0};
+  g_gpu_vk_backend = comp_vulkan_backend(pw, ph, why, sizeof(why));
+  if (g_gpu_vk_backend == NULL) {
+    if (getenv("NATIVE_VK_DEBUG") != NULL) fprintf(stderr, "native: vk raster unavailable: %s\n", why);
+    return 0;
+  }
+  g_gpu_vk_dev = gpu_vulkan_create(g_gpu_vk_backend);
+  if (g_gpu_vk_dev == NULL) {
+    g_gpu_vk_backend->vt->destroy(g_gpu_vk_backend);
+    g_gpu_vk_backend = NULL;
+    return 0;
+  }
+  gpu_scene_init(&g_gpu_scene);
+  atexit(linux_gpu_shutdown);
+  return 1;
+}
+
+static void linux_gpu_shutdown(void) {
+  if (g_gpu_snap_tex >= 0 && g_gpu_vk_backend != NULL) {
+    g_gpu_vk_backend->vt->tex_destroy(g_gpu_vk_backend, g_gpu_snap_tex);
+  }
+  g_gpu_snap_tex = -1;
+  g_gpu_snap_w = 0;
+  g_gpu_snap_h = 0;
+  if (g_gpu_vk_dev != NULL) {
+    gpu_vulkan_destroy(g_gpu_vk_dev);
+    g_gpu_vk_dev = NULL;
+    gpu_scene_destroy(&g_gpu_scene);
+  }
+  if (g_gpu_vk_backend != NULL) {
+    g_gpu_vk_backend->vt->destroy(g_gpu_vk_backend);
+    g_gpu_vk_backend = NULL;
+  }
+}
+
+/** Draws the current display list into `target` through the Vulkan rasterizer. Answers 1 when the
+ *  whole frame was drawn; 0 when the scene cannot express it and the caller must replay. */
+static int linux_gpu_frame(int target, double scale, int pw, int ph, uint32_t background) {
+  if (g_gpu_vk_dev == NULL) return 0;
+  GpuRasterDevice *dev = g_gpu_vk_dev;
+  if (!dev->ops->begin_frame(dev->impl)) return 0;
+  dev->ops->fallback_begin_frame(dev->impl);
+  // The hooks carry the backend so the scene can ask for the same textures the rasterizer draws.
+  GpuHostHooks hooks = g_linux_gpu_hooks;
+  hooks.backend = g_gpu_vk_backend;
+  if (!gpu_scene_build(&g_gpu_scene, dev, &hooks, scale, pw, ph, background)) {
+    dev->ops->cancel_frame(dev->impl);
+    // The build may have filled fallback cache entries before it declined; age them like any
+    // other frame's, or a run of declined frames would hold every texture it ever made.
+    dev->ops->fallback_end_frame(dev->impl);
+    return 0;
+  }
+  if (!dev->ops->draw_scene(dev->impl, &g_gpu_scene, target, pw, ph)) {
+    dev->ops->cancel_frame(dev->impl);
+    dev->ops->fallback_end_frame(dev->impl);
+    return 0;
+  }
+  dev->ops->end_frame(dev->impl);
+  dev->ops->fallback_end_frame(dev->impl);
+  if (getenv("NATIVE_GPU_RASTER_STATS") != NULL) {
+    int entries = 0;
+    size_t bytes = 0;
+    gpu_vulkan_fallback_stats(dev, &entries, &bytes);
+    // The counter line the macOS rasterizer prints, so the scene tests read the same one.
+    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d\n",
+            g_gpu_scene.draw_count, g_gpu_scene.quad_count + g_gpu_scene.image_count,
+            g_gpu_scene.fallback_count);
+    fprintf(stderr, "native: gpu_vk_frame: draws=%d fallbacks=%d quad=%d image=%d entries=%d bytes=%zu\n",
+            g_gpu_scene.draw_count, g_gpu_scene.fallback_count, g_gpu_scene.quad_count,
+            g_gpu_scene.image_count, entries, bytes);
+  }
+  return 1;
+}
+
+/** The frame through the rasterizer, or NULL when it must replay. `out` is straight RGBA8. */
+static int linux_gpu_snapshot(unsigned char **out, double scale, int pw, int ph,
+                              uint32_t background) {
+  *out = NULL;
+  if (!linux_gpu_ready(pw, ph)) return 0;
+  // One target for every snapshot at this size: the backend keeps a texture slot and its device
+  // memory for good, so a fresh one per snapshot would run the table out and strand later
+  // snapshots on Cairo.
+  if (g_gpu_snap_tex < 0 || g_gpu_snap_w != pw || g_gpu_snap_h != ph) {
+    if (g_gpu_snap_tex >= 0) g_gpu_vk_backend->vt->tex_destroy(g_gpu_vk_backend, g_gpu_snap_tex);
+    g_gpu_snap_tex = g_gpu_vk_backend->vt->tex_create(g_gpu_vk_backend, pw, ph);
+    g_gpu_snap_w = pw;
+    g_gpu_snap_h = ph;
+    if (g_gpu_snap_tex < 0) return 0;
+  }
+  int tex = g_gpu_snap_tex;
+  int drew = linux_gpu_frame(tex, scale, pw, ph, background);
+  unsigned char *px = drew ? (unsigned char *)malloc((size_t)pw * (size_t)ph * 4u) : NULL;
+  int ok = px != NULL && g_gpu_vk_dev->ops->readback(g_gpu_vk_dev->impl, tex, px, pw * 4);
+  if (!ok) {
+    free(px);
+    return 0;
+  }
+  *out = px;
+  return 1;
+}
+
+
+#ifdef NATIVE_WINDOW_TEST
+/** The fallback raster's ink box for one text run under two inherited device clips. The test
+ *  asserts the ink starts at the intersection's inner edge, not at the union's. */
+int32_t host_test_gpu_raster_clip_box(int *ox, int *oy, int *ow, int *oh) {
+  host_begin(0x00000000u);
+  const uint8_t text[] = "Wild wide line";
+  host_text(text, sizeof(text) - 1, 4, 4, 12, 10, 400, 0xffffffffu, 0, 0, 0, 0);
+  CompWalkChunk c;
+  memset(&c, 0, sizeof(c));
+  c.list_id = -1;
+  c.first = 0;
+  c.count = 1;
+  c.alpha = 1.0f;
+  c.m = comp_matrix_identity();
+  c.clip_count = 2;
+  c.clips[0].x = 4;
+  c.clips[0].y = 0;
+  c.clips[0].w = 28;
+  c.clips[0].h = 24;
+  c.clips[1].x = 14;
+  c.clips[1].y = 0;
+  c.clips[1].w = 10;
+  c.clips[1].h = 24;
+  int x = 0, y = 0, w = 0, h = 0;
+  cairo_surface_t *crop = linux_gpu_raster_chunk(&c, 1.0, 32, 24, &x, &y, &w, &h);
+  if (crop == NULL) return 0;
+  cairo_surface_destroy(crop);
+  if (ox != NULL) *ox = x;
+  if (oy != NULL) *oy = y;
+  if (ow != NULL) *ow = w;
+  if (oh != NULL) *oh = h;
+  return 1;
+}
+#endif
+
+#else
+// A build without Vulkan headers has no GPU rasterizer: every snapshot is the Cairo picture, as
+// it was before the renderer existed.
+static int linux_gpu_snapshot(unsigned char **out, double scale, int pw, int ph,
+                              uint32_t background) {
+  (void)scale;
+  (void)pw;
+  (void)ph;
+  (void)background;
+  if (out != NULL) *out = NULL;
+  return 0;
+}
+#ifdef NATIVE_WINDOW_TEST
+int32_t host_test_gpu_raster_clip_box(int *ox, int *oy, int *ow, int *oh) {
+  (void)ox;
+  (void)oy;
+  (void)ow;
+  (void)oh;
+  return 0;
+}
+#endif
+#endif
+
 int32_t host_snapshot_composited(const uint8_t *path, size_t path_len, double width, double height, double scale) {
   if (path_len == 0 || path_len >= 4096) return 0;
   if (!(width > 0) || !(height > 0)) return 0;
@@ -9466,6 +10166,38 @@ int32_t host_snapshot_composited(const uint8_t *path, size_t path_len, double wi
         ? snapshot_write_rgba(name, surface) : snapshot_write_png(name, surface);
     cairo_surface_destroy(surface);
     return ok ? 1 : 0;
+  }
+  // The GPU rasterizer draws the same display list; a frame it cannot express (text until the
+  // glyph stage, canvases, shadows, ...) answers 0 here and takes the Cairo paths below whole.
+  unsigned char *gpu_px = NULL;
+  if (linux_gpu_snapshot(&gpu_px, scale, pw, ph, g_background)) {
+    cairo_surface_t *img = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
+    int ok = 0;
+    if (cairo_surface_status(img) == CAIRO_STATUS_SUCCESS) {
+      unsigned char *dst = cairo_image_surface_get_data(img);
+      int stride = cairo_image_surface_get_stride(img);
+      for (int y = 0; y < ph; y++) {
+        for (int x = 0; x < pw; x++) {
+          const unsigned char *src = gpu_px + ((size_t)y * (size_t)pw + (size_t)x) * 4u;
+          unsigned char *d = dst + (size_t)y * (size_t)stride + (size_t)x * 4u;
+          unsigned a = src[3];
+          // The readback is straight RGBA; a Cairo image surface keeps premultiplied BGRA.
+          d[0] = (unsigned char)(((unsigned)src[2] * a + 127u) / 255u);
+          d[1] = (unsigned char)(((unsigned)src[1] * a + 127u) / 255u);
+          d[2] = (unsigned char)(((unsigned)src[0] * a + 127u) / 255u);
+          d[3] = a;
+        }
+      }
+      cairo_surface_mark_dirty(img);
+      char name[4096];
+      memcpy(name, path, path_len);
+      name[path_len] = '\0';
+      ok = path_len >= 5 && memcmp(name + path_len - 5, ".rgba", 5) == 0
+          ? snapshot_write_rgba(name, img) : snapshot_write_png(name, img);
+    }
+    cairo_surface_destroy(img);
+    free(gpu_px);
+    if (ok) return 1;
   }
   cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
   if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {

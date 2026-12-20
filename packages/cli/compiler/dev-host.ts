@@ -9,7 +9,6 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { cacheRoot, hashFile, sdkDigest } from "./cache.ts";
 import { buildHostObjects, devBootSource, domGlobalsFor, findScriptc, hostBuildKey, linkScriptcTypes, nodeEnvDefine, runScriptc, writeProjectTsconfig, type ScriptcResult } from "./build.ts";
 import { runtimeClassNames, runtimeValueNames } from "./dom-globals.ts";
@@ -20,10 +19,12 @@ import { installedPackage } from "./installed.ts";
 import { importPath } from "./scripts.ts";
 import { BuildProgress } from "./progress.ts";
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+import { ROOT } from "./root.ts";
 const RUNTIME = join(ROOT, "runtime");
 
-/** A change to the host's generated sources bumps this: an old host answers nothing new. */
+/** The host format version. A change to the key's own shape, or to a host input no digest covers,
+ *  bumps this: an old host answers nothing new. A change to the generators of the host's sources
+ *  does not need a bump — devHostGeneratorDigest covers their code by content. */
 export const DEV_HOST_VERSION = 8;
 
 /** The page the host compiles its placeholder tables from: an empty document. The dev data file
@@ -66,8 +67,10 @@ export function libnodePackageName(): string | null {
   if (process.platform !== "darwin" && process.platform !== "linux") return null;
   if (process.arch !== "arm64" && process.arch !== "x64") return null;
   if (process.platform === "darwin") return `@scriptc/libnode-darwin-${process.arch}`;
-  const report = process.report?.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined;
-  return `@scriptc/libnode-linux-${process.arch}-${report?.header?.glibcVersionRuntime ? "gnu" : "musl"}`;
+  // musl's dynamic loader is /lib/ld-musl-<arch>.so.1; a glibc system has none. (Node's process
+  // report names the C library, but the compiled CLI has no process.report.)
+  const loader = `/lib/ld-musl-${process.arch === "arm64" ? "aarch64" : "x86_64"}.so.1`;
+  return `@scriptc/libnode-linux-${process.arch}-${existsSync(loader) ? "musl" : "gnu"}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -81,8 +84,12 @@ export const PREBUILT_SCHEMA = "native.dev-host.v1";
 /** The libc a Linux host is built against, or null on a platform that has no libc split. */
 export function devHostLibc(platform: NodeJS.Platform = process.platform): string | null {
   if (platform !== "linux") return null;
-  const report = process.report?.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined;
-  return report?.header?.glibcVersionRuntime ? "glibc" : "musl";
+  // scriptc has no lowering for process.report, and the musl loader's name is the same fact:
+  // a Linux system with it is a musl system and every other one is glibc.
+  const musl = process.arch === "arm64" || process.arch === "arm"
+    ? "/lib/ld-musl-aarch64.so.1"
+    : "/lib/ld-musl-x86_64.so.1";
+  return existsSync(musl) ? "musl" : "glibc";
 }
 
 /** The optional package that ships this platform's prebuilt dev host, or null where there is
@@ -262,6 +269,48 @@ function scriptcIdentity(): string {
   }
 }
 
+/** The compiler modules that generate the dev host's sources: the host and island module
+ *  writers, the globals module, the placeholder page's tables and the tables' field list. Their
+ *  code decides what the host is compiled from, so it is an input of the host like the runtime
+ *  is; hashing it by content means a generator fix changes the key instead of needing a manual
+ *  version bump. A published CLI ships no compiler sources, so its bundle of them stands in. */
+const DEV_HOST_GENERATORS = [
+  "compiler/dev-host.ts",
+  "compiler/build.ts",
+  "compiler/compile.ts",
+  "compiler/dom-globals.ts",
+  "compiler/globals.ts",
+  "compiler/fields.ts",
+];
+
+/** The content digest of the compiler code that generates the host's sources. Read on every call
+ *  so a checkout that edits a generator changes the key: devHostKey() memoizes the assembled key. */
+export function devHostGeneratorDigest(root: string): string {
+  const hash = createHash("sha256");
+  hash.update("native-dev-host-generators\0");
+  let sources = 0;
+  for (const rel of DEV_HOST_GENERATORS) {
+    let content: string;
+    try {
+      content = hashFile(join(root, rel));
+    } catch {
+      continue;
+    }
+    sources++;
+    hash.update(`${rel}\0${content}\0`);
+  }
+  // A checkout runs compiler/ directly; an installed CLI runs dist/native.js, which carries the
+  // same code bundled. Where the sources don't ship, the bundle is the generator to hash.
+  if (sources === 0) {
+    try {
+      hash.update(`dist/native.js\0${hashFile(join(root, "dist", "native.js"))}\0`);
+    } catch {
+      hash.update("no-generator\0");
+    }
+  }
+  return hash.digest("hex");
+}
+
 /** The key of the dev host this machine would build: every input that changes its code. The
  *  digest is taken once per process (the second `native dev` of a session answers in
  *  milliseconds); forgetDevHostKey() exists for tests that change an input. */
@@ -280,6 +329,9 @@ function computeDevHostKey(): string {
   hash.update(`native-dev-host\0${DEV_HOST_VERSION}\0${process.platform}\0${process.arch}\0`);
   // The whole SDK runtime and host, by content.
   hash.update(sdkDigest(ROOT));
+  hash.update("\0");
+  // The compiler code that writes the host's sources, by content: a generator fix is a new host.
+  hash.update(devHostGeneratorDigest(ROOT));
   hash.update("\0");
   hash.update(scriptcIdentity());
   hash.update("\0");

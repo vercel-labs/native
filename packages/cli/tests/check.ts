@@ -1,6 +1,7 @@
 // What the check command reports: it compiles the front end a build does, the module graph the
 // page's scripts import included. A class an imported module sets is still a class a rule can
-// match, so only rules nothing can match are reported as removed.
+// match, so only rules nothing can match are reported as removed. The scripts are type-checked
+// as a build checks them.
 //
 //   node tests/check.ts
 
@@ -64,6 +65,25 @@ const counts = /(\d+) nodes, (\d+) rules/.exec(r.stderr);
 ok("check counts the nodes and rules the build compiles",
   counts !== null && Number(counts[1]) === built.app.stats.elements && Number(counts[2]) === built.app.stats.rules,
   `${counts?.[0] ?? "no counts"}; the build compiles ${built.app.stats.elements} nodes, ${built.app.stats.rules} rules`);
+
+// A type error in a page's script is one a build stops on, so check reports it as an error.
+const typed = join(dir, "typed");
+mkdirSync(typed);
+writeFileSync(join(typed, "index.html"), `<!doctype html>
+<html>
+  <head><title>Typed</title></head>
+  <body><h1 id="out"></h1><script type="module" src="app.ts"></script></body>
+</html>`);
+writeFileSync(join(typed, "app.ts"), [
+  'const n: number = "x";',
+  'document.getElementById("out")!.textContent = String(n);',
+  "",
+].join("\n"));
+const t = spawnSync("node", ["compiler/cli.ts", "check", typed], { encoding: "utf8" });
+ok("a type error in a script fails the check", t.status === 1, t.stderr.slice(-500));
+ok("the type error is reported against the app's own file",
+  /app\.ts:1:\d+: error: .*Type 'string' is not assignable to type 'number'/.test(t.stderr), t.stderr);
+ok("the summary counts it", /\b1 errors\b/.test(t.stderr), t.stderr);
 
 if (failed > 0) {
   console.error(`\n${failed} failed`);
