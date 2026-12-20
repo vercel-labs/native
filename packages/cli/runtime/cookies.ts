@@ -20,7 +20,8 @@ import { hostStorageDir, hostStorageOpen } from "./host.ts";
 import { SqliteDb, SqliteStmt, SQLITE_ROW } from "./sqlite.ts";
 import { appDataName } from "./app-data.ts";
 import {
-  MAX_PER_DOMAIN, cookieAllowedFor, mayReplaceCookie, parseSetCookie, type CookieRecord, type CookieUrl,
+  MAX_PER_DOMAIN, cookieAllowedFor, mayStoreCookie, parseSetCookie,
+  type CookieRecord, type CookieUrl,
 } from "./cookie-rules.ts";
 
 /** The jar's cookies, loaded once; null until the first request that could carry one. */
@@ -183,8 +184,9 @@ export function storeSetCookie(url: CookieUrl, header: string): void {
   const parsed = parseSetCookie(url, header, Date.now());
   if (parsed === null) return;
   const previous = findStored(parsed.name, parsed.domain, parsed.path);
-  // A plain-http response can neither replace nor expire a cookie that was set Secure.
-  if (!mayReplaceCookie(previous, url)) return;
+  // A plain-http response can neither replace nor expire a cookie that was set Secure, nor shadow
+  // one with an overlapping name, domain and path (RFC 6265bis §5.6).
+  if (!mayStoreCookie(parsed, cookies, url)) return;
   if (previous !== null) removeStored(previous);
   if (parsed.expires !== 0 && parsed.expires <= Date.now()) {
     // An expiry in the past deletes: nothing is stored.

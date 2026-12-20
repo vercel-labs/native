@@ -67,10 +67,16 @@ export function originOfUrl(parts: CookieUrlParts): string {
   return protocol + "//" + host + ":" + port;
 }
 
-/** RFC 6265bis §5.4: a cookie received over a non-secure connection can't replace a cookie that
- *  was set Secure, and can't expire one either. */
-export function mayReplaceCookie(previous: CookieRecord | null, url: CookieUrl): boolean {
-  return previous === null || !previous.secure || isSecureForCookies(url);
+/** Whether a Set-Cookie may be stored beside the cookies the jar holds, as RFC 6265bis §5.6 says:
+ *  a cookie from a non-secure origin can neither replace nor expire a cookie held with Secure,
+ *  nor shadow one whose domain and path overlap it, since a longer path or a wider domain would
+ *  otherwise stand in front of the Secure one on every later request. */
+export function mayStoreCookie(next: CookieRecord, held: readonly CookieRecord[], url: CookieUrl): boolean {
+  if (isSecureForCookies(url)) return true;
+  for (let i = 0; i < held.length; i++) {
+    if (held[i].secure && cookiesOverlap(next, held[i])) return false;
+  }
+  return true;
 }
 
 /** Splits an http(s)/ws(s) URL string the way the jar reads one. The runtime parses a request
@@ -214,6 +220,16 @@ export function cookieAllowedFor(cookie: CookieRecord, url: CookieUrl, crossSite
     if (cookie.sameSite === "lax" && !(topLevel && safe)) return false;
   }
   return true;
+}
+
+/** Whether two cookies' names, domains and paths overlap, so one shadows the other: the domains
+ *  domain-match one another and the paths match one another, in either direction. This is the
+ *  test RFC 6265bis §5.6 uses to keep a plain-http response from shadowing a Secure cookie it
+ *  doesn't name exactly. */
+export function cookiesOverlap(a: CookieRecord, b: CookieRecord): boolean {
+  if (a.name !== b.name) return false;
+  if (!domainMatches(a.domain, b.domain) && !domainMatches(b.domain, a.domain)) return false;
+  return pathMatches(a.path, b.path) || pathMatches(b.path, a.path);
 }
 
 // ---------------------------------------------------------------------------

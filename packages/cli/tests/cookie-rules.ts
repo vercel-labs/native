@@ -14,7 +14,7 @@ import {
   parseSetCookie,
 } from "../runtime/cookie-rules.ts";
 import { PSL_COUNTS } from "../runtime/psl-data.ts";
-import { cookieUrlFromUrl, mayReplaceCookie, originOfUrl } from "../runtime/cookie-rules.ts";
+import { cookieUrlFromUrl, mayStoreCookie, originOfUrl } from "../runtime/cookie-rules.ts";
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
@@ -132,12 +132,21 @@ check("a backslash is a path separator, as the client parses it", backslash.host
 const upper = cookieUrlFromUrl(new URL("HTTP://EXAMPLE.COM.:8080/A"));
 check("case is normalized the same way for both", upper.host === "example.com" && originOfUrl(new URL("HTTP://EXAMPLE.COM.:8080/A")) === "http://example.com.:8080");
 
-// --- A plain connection can't replace or expire a Secure cookie.
+// --- A plain connection can't replace, expire or shadow a Secure cookie.
 const secureCookie = { ...cookie("/", "lax"), secure: true };
-check("a Secure cookie survives a plain response", !mayReplaceCookie(secureCookie, parseCookieUrl("http://example.com/")!));
-check("a Secure cookie is replaced over https", mayReplaceCookie(secureCookie, parseCookieUrl("https://example.com/")!));
-check("a non-secure cookie is replaced either way", mayReplaceCookie(cookie("/", "lax"), parseCookieUrl("http://example.com/")!));
-check("a new cookie is always stored", mayReplaceCookie(null, parseCookieUrl("http://example.com/")!));
+const plainAt = parseCookieUrl("http://site.example/")!;
+const secureAt = parseCookieUrl("https://site.example/")!;
+check("a Secure cookie survives a plain response that names it", !mayStoreCookie(secureCookie, [secureCookie], plainAt));
+check("a Secure cookie is replaced over https", mayStoreCookie(secureCookie, [secureCookie], secureAt));
+check("a plain response holds back a cookie with a longer path and the same name",
+  !mayStoreCookie({ ...cookie("/deeper", "lax") }, [secureCookie], plainAt));
+check("a plain response holds back a cookie for a wider domain and the same name",
+  !mayStoreCookie({ ...cookie("/", "lax"), domain: "example" }, [secureCookie], plainAt));
+check("a plain response stores a cookie with another name", mayStoreCookie({ ...cookie("/", "lax"), name: "other" }, [secureCookie], plainAt));
+check("a plain response stores a cookie whose path does not overlap",
+  mayStoreCookie({ ...cookie("/deep/ab", "lax") }, [{ ...cookie("/deep/a", "lax"), secure: true }], plainAt));
+check("a non-secure cookie is replaced either way", mayStoreCookie(cookie("/", "lax"), [cookie("/", "lax")], plainAt));
+check("a new cookie is stored beside the jar", mayStoreCookie(cookie("/", "lax"), [], plainAt));
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
