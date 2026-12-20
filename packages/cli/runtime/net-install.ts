@@ -185,7 +185,8 @@ async function cookieFetch(url: string, init: any): Promise<any> {
       if (name === "cookie" || name === "cookie2") continue;
       outgoing.push(pairs[i]);
     }
-    const cookie = cookieHeader(parts, credentials, crossSite, method);
+    // A fetch is no top-level navigation, so a cross-site hop takes no Lax cookie either.
+    const cookie = cookieHeader(parts, credentials, crossSite, method, false);
     if (cookie !== "") outgoing.push(["cookie", cookie]);
 
     const native = await nativeFetch(current.href, {
@@ -269,7 +270,7 @@ function connectWithJar(this: any): void {
     "Sec-WebSocket-Key": this.key,
   };
   if (this.protocols.length > 0) headers["Sec-WebSocket-Protocol"] = this.protocols.join(", ");
-  const cookie = cookieHeader(parts, "same-origin", false, "GET");
+  const cookie = cookieHeader(parts, "same-origin", false, "GET", false);
   if (cookie !== "") headers["Cookie"] = cookie;
   const options = { host: parsed.hostname, port: port, path: path, headers };
   let req: ClientRequest;

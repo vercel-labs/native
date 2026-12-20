@@ -10,7 +10,8 @@ import type { CookieUrl } from "./cookie-rules.ts";
 export interface NetworkBridge {
   /** The host fetch, with the jar's cookies and its own redirect loop. */
   fetch(url: string, init: any): Promise<any>;
-  cookieHeader(url: CookieUrl, credentials: string, crossSite: boolean, method: string): string;
+  cookieHeader(url: CookieUrl, credentials: string, crossSite: boolean, method: string,
+    topLevel: boolean): string;
   storeSetCookies(url: CookieUrl, headers: readonly string[]): void;
 }
 

@@ -198,16 +198,20 @@ export function pathMatches(requestPath: string, cookiePath: string): boolean {
 }
 
 /** Whether a cookie `url` may send, as RFC 6265bis §5.4 and SameSite say. `crossSite` is a
- *  request a cross-site redirect made: Strict cookies are held back, and Lax ones only go on a
- *  safe method. */
-export function cookieAllowedFor(cookie: CookieRecord, url: CookieUrl, crossSite: boolean, method: string, now: number): boolean {
+ *  request a cross-site redirect made, and `topLevel` says the request is a top-level navigation:
+ *  Strict cookies are held back on a cross-site hop, and Lax ones go only on a top-level
+ *  navigation with a safe method. A script's fetch, XHR or EventSource request is no top-level
+ *  navigation whatever its method, so its Lax cookies stay behind on that hop. */
+export function cookieAllowedFor(cookie: CookieRecord, url: CookieUrl, crossSite: boolean,
+  method: string, topLevel: boolean, now: number): boolean {
   if (cookie.expires !== 0 && cookie.expires <= now) return false;
   if (cookie.hostOnly ? url.host !== cookie.domain : !domainMatches(url.host, cookie.domain)) return false;
   if (!pathMatches(url.path, cookie.path)) return false;
   if (cookie.secure && !isSecureForCookies(url)) return false;
   if (crossSite) {
     if (cookie.sameSite === "strict") return false;
-    if (cookie.sameSite === "lax" && method !== "GET" && method !== "HEAD") return false;
+    const safe = method === "GET" || method === "HEAD";
+    if (cookie.sameSite === "lax" && !(topLevel && safe)) return false;
   }
   return true;
 }

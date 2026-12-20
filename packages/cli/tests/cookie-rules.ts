@@ -51,10 +51,10 @@ check("an IP doesn't match a suffix of itself", !domainMatches("127.0.0.1", "0.0
 check("the default path is the request's directory", defaultPath("/a/b/c") === "/a/b" && defaultPath("/x") === "/" && defaultPath("/") === "/");
 check("a cookie path matches itself and below it", cookieAllowedFor(
   { name: "a", value: "1", domain: "e.com", hostOnly: true, path: "/deep", secure: false, httpOnly: false, sameSite: "lax", expires: 0, created: 0 },
-  parseCookieUrl("http://e.com/deep/x")!, false, "GET", 1));
+  parseCookieUrl("http://e.com/deep/x")!, false, "GET", false, 1));
 check("a cookie path doesn't match a sibling whose name shares its prefix", !cookieAllowedFor(
   { name: "a", value: "1", domain: "e.com", hostOnly: true, path: "/deep", secure: false, httpOnly: false, sameSite: "lax", expires: 0, created: 0 },
-  parseCookieUrl("http://e.com/deeper")!, false, "GET", 1));
+  parseCookieUrl("http://e.com/deeper")!, false, "GET", false, 1));
 
 // --- The Set-Cookie grammar and the security rules.
 const NOW = Date.UTC(2026, 0, 1);
@@ -106,15 +106,19 @@ const cookie = (path: string, sameSite: string, secure = false) => ({
   secure: secure, httpOnly: false, sameSite: sameSite, expires: 0, created: 1,
 });
 const at = parseCookieUrl("https://sub.site.example/x")!;
-check("a first-party request sends every SameSite", ["strict", "lax", "none"].every((mode) => cookieAllowedFor(cookie("/", mode), at, false, "POST", 2)));
-check("a cross-site GET sends Lax and None, not Strict",
-  !cookieAllowedFor(cookie("/", "strict"), at, true, "GET", 2)
-  && cookieAllowedFor(cookie("/", "lax"), at, true, "GET", 2)
-  && cookieAllowedFor(cookie("/", "none"), at, true, "GET", 2));
-check("a cross-site POST holds Lax back too",
-  !cookieAllowedFor(cookie("/", "lax"), at, true, "POST", 2) && cookieAllowedFor(cookie("/", "none"), at, true, "POST", 2));
-check("a Secure cookie isn't sent over http", !cookieAllowedFor(cookie("/", "lax", true), parseCookieUrl("http://site.example/")!, false, "GET", 2));
-check("an expired cookie isn't sent", !cookieAllowedFor({ ...cookie("/", "lax"), expires: 10 }, at, false, "GET", 20));
+check("a first-party request sends every SameSite", ["strict", "lax", "none"].every((mode) => cookieAllowedFor(cookie("/", mode), at, false, "POST", false, 2)));
+check("a cross-site hop holds back Strict, and Lax too: a script's request is no navigation",
+  !cookieAllowedFor(cookie("/", "strict"), at, true, "GET", false, 2)
+  && !cookieAllowedFor(cookie("/", "lax"), at, true, "GET", false, 2)
+  && cookieAllowedFor(cookie("/", "none"), at, true, "GET", false, 2));
+check("a cross-site top-level navigation sends Lax on a safe method",
+  cookieAllowedFor(cookie("/", "lax"), at, true, "GET", true, 2)
+  && cookieAllowedFor(cookie("/", "lax"), at, true, "HEAD", true, 2));
+check("a cross-site top-level navigation holds Lax back on a POST",
+  !cookieAllowedFor(cookie("/", "lax"), at, true, "POST", true, 2)
+  && cookieAllowedFor(cookie("/", "none"), at, true, "POST", true, 2));
+check("a Secure cookie isn't sent over http", !cookieAllowedFor(cookie("/", "lax", true), parseCookieUrl("http://site.example/")!, false, "GET", false, 2));
+check("an expired cookie isn't sent", !cookieAllowedFor({ ...cookie("/", "lax"), expires: 10 }, at, false, "GET", false, 20));
 
 // --- The parsed URL the client uses is the one the jar reads: IDNA, case, trailing dot, userinfo,
 // backslashes, and ports all agree.

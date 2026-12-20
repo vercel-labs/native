@@ -169,8 +169,8 @@ async function main(): Promise<void> {
   await fetch(BASE + "/samesite-lax");
   await fetch(BASE + "/samesite-none");
   log("samesite direct [" + (await seen(BASE)) + "]");
-  // A hop to another site and back: the final request is cross-site, where Strict is withheld
-  // and Lax only goes on a safe method.
+  // A hop to another site and back: the final request is cross-site, so Strict and Lax are both
+  // withheld — a script's request is no top-level navigation, whatever its method.
   log("crosssite [" + (await crossSeen()) + "]");
   // A port change is a new origin but the same site: Fetch drops Authorization, SameSite still
   // sees a first-party request.
@@ -272,7 +272,7 @@ const EXPECTED = [
   "redirect [__Host-ok,p,r,sid]",
   "expired [__Host-ok,p,r]",
   "samesite direct [__Host-ok,lx,n,p,r,st]",
-  "crosssite [__Host-ok,lx,n,p,r]",
+  "crosssite [n]",
   "hop-port auth [] cookie [__Host-ok,lx,n,p,r,st]",
   "ws open true",
   "ws sent [__Host-ok,lx,n,p,r,st]",

@@ -215,15 +215,18 @@ export function storeSetCookies(url: CookieUrl, headers: readonly string[]): voi
 
 /** The Cookie request header for `urlText`, or "" when no cookie matches. `crossSite` is true for
  *  a request a cross-site redirect made, where SameSite=Strict cookies are withheld and
- *  SameSite=Lax ones only go on a safe method, as Chrome sends them. */
-export function cookieHeader(url: CookieUrl, credentials: string, crossSite: boolean, method: string): string {
+ *  SameSite=Lax ones go only on a top-level navigation with a safe method, as Chrome sends them.
+ *  Every request this jar serves is script-made, so `topLevel` is false at each of them today;
+ *  the parameter is what the rule reads. */
+export function cookieHeader(url: CookieUrl, credentials: string, crossSite: boolean, method: string,
+  topLevel: boolean): string {
   if (credentials === "omit") return "";
   ensureOpen();
   if (cookies === null) return "";
   const now = Date.now();
   const chosen: CookieRecord[] = [];
   for (let i = 0; i < cookies.length; i++) {
-    if (cookieAllowedFor(cookies[i], url, crossSite, method, now)) chosen.push(cookies[i]);
+    if (cookieAllowedFor(cookies[i], url, crossSite, method, topLevel, now)) chosen.push(cookies[i]);
   }
   if (chosen.length === 0) return "";
   // RFC 6265bis §5.4: longer paths first, then older cookies first.
