@@ -31,9 +31,12 @@ if (libnodePack() === null) {
 }
 
 const wanted = process.argv.slice(2);
+// Only a directory that holds a page is an app: examples/_fonts is the shared font kit the apps
+// import, and a directory with no index.html has nothing for the dev command to open.
 const names = readdirSync(EXAMPLES, { withFileTypes: true })
   .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
   .map((entry) => entry.name)
+  .filter((name) => existsSync(join(EXAMPLES, name, "index.html")))
   .filter((name) => wanted.length === 0 || wanted.includes(name))
   .sort();
 if (names.length === 0) {
