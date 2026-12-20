@@ -54,7 +54,7 @@ import { hostCanvasCreate, hostCanvasResize, hostGlAttach, hostGlSetAlpha, hostG
   hostGlUniform3ui, hostGlUniform4ui } from "./host.ts";
 import { Event } from "./dom.ts";
 import type { HTMLCanvasElement } from "./dom.ts";
-import { invalidatePaint } from "./invalidation.ts";
+import { invalidatePaintOf } from "./invalidation.ts";
 
 // The array types the API accepts as data: typed arrays, or plain arrays when the page has them.
 type GlView = Float32Array | Uint8Array | Uint16Array | Uint32Array | Int32Array;
@@ -1109,7 +1109,7 @@ export class WebGL2RenderingContext {
     hostCanvasResize(this.hostId, w, h);
     hostGlAttach(this.hostId, w, h, this.depthBuffer ? 1 : 0, this.stencilBuffer ? 1 : 0,
                  this.antialiasBuffer ? 1 : 0);
-    invalidatePaint();
+    invalidatePaintOf(this.canvas);
   }
 
   getContextAttributes(): WebGLContextAttributes {
@@ -2083,27 +2083,27 @@ export class WebGL2RenderingContext {
   // Drawing. The canvas is repainted after every change to the drawing buffer.
   drawArrays(mode: number, first: number, count: number): void {
     hostGlDrawArrays(this.hostId, mode, first, count);
-    invalidatePaint();
+    invalidatePaintOf(this.canvas);
   }
 
   drawElements(mode: number, count: number, type: number, offset: number): void {
     hostGlDrawElements(this.hostId, mode, count, type, offset);
-    invalidatePaint();
+    invalidatePaintOf(this.canvas);
   }
 
   drawArraysInstanced(mode: number, first: number, count: number, instanceCount: number): void {
     hostGlDrawArraysInstanced(this.hostId, mode, first, count, instanceCount);
-    invalidatePaint();
+    invalidatePaintOf(this.canvas);
   }
 
   drawElementsInstanced(mode: number, count: number, type: number, offset: number, instanceCount: number): void {
     hostGlDrawElementsInstanced(this.hostId, mode, count, type, offset, instanceCount);
-    invalidatePaint();
+    invalidatePaintOf(this.canvas);
   }
 
   clear(mask: number): void {
     hostGlClear(this.hostId, mask);
-    invalidatePaint();
+    invalidatePaintOf(this.canvas);
   }
 
   clearColor(red: number, green: number, blue: number, alpha: number): void {

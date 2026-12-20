@@ -48,6 +48,20 @@ function wavBytes(): Uint8Array {
   return bytes;
 }
 
+function longWavBytes(minutes: number): Uint8Array {
+  const rate = 44100, channels = 2, frames = minutes * 60 * rate;
+  const block = channels * 2;
+  const bytes = new Uint8Array(44 + frames * block);
+  const put16 = (o: number, v: number) => { bytes[o] = v & 255; bytes[o + 1] = (v >> 8) & 255; };
+  const put32 = (o: number, v: number) => { put16(o, v & 65535); put16(o + 2, v >> 16); };
+  const text = (o: number, s: string) => { for (let i = 0; i < s.length; i++) bytes[o + i] = s.charCodeAt(i); };
+  text(0, "RIFF"); put32(4, 36 + frames * block); text(8, "WAVE");
+  text(12, "fmt "); put32(16, 16); put16(20, 1); put16(22, channels); put32(24, rate);
+  put32(28, rate * block); put16(32, block); put16(34, 16);
+  text(36, "data"); put32(40, frames * block);
+  return bytes;
+}
+
 async function main(): Promise<void> {
   // A sine through a gain, against the same sine computed here.
   const context = new OfflineAudioContext(2, 4800, 48000);
@@ -235,6 +249,30 @@ async function main(): Promise<void> {
   decodedSource.start(0);
   const played = (await decodeContext.startRendering()).getChannelData(0);
   ok("decode plays", near(played[1], 0.25, 1e-5), "v=" + n(played[1]));
+
+  // A file whose rate is outside Web Audio's range is refused before anything is decoded, and the
+  // context still decodes the next file.
+  const slowWav = wavBytes();
+  slowWav[24] = 1;
+  slowWav[25] = 0;
+  slowWav[26] = 0;
+  slowWav[27] = 0;
+  let refused = false;
+  try {
+    await decodeContext.decodeAudioData(slowWav.buffer as ArrayBuffer);
+  } catch (error) {
+    refused = error instanceof Error && /EncodingError/.test(error.message);
+  }
+  ok("decode rejects an out-of-range sample rate", refused, String(refused));
+  const afterRefusal = await decodeContext.decodeAudioData(wavBytes().buffer as ArrayBuffer);
+  ok("decode still works after a refusal", afterRefusal.length === 4 && afterRefusal.sampleRate === 8000,
+    afterRefusal.length + "/" + afterRefusal.sampleRate);
+
+  // A ten-minute 44.1 kHz stereo WAV decodes in full, the length a browser decodes without complaint.
+  const longContext = new OfflineAudioContext(1, 1, 44100);
+  const long = await longContext.decodeAudioData(longWavBytes(10).buffer as ArrayBuffer);
+  ok("decode ten minutes", long.length === 10 * 60 * 44100 && long.sampleRate === 44100 && long.numberOfChannels === 2,
+    long.length + "/" + long.sampleRate + "/" + long.numberOfChannels);
 
   // The compressed decoders, through fetch so the app's bundled file reaches decodeAudioData.
   const fileContext = new OfflineAudioContext(1, 1, 44100);
