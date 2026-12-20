@@ -1477,12 +1477,15 @@ export class WebGL2RenderingContext {
     const lastRowBytes = this.unpackRowLength > 0 && this.unpackRowLength !== width
       ? width * bytesPerPixel : rowBytes;
     const paddedRowBytes = rowBytes + (alignment - (rowBytes % alignment)) % alignment;
+    // A span the double arithmetic can no longer hold exactly is not a view's length: the driver's
+    // own error is the right answer for a region that large.
+    const exact = (span: number): number => (span <= 9007199254740992 ? span : -1);
     if (!threeDimensional) {
       // A 2D upload ignores UNPACK_IMAGE_HEIGHT and UNPACK_SKIP_IMAGES, as Chrome does.
       const imageBytes = paddedRowBytes * (height - 1) + lastRowBytes;
       const skipBytes = this.unpackSkipRows * paddedRowBytes +
         this.unpackSkipPixels * bytesPerPixel;
-      return imageBytes + skipBytes;
+      return exact(imageBytes + skipBytes);
     }
     // A 3D upload reads its region out of a source image UNPACK_IMAGE_HEIGHT rows tall (the region
     // height when that is 0). The rows it skips are inside that image, so a region that would run
@@ -1493,8 +1496,8 @@ export class WebGL2RenderingContext {
     // every later image follows a whole image (skip images before it too).
     const imageStride = paddedRowBytes * imageHeight;
     const regionBytes = paddedRowBytes * (this.unpackSkipRows + height - 1) + lastRowBytes;
-    return this.unpackSkipImages * imageStride + (depth - 1) * imageStride + regionBytes +
-      this.unpackSkipPixels * bytesPerPixel;
+    return exact(this.unpackSkipImages * imageStride + (depth - 1) * imageStride + regionBytes +
+      this.unpackSkipPixels * bytesPerPixel);
   }
 
   /** Whether a pixel view holds the bytes the region needs. A shorter one is INVALID_OPERATION

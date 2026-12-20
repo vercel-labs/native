@@ -17,6 +17,7 @@ const cc = spawnSync("cc", [
   "-I", "host",
   "-o", exe,
   "tests/webgl-upload-bounds.c",
+  "-lm",
 ], { stdio: "inherit" });
 if (cc.status !== 0) {
   console.error("native: could not build the WebGL upload bounds test (a C compiler and its sanitizer runtime are needed)");

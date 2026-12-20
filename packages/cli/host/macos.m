@@ -5669,14 +5669,36 @@ void host_gl_tex_image_2d_null(int32_t id, double target, double level, double i
   host_gl_tex_image_2d(id, target, level, internal, w, h, border, format, type, NULL, 0);
 }
 
+/**
+ * The pixel-unpack state the driver will read this upload with. The host sets the alignment to 1
+ * and leaves the row length, image height and the three skips as the runtime last set them, so the
+ * byte count below walks the view exactly as the driver does.
+ */
+static GlUnpack gl_current_unpack(void) {
+  GlUnpack u;
+  GLint v = 0;
+  u.alignment = 1u;
+  // The enums by value, since the GL headers here don't all name them: UNPACK_ROW_LENGTH,
+  // UNPACK_IMAGE_HEIGHT, UNPACK_SKIP_ROWS, UNPACK_SKIP_PIXELS and UNPACK_SKIP_IMAGES.
+  glGetIntegerv(0x0CF2, &v); u.row_length = v > 0 ? (unsigned)v : 0u;
+  glGetIntegerv(0x806E, &v); u.image_height = v > 0 ? (unsigned)v : 0u;
+  glGetIntegerv(0x0CF3, &v); u.skip_rows = v > 0 ? (unsigned)v : 0u;
+  glGetIntegerv(0x0CF4, &v); u.skip_pixels = v > 0 ? (unsigned)v : 0u;
+  glGetIntegerv(0x806D, &v); u.skip_images = v > 0 ? (unsigned)v : 0u;
+  return u;
+}
+
 void host_gl_tex_image_3d(int32_t id, double target, double level, double internal, double w, double h, double depth,
                           double border, double format, double type, const uint8_t *data, size_t n) {
   GlCanvas *g = gl_at(id);
   if (!gl_ready(g)) return;
   // The runtime checked the view before calling; check again here, because the driver reads the
   // whole region from this pointer and must never be handed one that does not cover it.
-  if (n != 0 && !gl_upload_fits(w, h, depth, format, type, n)) return;
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  if (n != 0) {
+    const GlUnpack unpack = gl_current_unpack();
+    if (!gl_upload_fits(w, h, depth, format, type, n, &unpack)) return;
+  }
   glTexImage3D((GLenum)target, (GLint)level, (GLint)internal, (GLsizei)w, (GLsizei)h, (GLsizei)depth,
                (GLint)border, (GLenum)format, (GLenum)type, n ? data : NULL);
 }
@@ -6686,8 +6708,11 @@ void host_gl_tex_sub_image_3d(int32_t id, double target, double level, double x,
                               const uint8_t *data, size_t n) {
   GlCanvas *g = gl_at(id);
   if (!gl_ready(g)) return;
-  if (n != 0 && !gl_upload_fits(w, h, depth, format, type, n)) return;
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  if (n != 0) {
+    const GlUnpack unpack = gl_current_unpack();
+    if (!gl_upload_fits(w, h, depth, format, type, n, &unpack)) return;
+  }
   glTexSubImage3D((GLenum)target, (GLint)level, (GLint)x, (GLint)y, (GLint)z, (GLsizei)w, (GLsizei)h,
                   (GLsizei)depth, (GLenum)format, (GLenum)type, n ? data : NULL);
 }
