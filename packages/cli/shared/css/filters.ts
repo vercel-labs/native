@@ -33,6 +33,12 @@ function splitFunctions(text: string): string[] {
       cur = "";
       continue;
     }
+    if (depth === 0 && ch === ")" && cur !== "") {
+      // A filter list needs no space between its functions: the ")" that closes one ends it.
+      out.push(cur + ")");
+      cur = "";
+      continue;
+    }
     cur += ch;
   }
   if (cur !== "") out.push(cur);

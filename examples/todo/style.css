@@ -1,8 +1,12 @@
+/* The example's text: a bundled face so the smoke test measures the same metrics on every
+   platform, rather than the host's system-ui font. */
+@font-face { font-family: "Todo Sans"; src: url("NotoSans-Variable-Subset.ttf"); }
+
 * { box-sizing: border-box; }
 
 body {
 
-  font-family: system-ui;
+  font-family: "Todo Sans", system-ui;
   margin: 0;
   height: 100vh;
   background: #fafafa;

@@ -245,9 +245,18 @@ static void soft_destroy(CompBackend *b) {
   free(b);
 }
 
+/** The software backend has no GPU blur: a backdrop frame keeps the host's flat replay. */
+static int soft_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip,
+                              const CompRoundClip *rounds, int nrounds, const double *pre_color,
+                              float sigma, int taps, float radius, const double *color) {
+  (void)b; (void)rect; (void)clip; (void)rounds; (void)nrounds; (void)pre_color; (void)sigma;
+  (void)taps; (void)radius; (void)color;
+  return 0;
+}
+
 static const CompBackendVTable SOFT_VT = {
   soft_tex_create, soft_tex_upload, soft_tex_destroy, soft_pass_begin,
-  soft_draw_quad, soft_fill_rect, soft_readback, soft_present, soft_destroy,
+  soft_draw_quad, soft_backdrop_blur, soft_fill_rect, soft_readback, soft_present, soft_destroy,
 };
 
 /** Creates a software backend; the caller owns it and destroys it through the vtable. */

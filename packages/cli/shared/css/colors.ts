@@ -918,7 +918,7 @@ export function interpolateColor(c0: number, c1: number, t: number, space: numbe
 // custom property where the element's scheme is known (see runtime/system-colors.ts).
 
 /** The system colours of CSS Color 4, and the deprecated names, as the name each resolves through. */
-export const SYSTEM_COLOR_NAMES: Record<string, string> = {
+export const SYSTEM_COLOR_NAMES: Record<string, string | undefined> = {
   canvas: "canvas", canvastext: "canvastext", linktext: "linktext", visitedtext: "visitedtext",
   activetext: "activetext", buttonface: "buttonface", buttontext: "buttontext",
   buttonborder: "buttonborder", field: "field", fieldtext: "fieldtext", highlight: "highlight",

@@ -365,9 +365,12 @@ export function parseHtml(src: string, file: string, diags: Diagnostics, kind: "
         else j++;
       }
       const el: HElement = { kind: "element", tag, attrs, children: [], line, col };
-      // A tag <head> can't hold ends it: the browser closes the head there.
+      // A tag <head> can't hold ends it: the browser closes the head there. Content inside a
+      // <template> is the template's, wherever the template sits — a <p> in a template in the
+      // head stays in the template's content, as a browser keeps it.
       if (!HEAD_CONTENT.has(tag)) {
         for (let s = stack.length - 1; s > 0; s--) {
+          if (stack[s].tag === "template") break;
           if (stack[s].tag !== "head") continue;
           stack.length = s;
           break;
@@ -472,6 +475,15 @@ export function parseHtml(src: string, file: string, diags: Diagnostics, kind: "
       holder.dropNewline = false;
       if (text.startsWith("\r\n")) text = text.slice(2);
       else if (text.startsWith("\n")) text = text.slice(1);
+    }
+    // Non-space text while the head is still the current node closes it and starts the body, as a
+    // browser's "in head" mode does: a page that writes its text after <title>/<link> with no
+    // <body> tag has that text in the body, not in the head it would never render.
+    if (kind === "html" && top().tag === "head" && /\S/.test(text)) {
+      for (let s = stack.length - 1; s > 0; s--) {
+        if (stack[s].tag === "head") { stack.length = s; break; }
+      }
+      stack.push(enterBody(line, col));
     }
     // Text under <html> with no body yet builds the implicit body too: a browser puts the page's
     // text in the body, and the box it makes (a flex or grid item, say) has to exist for layout.

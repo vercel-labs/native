@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="native-window" content="width=1200, height=800">
+  <title>Orbit · a launch in four moves</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="page">
+    <canvas id="scene" aria-hidden="true"></canvas>
+    <header class="bar">
+      <span class="mark">Orbit</span>
+      <nav id="dots" aria-label="Chapters"></nav>
+      <p id="progress" class="progress">01 / 04</p>
+    </header>
+    <main>
+      <section class="chapter" data-chapter="0">
+        <div class="copy">
+          <p class="kicker">Chapter one</p>
+          <h1>Come closer.</h1>
+          <p class="lede">A small satellite, a long way out. Scroll and the camera closes in.</p>
+          <p class="hint">Scroll to begin ↓</p>
+        </div>
+      </section>
+      <section class="chapter" data-chapter="1">
+        <div class="copy">
+          <p class="kicker">Chapter two</p>
+          <h2 id="chapter">Assemble</h2>
+          <p class="lede">The dish unfolds and the panels swing out, part by part, as the page turns.</p>
+        </div>
+      </section>
+      <section class="chapter" data-chapter="2">
+        <div class="copy">
+          <p class="kicker">Chapter three</p>
+          <h2>Orbit</h2>
+          <p class="lede">One slow turn around the body; the ring is a separate pass, lit from the side.</p>
+        </div>
+      </section>
+      <section class="chapter" data-chapter="3">
+        <div class="copy">
+          <p class="kicker">Chapter four</p>
+          <h2>Signal</h2>
+          <p class="lede">The antenna comes alive. Drag anywhere to nudge the view; scroll still owns the path.</p>
+          <p class="hint" id="state">Ready</p>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="app.ts"></script>
+</body>
+</html>

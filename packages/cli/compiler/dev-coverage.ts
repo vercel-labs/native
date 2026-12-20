@@ -10,15 +10,15 @@
 // for the generated project a build compiles, without compiling or linking anything.
 
 import { spawn } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
-import type { AppBuild } from "./build.ts";
-import { findScriptc, jsxSettings, nodeTypesInstalled, prepareAnalysisProject } from "./build.ts";
-import { domGlobalsModule } from "./dom-globals.ts";
+import { existsSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { ensureBuildSubdir, prepareBuildDir, removeBuildPath, writeBuildFile } from "./build-dir.ts";
+import { FEATURES_FILE } from "./features.ts";
+import type { AppBuild, SourceLine } from "./build.ts";
+import { appNamesDomLib, classicScriptsTypeChecked, declarationsLoadDomLib, domGlobalsFor, findScriptc, jsxSettings, prepareAnalysisProject, writeBuildTsconfigFor, writeClassicScripts } from "./build.ts";
 import { importPath } from "./scripts.ts";
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+import { ROOT } from "./root.ts";
 const RUNTIME = join(ROOT, "runtime");
 
 /** One thing the compiler reports about the app: an error, a warning, or a note. */
@@ -44,17 +44,41 @@ function projectDir(appDir: string): string {
 }
 
 /**
+ * Where each line of the classic scripts' module was written, by that module's path: the dev
+ * command writes a project per edit and analyzes the one it just wrote, so the last one written is
+ * the one a finding belongs to.
+ */
+const classicOrigins = new Map<string, readonly (SourceLine | null)[]>();
+
+/** The app's own line a line of the classic scripts' module came from, or null for a line the
+ *  module's writer added. */
+function classicSourceLine(file: string, line: number): SourceLine | null {
+  const origins = classicOrigins.get(file);
+  if (origins === undefined || line < 1 || line > origins.length) return null;
+  return origins[line - 1];
+}
+
+/**
  * Writes the analysis project for the app and returns its entry, or null when the page has no
- * module scripts with files to analyze. The sources are imported where they sit, so the app's
- * own node_modules and tsconfig-visible packages resolve as they do in a build.
+ * scripts a build type-checks. The sources are imported where they sit, so the app's own
+ * node_modules and tsconfig-visible packages resolve as they do in a build.
  */
 export function writeCoverageProject(built: AppBuild): string | null {
   const appDir = built.appDir;
   const scripts = built.app.scripts.filter((s) => s.module && s.path !== null).map((s) => s.path!);
+  // The page's classic scripts are compiled in one module of their own (see writeClassicScripts),
+  // which the build type-checks when they are all TypeScript. Importing that module analyzes them
+  // as the build does, sharing one scope, so an error a build stops on is one this reports. A page
+  // whose scripts are all classic has nothing else to analyze.
+  const classic = built.app.scripts.filter((s) => !s.module);
+  const classicChecked = classicScriptsTypeChecked(classic);
+  const buildDir = prepareBuildDir(appDir);
   const dir = projectDir(appDir);
-  rmSync(dir, { recursive: true, force: true });
-  if (scripts.length === 0) return null;
-  mkdirSync(dir, { recursive: true });
+  // The analysis project is this build's own directory: a link left at it is unlinked itself and
+  // the directory made again, so the analysis never reads or writes through it.
+  removeBuildPath(buildDir, dir);
+  if (scripts.length === 0 && !classicChecked) return null;
+  ensureBuildSubdir(buildDir, "coverage");
   // The app's sources as a build writes them: copies whose DOM names are imports of the runtime's
   // own values (a build binds them that way; an app file run as a module would otherwise have no
   // `document` at all), and the dependencies they reach copied beside them.
@@ -67,25 +91,47 @@ export function writeCoverageProject(built: AppBuild): string | null {
     // falls back to the app's own import source.
   }
   const files = scripts.map((file) => join(srcOut, relative(appDir, file)));
-  writeFileSync(join(dir, "dom-globals.ts"), domGlobalsModule(RUNTIME, nodeTypesInstalled(join(appDir, ".native"))));
+  // The one module the page's classic scripts share, written as a build writes it, with the line
+  // of the app's own source each of its lines came from.
+  const classicFiles = classicChecked
+    ? writeClassicScripts(srcOut, classic, built.app.handlers, appDir, built.htmlPath)
+    : null;
+  if (classicFiles !== null) classicOrigins.set(classicFiles.file, classicFiles.origins);
+  // As a build does: a copied declaration that asks for the browser's DOM library declares the
+  // names dom-globals.ts would, and two declarations of them can't coexist (see
+  // declarationsLoadDomLib), so the DOM is left to that library.
+  // The same rule a build uses: the runtime's DOM names are written only when the copied
+  // declarations don't bring the browser library and the app's own tsconfig doesn't ask for it
+  // either. A non-JSX app with `lib: ["esnext", "dom"]` gets the DOM from its tsconfig, so the
+  // aliases would collide with it — and `native check` would reject what the build accepts.
+  const domGlobals = !declarationsLoadDomLib(srcOut) && (jsxImportSource !== null || !appNamesDomLib(appDir));
+  if (domGlobals) writeBuildFile(buildDir, join(dir, "dom-globals.ts"), domGlobalsFor(buildDir));
+  else removeBuildPath(buildDir, join(dir, "dom-globals.ts"));
   const entry = join(dir, "entry.ts");
-  writeFileSync(entry, [
-    "// Generated by native dev: the page's module scripts, typed the way the release build types",
+  writeBuildFile(buildDir, entry, [
+    "// Generated by native dev: the page's scripts, typed the way the release build types",
     "// them (the DOM names come from the runtime's declarations, not a browser library).",
-    'import "./dom-globals.ts";',
+    ...(domGlobals ? ['import "./dom-globals.ts";'] : []),
     ...files.map((file) => `import ${JSON.stringify(importPath(dir, file))};`),
+    ...(classicFiles === null ? [] : [`import ${JSON.stringify(importPath(dir, classicFiles.file))};`]),
     "",
   ].join("\n"));
   const jsx = jsxSettings(appDir, false);
-  const compilerOptions: { [key: string]: string | boolean } = { jsx: jsx.jsx, strictNullChecks: true };
+  const compilerOptions: { [key: string]: unknown } = { jsx: jsx.jsx, strictNullChecks: true };
   if (jsx.jsx === "react") {
     compilerOptions.jsxFactory = jsx.jsxFactory;
     compilerOptions.jsxFragmentFactory = jsx.jsxFragmentFactory;
   } else {
     compilerOptions.jsxImportSource = jsxImportSource ?? jsx.jsxImportSource;
   }
-  writeFileSync(join(dir, "tsconfig.json"),
-    JSON.stringify({ files: ["./entry.ts"], compilerOptions }, null, 2) + "\n");
+  // The features module a build writes beside this analysis, or the all-on default when the
+  // build has not written one: a source that imports `@native/features` still resolves.
+  const features = join(appDir, ".native", FEATURES_FILE);
+  // The project extends the app's own tsconfig, as a build's does: the settings a build keeps
+  // (strictness, lib, paths, baseUrl) are the ones `native check` has to type-check against, or
+  // it rejects scripts the build accepts.
+  writeBuildTsconfigFor(dir, appDir, compilerOptions,
+    existsSync(features) ? features : join(ROOT, "runtime", "features-default.ts"));
   return entry;
 }
 
@@ -168,14 +214,19 @@ export async function runCoverage(appDir: string, entry: string, env: NodeJS.Pro
       const findings: CoverageFinding[] = [];
       for (const group of json.groups ?? []) {
         const primary = group.primary ?? {};
-        const shown = appFileOf(appDir, primary.file ?? "");
+        const rawFile = primary.file ?? "";
+        const shown = appFileOf(appDir, rawFile);
         if (shown === null) continue;
+        // A finding in the module the page's classic scripts share belongs to the script it came
+        // from, on the line the script wrote: the module's own lines are the writer's doing.
+        const own = classicSourceLine(rawFile, primary.line ?? 0);
+        const at = own === null ? null : appFileOf(appDir, own.file);
         findings.push({
           code: group.code ?? "",
           severity: group.severity ?? "error",
-          file: shown,
-          line: primary.line ?? 0,
-          column: primary.column ?? 0,
+          file: own === null || at === null ? shown : at,
+          line: own === null || at === null ? primary.line ?? 0 : own.line,
+          column: own === null || at === null ? primary.column ?? 0 : 1,
           message: group.message ?? "",
         });
       }

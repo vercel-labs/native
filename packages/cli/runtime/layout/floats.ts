@@ -43,12 +43,19 @@ export class Flow {
   // joins it, which is what decides whether a cleared box inside is pushed below a float.
   mgP = 0;
   mgN = 0;
-  constructor(ctx: FloatCtx, x: number, y: number, mgP = 0, mgN = 0) {
+  // A container above trimmed the margin at this box's top (bottom) edge, so a margin-trim of the
+  // same edge applies inside too while this edge is open: trimming follows the margin group down
+  // the boxes it collapses through (css-box-4 §margin-trim).
+  trimStart = false;
+  trimEnd = false;
+  constructor(ctx: FloatCtx, x: number, y: number, mgP = 0, mgN = 0, trimStart = false, trimEnd = false) {
     this.ctx = ctx;
     this.x = x;
     this.y = y;
     this.mgP = mgP;
     this.mgN = mgN;
+    this.trimStart = trimStart;
+    this.trimEnd = trimEnd;
   }
 }
 
