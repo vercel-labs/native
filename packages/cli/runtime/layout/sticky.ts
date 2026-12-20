@@ -47,10 +47,11 @@ function containingBox(el: Node, horizontal: boolean): Node | null {
       for (let a: Node | null = row; a !== null; a = a.parentElement) {
         const d = display(a);
         if (d === P.D_TABLE || d === P.D_INLINE_TABLE) break;
-        // Only a row that sticks on this axis carries the cell along it: a row with left and
-        // right insets alone leaves the cell's vertical shift to the cell, so bounding the cell
-        // by the row here would pin it vertically to a row that never moves that way.
-        if (a.sv[P.P_POSITION] === P.POS_STICKY && sticksOn(row, horizontal)) return row;
+        // Only an ancestor that sticks on this axis carries the cell along it, and it is that
+        // ancestor's own insets that decide it: a row with left and right insets alone leaves the
+        // cell's vertical shift to the cell, so bounding the cell by the row here would pin it
+        // vertically to a row that never moves that way.
+        if (a.sv[P.P_POSITION] === P.POS_STICKY && sticksOn(a, horizontal)) return row;
       }
     }
     for (let a = el.parentElement; a !== null; a = a.parentElement) {

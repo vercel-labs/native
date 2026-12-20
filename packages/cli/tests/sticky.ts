@@ -32,8 +32,16 @@ body { font: 16px/1 monospace; }
 #spacer { height: 2000px; }
 /* A sticky box inside a fixed header: the page rolling past it must not move it. */
 #fixed { position: fixed; left: 400px; top: 0; width: 100px; height: 50px; background: #eeeeee; }
+/* A sticky cell in a multi-row sticky header group whose row holds no insets: the group carries
+   the cell as it shifts, so the cell's own inset must not shift it a second time. */
+#sc4 { overflow: auto; width: 300px; height: 100px; }
+#h4 { position: sticky; top: 0; }
+#r4 { position: sticky; }
+#c4 { position: sticky; top: 0; height: 20px; background: #ff0000; }
+#t4 th, #t4 td { height: 20px; }
 #fs { position: sticky; top: 5px; height: 10px; background: #000000; }
 #out { position: fixed; right: 0; bottom: 0; background: #ffffff; white-space: pre; }
+#out4 { position: fixed; right: 0; bottom: 20px; background: #ffffff; white-space: pre; }
 #down { position: fixed; right: 0; top: 0; }
 #pgdown { position: fixed; right: 0; top: 40px; }
 </style></head><body>
@@ -43,8 +51,11 @@ body { font: 16px/1 monospace; }
 <div id="sc3"><div id="cb3"><div id="a2"></div><div id="s3"></div></div></div>
 <div id="spacer"></div>
 <div id="fixed"><div id="fs"></div></div>
+<div id="sc4"><table id="t4"><thead id="h4"><tr id="r4"><th id="c4">a</th></tr><tr><th>b</th></tr></thead><tbody><tr><td>1</td></tr><tr><td>2</td></tr><tr><td>3</td></tr><tr><td>4</td></tr><tr><td>5</td></tr><tr><td>6</td></tr><tr><td>7</td></tr><tr><td>8</td></tr></tbody></table></div>
 <div id="out">x</div>
+<div id="out4">x</div>
 <button id="down">down</button>
+<button id="down4">table</button>
 <button id="pgdown">page</button>
 <script>
 const sc = document.getElementById("sc");
@@ -69,6 +80,19 @@ document.getElementById("down").addEventListener("click", () => { sc.scrollTop +
 document.getElementById("pgdown").addEventListener("click", () => { window.scrollTo(0, window.scrollY + 300); });
 document.getElementById("out").addEventListener("click", show);
 show();
+// The sticky cell's viewport top inside its own scroller, that scroller's scroll, and the sticky
+// header group's viewport top, which the cell rides.
+const sc4 = document.getElementById("sc4");
+const out4 = document.getElementById("out4");
+const show4 = (): void => {
+  const sr = sc4.getBoundingClientRect();
+  const top = (id: string): number =>
+    Math.round(document.getElementById(id).getBoundingClientRect().top - sr.top);
+  out4.textContent = top("c4") + " " + Math.round(sc4.scrollTop) + " " + top("h4");
+};
+document.getElementById("down4").addEventListener("click", () => { sc4.scrollTop += 60; });
+document.getElementById("out4").addEventListener("click", show4);
+show4();
 </script>
 </body></html>`;
 
@@ -91,6 +115,8 @@ const steps = [
   "click #down", "click #out", "print #out",
   "click #pgdown", "click #out", "print #out",
   "click #pgdown", "click #out", "print #out",
+  "click #out4", "print #out4",
+  "click #down4", "click #out4", "print #out4",
 ].join(" | ");
 const run = spawnSync(exe, [], {
   encoding: "utf8",
@@ -114,9 +140,16 @@ const want = [
   "-40 300 15 20 300 5 0 100",
   "-40 300 15 20 600 5 0 100",
 ];
-check(`print lines`, got.length === want.length, `got ${JSON.stringify(got)}`);
+// The sticky cell sits at the top of its scroller, and the sticky header group carries it: the
+// cell stays there as the group shifts, instead of moving down by its own inset a second time.
+const want4 = ["2 0 2", "0 60 0"];
+check(`print lines`, got.length === want.length + want4.length, `got ${JSON.stringify(got)}`);
 for (let i = 0; i < Math.min(got.length, want.length); i++) {
   check(`step ${i}: ${want[i]}`, got[i] === want[i], `got ${JSON.stringify(got[i])}`);
+}
+const got4 = got.slice(want.length);
+for (let i = 0; i < Math.min(got4.length, want4.length); i++) {
+  check(`sticky cell ${i}: ${want4[i]}`, got4[i] === want4[i], `got ${JSON.stringify(got4[i])}`);
 }
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
