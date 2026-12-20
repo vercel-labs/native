@@ -252,7 +252,11 @@ export function placeOutOfFlow(el: Node): void {
       const start = hasL ? left : hasR ? 0 : staticRelX;
       let avail = (cbW - start - (hasR ? right : 0) - ml - mr);
       if (table && avail > cbW) avail = cbW;
-      w = clampW(el, Math.min(maxContentWidth(el, cbW, NaN, basisH), Math.max(0, avail)), cbW);
+      // Shrink-to-fit is `min(max(preferred minimum, available), preferred)` (CSS 2.1 10.3.7):
+      // when less room is left than the content's minimum, the box keeps its minimum, not the room.
+      const prefMin = contentMinWidth(el, cbW, false, basisH);
+      const pref = maxContentWidth(el, cbW, NaN, basisH);
+      w = clampW(el, Math.max(prefMin, Math.min(pref, Math.max(0, avail))), cbW);
     }
   } else if (specWidth) {
     w = clampW(el, w, cbW);

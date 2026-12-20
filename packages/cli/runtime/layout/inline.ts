@@ -98,11 +98,13 @@ export function isCollapsibleRun(pieces: Piece[]): boolean {
  * Gives the out-of-flow boxes of a run that makes no line box their static position: the block's
  * content edge at the point in the flow the run would have been laid out at.
  */
-export function placeAbsOfBlankRun(pieces: Piece[], pl: number, top: number): void {
+export function placeAbsOfBlankRun(pieces: Piece[], pl: number, top: number,
+  insetOf: (style: Node) => number = () => 0): void {
   for (const p of pieces) {
     if (p.kind !== K_ABS) continue;
-    // The run holds no content, so the box is at its start.
-    p.style.staticX = pl;
+    // The run holds no content, so the box sits where an empty inline box would: the caller says
+    // how far into the line that is (floats and the line's alignment), for an inline-level box.
+    p.style.staticX = pl + (p.style.wasInline ? insetOf(p.style) : 0);
     p.style.staticY = top;
     p.style.staticValid = true;
   }
@@ -1667,7 +1669,9 @@ function placeLines(el: Node, lines: Line[], innerW: number, pl: number, top: nu
         if (item.kind === K_ABS) {
           // An out-of-flow box here still needs its static position (the top of where the line
           // would have been).
-          item.style.staticX = item.style.wasInline ? pl + item.x : pl;
+          // The line's own start, floats and indent included, is where an inline-level box
+          // would have gone (CSS 2.1 9.4.2); a block-level one starts at the content edge.
+          item.style.staticX = item.style.wasInline ? pl + lineOff + item.x : pl;
           item.style.staticY = y;
           item.style.staticValid = true;
           continue;

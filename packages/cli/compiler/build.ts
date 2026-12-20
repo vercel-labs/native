@@ -808,7 +808,7 @@ export function writeProjectTsconfig(buildDir: string, entry: string = "./entry.
  *  asks for it, the build leaves the DOM to that library: the app's own DOM values still come from
  *  the runtime imports the build writes, and a package's declarations resolve to the browser's
  *  types, as they would in a browser project. */
-function declarationsLoadDomLib(buildDir: string): boolean {
+export function declarationsLoadDomLib(buildDir: string): boolean {
   const domLib = /\/\/\/[ \t]*<reference[ \t]+lib[ \t]*=[ \t]*["']dom(?:\.(?:iterable|asynciterable))?["']/;
   const walk = (dir: string): boolean => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
