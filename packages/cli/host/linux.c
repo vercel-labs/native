@@ -15542,9 +15542,21 @@ int32_t host_gl_get_indexed_parameter(int32_t id, double index, double pname, ui
                                       size_t bytes) {
   GlCanvas *g = gl_at(id);
   if (!gl_ready(g) || bytes < 4) return 0;
-  GLint v = 0;
-  glGetIntegeri_v((GLenum)pname, (GLuint)index, &v);
-  *(GLint *)out = v;
+  // The six indexed queries of WebGL 2, each of which answers one integer. Any other pname may
+  // name a query that answers a vector — a compute work-group count, say — and glGetIntegeri_v
+  // would write all of it through the one-int destination `out`.
+  switch ((unsigned)pname) {
+    case 0x8C8F: /* TRANSFORM_FEEDBACK_BUFFER_BINDING */
+    case 0x8C84: /* TRANSFORM_FEEDBACK_BUFFER_START */
+    case 0x8C85: /* TRANSFORM_FEEDBACK_BUFFER_SIZE */
+    case 0x8A28: /* UNIFORM_BUFFER_BINDING */
+    case 0x8A29: /* UNIFORM_BUFFER_START */
+    case 0x8A2A: /* UNIFORM_BUFFER_SIZE */ break;
+    default: return 0;
+  }
+  GLint v[4] = {0, 0, 0, 0};
+  glGetIntegeri_v((GLenum)pname, (GLuint)index, v);
+  *(GLint *)out = v[0];
   return 1;
 }
 

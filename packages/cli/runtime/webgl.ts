@@ -2770,7 +2770,28 @@ export class WebGL2RenderingContext {
     hostGlGetBufferSubData(this.hostId, target, srcByteOffset, view);
   }
 
+  /**
+   * Whether `pname` is one of WebGL 2's indexed queries. Each of them answers a single integer, so
+   * the host hands the driver a pointer one GLint wide. A desktop GL query that answers a vector —
+   * a compute work-group count or size — is not one of them: glGetIntegeri_v would write three
+   * ints through that pointer, and WebGL 2 has no compute shaders to ask about.
+   */
+  private indexedQuery(pname: number): boolean {
+    return pname === this.TRANSFORM_FEEDBACK_BUFFER_BINDING ||
+      pname === this.TRANSFORM_FEEDBACK_BUFFER_START ||
+      pname === this.TRANSFORM_FEEDBACK_BUFFER_SIZE ||
+      pname === this.UNIFORM_BUFFER_BINDING ||
+      pname === this.UNIFORM_BUFFER_START ||
+      pname === this.UNIFORM_BUFFER_SIZE;
+  }
+
   getIndexedParameter(target: number, index: number): any {
+    // An indexed query the specification doesn't list is INVALID_ENUM, and none of the listed ones
+    // answers more than one value.
+    if (!this.indexedQuery(target)) {
+      this.fail(this.INVALID_ENUM);
+      return null;
+    }
     const binding = target === this.UNIFORM_BUFFER_BINDING || target === this.TRANSFORM_FEEDBACK_BUFFER_BINDING;
     const out = new Uint8Array(8);
     const count = hostGlGetIndexedParameter(this.hostId, index, target, out);

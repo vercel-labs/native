@@ -275,6 +275,16 @@ gl.bindBufferBase(gl.UNIFORM_BUFFER, maxUbo, ubo);
 row("bindbase-ubo-index", code());
 gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, ubo, 60, 16);
 row("bindrange-past-buffer", code());
+// An indexed query is one of the six the specification lists, and each answers a single integer.
+// A desktop query that answers a vector — a compute work-group count or size — is INVALID_ENUM,
+// not three ints written through the one-int destination the host hands the driver.
+const giCount = gl.getIndexedParameter(0x91BE as any, 0);
+row("getindexed-compute-count", code());
+row("getindexed-compute-null", giCount === null);
+const giWorkSize = gl.getIndexedParameter(0x91BF as any, 0);
+row("getindexed-compute-size", code());
+gl.getIndexedParameter(gl.UNIFORM_BUFFER_START, 0);
+row("getindexed-ubo-start", code());
 // Bind it for real, so the readback row tests the transform-feedback rule rather than a driver's
 // side effect from the failed calls above.
 gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, ubo);
