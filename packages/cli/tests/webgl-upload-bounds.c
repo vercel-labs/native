@@ -30,11 +30,17 @@ int main(void) {
   ok(gl_pixel_bytes(0x1908, 0x8363) == 0u, "a packed type with the wrong format is not counted");
   ok(gl_pixel_bytes(0x84F9, 0x8DAD) == 8u, "depth/stencil 32F is eight bytes a pixel");
   ok(gl_pixel_bytes(0x1908, 0x140B) == 8u, "RGBA16F is eight bytes a pixel");
+  // The packed RGB9_E5 and RGB10_A2UI pairs are counted too: an unknown pair is now refused, so
+  // leaving them out would refuse a valid upload and, worse, leave a short one unbounded.
+  ok(gl_pixel_bytes(0x1907, 0x8C3E) == 4u, "RGB 5_9_9_9_REV is four bytes a pixel");
+  ok(gl_pixel_bytes(0x8D99, 0x8368) == 4u, "RGBA_INTEGER 2_10_10_10_REV is four bytes a pixel");
+  ok(gl_upload_fits(2, 2, 2, 0x1907, 0x8C3E, 32u, NULL), "an exact RGB9_E5 view fits");
+  ok(!gl_upload_fits(2, 2, 2, 0x1907, 0x8C3E, 31u, NULL), "a short RGB9_E5 view is refused");
 
-  // A pair the check does not know, or a dimension the driver rejects, is the driver's error to
-  // raise: the host passes it through rather than guessing at a byte count.
-  ok(gl_upload_fits(2, 2, 2, 0x9999, 0x1401, 0u, NULL), "an unknown format is left to the driver");
-  ok(gl_upload_fits(2, 2, 2, 0x1908, 0x9999, 0u, NULL), "an unknown type is left to the driver");
+  // A pair no count knows is refused rather than passed on: a driver that does not reject the
+  // call itself would read a region this check never bounded.
+  ok(!gl_upload_fits(2, 2, 2, 0x9999, 0x1401, 0u, NULL), "an unknown format is refused");
+  ok(!gl_upload_fits(2, 2, 2, 0x1908, 0x9999, 0u, NULL), "an unknown type is refused");
   ok(gl_upload_fits(0, 2, 2, 0x1908, 0x1401, 0u, NULL), "a zero dimension is left to the driver");
 
   // The unpack state the driver walks the view with. A row length wider than the region makes each
@@ -51,10 +57,12 @@ int main(void) {
   skipped.image_height = 4u;
   ok(gl_upload_fits(4, 2, 1, 0x1908, 0x1401, 64u, &skipped), "skipped rows fit the view they need");
   ok(!gl_upload_fits(4, 2, 1, 0x1908, 0x1401, 63u, &skipped), "a view short of the skipped rows is refused");
-  // A region that runs past its source image is the driver's own INVALID_OPERATION, raised
-  // without reading the data.
+  // A region that runs past its source image is counted, not waved through: a desktop driver does
+  // not enforce the WebGL rule that raises INVALID_OPERATION before it reads, so the rows below
+  // the skip must be covered by the view like any others (3 + 2 rows of 4 RGBA8 pixels).
   skipped.skip_rows = 3u;
-  ok(gl_upload_fits(4, 2, 1, 0x1908, 0x1401, 0u, &skipped), "a region past its source image is left to the driver");
+  ok(!gl_upload_fits(4, 2, 1, 0x1908, 0x1401, 79u, &skipped), "a region past its source image is refused");
+  ok(gl_upload_fits(4, 2, 1, 0x1908, 0x1401, 80u, &skipped), "a region past its source image fits its count");
 
   // A skipped image moves the start on by whole source images: two images of 2x2 RGBA8.
   GlUnpack images = gl_unpack_tight();

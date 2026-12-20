@@ -146,6 +146,14 @@ const rows = [
   "imageheight-2d-img2-40 0",
   "imageheight-2d-skipimages-7 1282",
   "imageheight-2d-skipimages-8 0",
+  // A rejected pixel-store value leaves the driver's state and the runtime's count as they were.
+  "unpack-negative-skip 1281",
+  "unpack-negative-skip-short 1282",
+  "unpack-negative-skip-exact 0",
+  "unpack-negative-skip-state 0",
+  // Packed pairs the count used to miss read four bytes a pixel; unknown pairs are refused.
+  "rgb9e5-short 1282",
+  "rgba-integer-2-10-10-10-short 1282",
 ];
 
 const app = join(dir, "spec");

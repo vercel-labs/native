@@ -104,8 +104,9 @@ function viewBytes(v: GlView): Uint8Array {
   return new Uint8Array(ints.buffer, ints.byteOffset, ints.byteLength);
 }
 
-/** The bytes one pixel of a format/type pair takes, or 0 when the pair is not one this count
- *  knows (the driver reports a mismatched pair itself, before it reads any data). */
+/** The bytes one pixel of a format/type pair takes, or 0 when this count does not know the pair.
+ *  A 0 is never an upload to pass on: the caller refuses it, since a driver that does not reject
+ *  the pair itself would read a region nothing bounded. */
 function pixelBytes(format: number, type: number): number {
   // Component counts, in elements.
   let components = 0;
@@ -129,8 +130,11 @@ function pixelBytes(format: number, type: number): number {
     case 0x8363 /* UNSIGNED_SHORT_5_6_5 */:
       return format === 0x1907 ? 2 : 0;
     case 0x8033 /* UNSIGNED_SHORT_4_4_4_4 */: case 0x8034 /* UNSIGNED_SHORT_5_5_5_1 */:
-    case 0x8368 /* UNSIGNED_INT_2_10_10_10_REV */: case 0x8C3E /* UNSIGNED_INT_5_9_9_9_REV */:
       return format === 0x1908 ? 4 : 0;
+    case 0x8368 /* UNSIGNED_INT_2_10_10_10_REV */:
+      return format === 0x1908 || format === 0x8D99 /* RGBA_INTEGER */ ? 4 : 0;
+    case 0x8C3E /* UNSIGNED_INT_5_9_9_9_REV */:
+      return format === 0x1907 /* RGB */ ? 4 : 0;
     case 0x8C3B /* UNSIGNED_INT_10F_11F_11F_REV */:
       return format === 0x1907 ? 4 : 0;
     case 0x84FA /* UNSIGNED_INT_24_8 */:
@@ -1443,12 +1447,20 @@ export class WebGL2RenderingContext {
     else if (pname === 0x9241) this.unpackPremultiplyAlpha = value !== 0;
     else if (pname === 0x9243) this.unpackColorSpaceConversion = value;
     else {
-      if (pname === this.UNPACK_ALIGNMENT) this.unpackAlignment = value;
-      else if (pname === this.UNPACK_ROW_LENGTH) this.unpackRowLength = value;
-      else if (pname === this.UNPACK_IMAGE_HEIGHT) this.unpackImageHeight = value;
-      else if (pname === this.UNPACK_SKIP_PIXELS) this.unpackSkipPixels = value;
-      else if (pname === this.UNPACK_SKIP_ROWS) this.unpackSkipRows = value;
-      else if (pname === this.UNPACK_SKIP_IMAGES) this.unpackSkipImages = value;
+      // A value GL rejects (INVALID_VALUE: a negative row length, image height or skip, an
+      // alignment other than 1, 2, 4 or 8) leaves the driver's state as it was, so this shadow
+      // of it must stay as it was too: the upload count below walks the view the driver reads.
+      const accepted = pname === this.UNPACK_ALIGNMENT
+        ? value === 1 || value === 2 || value === 4 || value === 8
+        : value >= 0;
+      if (accepted) {
+        if (pname === this.UNPACK_ALIGNMENT) this.unpackAlignment = value;
+        else if (pname === this.UNPACK_ROW_LENGTH) this.unpackRowLength = value;
+        else if (pname === this.UNPACK_IMAGE_HEIGHT) this.unpackImageHeight = value;
+        else if (pname === this.UNPACK_SKIP_PIXELS) this.unpackSkipPixels = value;
+        else if (pname === this.UNPACK_SKIP_ROWS) this.unpackSkipRows = value;
+        else if (pname === this.UNPACK_SKIP_IMAGES) this.unpackSkipImages = value;
+      }
       hostGlPixelStorei(this.hostId, pname, value);
     }
   }
@@ -1456,20 +1468,22 @@ export class WebGL2RenderingContext {
   /**
    * The bytes an upload's view must hold: the region laid out with the pixel storage parameters
    * (UNPACK_ROW_LENGTH, UNPACK_IMAGE_HEIGHT, the skips, and the aligned row length), as Chrome
-   * counts them before it hands the driver a pointer. -1 when the format/type pair, the alignment
-   * or a dimension is not one to count here: the driver's own error, raised by the call itself,
-   * is the right one then.
+   * counts them before it hands the driver a pointer. 0 when nothing is read from the view (a
+   * bound PIXEL_UNPACK_BUFFER, or a dimension the driver rejects before it reads), and -1 when
+   * the region cannot be counted: the format/type pair is not one this table knows, the alignment
+   * is not 1, 2, 4 or 8, or an arithmetic span is no longer exact. A -1 is refused, never passed
+   * on: a driver that does not reject the call itself would read past the view.
    */
   private requiredUploadBytes(width: number, height: number, depth: number, format: number,
                               type: number, threeDimensional: boolean): number {
-    if ((this.bufferBindings.get(this.PIXEL_UNPACK_BUFFER) ?? null) !== null) return -1;
+    if ((this.bufferBindings.get(this.PIXEL_UNPACK_BUFFER) ?? null) !== null) return 0;
     const bytesPerPixel = pixelBytes(format, type);
     if (bytesPerPixel <= 0) return -1;
     const alignment = this.unpackAlignment;
     if (alignment !== 1 && alignment !== 2 && alignment !== 4 && alignment !== 8) return -1;
-    // A dimension the driver refuses is a INVALID_VALUE from the call, not a short view.
-    if (width > 65536 || height > 65536 || depth > 65536) return -1;
+    // A dimension the driver refuses is a INVALID_VALUE from the call, before it reads anything.
     if (width <= 0 || height <= 0 || depth <= 0) return 0;
+    if (width > 65536 || height > 65536 || depth > 65536) return -1;
     const rowLength = this.unpackRowLength > 0 ? this.unpackRowLength : width;
     const rowBytes = rowLength * bytesPerPixel;
     // Chrome's count: every row but the last is padded to the alignment, the last is not, and a
@@ -1477,8 +1491,8 @@ export class WebGL2RenderingContext {
     const lastRowBytes = this.unpackRowLength > 0 && this.unpackRowLength !== width
       ? width * bytesPerPixel : rowBytes;
     const paddedRowBytes = rowBytes + (alignment - (rowBytes % alignment)) % alignment;
-    // A span the double arithmetic can no longer hold exactly is not a view's length: the driver's
-    // own error is the right answer for a region that large.
+    // A span the double arithmetic can no longer hold exactly is not a view's length: it is
+    // refused, since no view can be that long and the count that reached it is not a bound.
     const exact = (span: number): number => (span <= 9007199254740992 ? span : -1);
     if (!threeDimensional) {
       // A 2D upload ignores UNPACK_IMAGE_HEIGHT and UNPACK_SKIP_IMAGES, as Chrome does.
@@ -1488,8 +1502,8 @@ export class WebGL2RenderingContext {
       return exact(imageBytes + skipBytes);
     }
     // A 3D upload reads its region out of a source image UNPACK_IMAGE_HEIGHT rows tall (the region
-    // height when that is 0). The rows it skips are inside that image, so a region that would run
-    // past the image's bottom is INVALID_OPERATION, whatever the view's length; Chrome raises it.
+    // height when that is 0). A region that would run past the image's bottom is
+    // INVALID_OPERATION, whatever the view's length, as Chrome raises it: -2 says so below.
     const imageHeight = this.unpackImageHeight > 0 ? this.unpackImageHeight : height;
     if (this.unpackSkipRows + height > imageHeight) return -2;
     // Each image is imageHeight padded rows; the region sits at skipRows rows into the first, and
@@ -1501,12 +1515,12 @@ export class WebGL2RenderingContext {
   }
 
   /** Whether a pixel view holds the bytes the region needs. A shorter one is INVALID_OPERATION
-   *  with no upload, as Chrome refuses it, so the driver never reads past the view. */
+   *  with no upload, as Chrome refuses it, so the driver never reads past the view; a region the
+   *  count cannot bound (-1) is refused the same way rather than left to the driver. */
   private uploadFits(width: number, height: number, depth: number, format: number, type: number,
                      pixels: GlView, threeDimensional: boolean): boolean {
     const needed = this.requiredUploadBytes(width, height, depth, format, type, threeDimensional);
-    if (needed === -1) return true; // the driver's own error is the right one
-    if (needed === -2 || viewBytes(pixels).length < needed) {
+    if (needed === -2 || needed === -1 || viewBytes(pixels).length < needed) {
       this.fail(this.INVALID_OPERATION);
       return false;
     }
@@ -1551,15 +1565,40 @@ export class WebGL2RenderingContext {
     this.noteTexture(target, level, internalformat, width, height);
   }
 
+  /** A source upload's rows are built in this module, not walked by the pixel-store parameters:
+   *  Chrome ignores them for an element, an ImageData or a canvas, so the driver reads the rows
+   *  with the tight state and the program's own values return afterwards. An app that set
+   *  UNPACK_ROW_LENGTH for its own views expects that state back for the next upload. */
+  private withTightUnpack(upload: () => void): void {
+    const tight = this.unpackRowLength === 0 && this.unpackImageHeight === 0 &&
+      this.unpackSkipRows === 0 && this.unpackSkipPixels === 0 && this.unpackSkipImages === 0;
+    if (!tight) {
+      hostGlPixelStorei(this.hostId, this.UNPACK_ROW_LENGTH, 0);
+      hostGlPixelStorei(this.hostId, this.UNPACK_IMAGE_HEIGHT, 0);
+      hostGlPixelStorei(this.hostId, this.UNPACK_SKIP_ROWS, 0);
+      hostGlPixelStorei(this.hostId, this.UNPACK_SKIP_PIXELS, 0);
+      hostGlPixelStorei(this.hostId, this.UNPACK_SKIP_IMAGES, 0);
+    }
+    upload();
+    if (!tight) {
+      hostGlPixelStorei(this.hostId, this.UNPACK_ROW_LENGTH, this.unpackRowLength);
+      hostGlPixelStorei(this.hostId, this.UNPACK_IMAGE_HEIGHT, this.unpackImageHeight);
+      hostGlPixelStorei(this.hostId, this.UNPACK_SKIP_ROWS, this.unpackSkipRows);
+      hostGlPixelStorei(this.hostId, this.UNPACK_SKIP_PIXELS, this.unpackSkipPixels);
+      hostGlPixelStorei(this.hostId, this.UNPACK_SKIP_IMAGES, this.unpackSkipImages);
+    }
+  }
+
   /** A whole texture from a canvas or ImageData: straight RGBA8 rows, unpack options applied. */
   private uploadPixels(target: number, level: number, internalformat: number, source: PixelSource): void {
     const width = Math.floor(source.width);
     const height = Math.floor(source.height);
     if (!(width > 0) || !(height > 0)) return;
     const bytes = source.data instanceof Uint8Array ? source.data : new Uint8Array(source.data);
-    hostGlTexImage2D(this.hostId, target, level, internalformat, width, height, 0, RGBA, UNSIGNED_BYTE,
-                     unpackPixels(bytes, width, height, RGBA, UNSIGNED_BYTE, this.unpackFlipY,
-                                  this.unpackPremultiplyAlpha));
+    const rows = unpackPixels(bytes, width, height, RGBA, UNSIGNED_BYTE, this.unpackFlipY,
+                              this.unpackPremultiplyAlpha);
+    this.withTightUnpack(() => hostGlTexImage2D(this.hostId, target, level, internalformat, width, height, 0,
+                                                RGBA, UNSIGNED_BYTE, rows));
     this.noteTexture(target, level, internalformat, width, height);
   }
 
@@ -1607,9 +1646,10 @@ export class WebGL2RenderingContext {
     const height = Math.floor(source.height);
     if (!(width > 0) || !(height > 0)) return;
     const bytes = source.data instanceof Uint8Array ? source.data : new Uint8Array(source.data);
-    hostGlTexSubImage2D(this.hostId, target, level, x, y, width, height, RGBA, UNSIGNED_BYTE,
-                        unpackPixels(bytes, width, height, RGBA, UNSIGNED_BYTE, this.unpackFlipY,
-                                     this.unpackPremultiplyAlpha));
+    const rows = unpackPixels(bytes, width, height, RGBA, UNSIGNED_BYTE, this.unpackFlipY,
+                              this.unpackPremultiplyAlpha);
+    this.withTightUnpack(() => hostGlTexSubImage2D(this.hostId, target, level, x, y, width, height,
+                                                   RGBA, UNSIGNED_BYTE, rows));
   }
 
   /** Remembers the format and base size a texture was stored with, for attachment reasoning. */

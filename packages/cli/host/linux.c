@@ -14365,20 +14365,6 @@ void host_gl_bind_texture(int32_t id, double target, double texture) {
   glBindTexture((GLenum)target, (GLuint)texture);
 }
 
-void host_gl_tex_image_2d(int32_t id, double target, double level, double internal, double w, double h,
-                          double border, double format, double type, const uint8_t *data, size_t n) {
-  GlCanvas *g = gl_at(id);
-  if (!gl_ready(g)) return;
-  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-  glTexImage2D((GLenum)target, (GLint)level, (GLint)internal, (GLsizei)w, (GLsizei)h, (GLint)border,
-               (GLenum)format, (GLenum)type, n ? data : NULL);
-}
-
-void host_gl_tex_image_2d_null(int32_t id, double target, double level, double internal, double w, double h,
-                               double border, double format, double type) {
-  host_gl_tex_image_2d(id, target, level, internal, w, h, border, format, type, NULL, 0);
-}
-
 /**
  * The pixel-unpack state the driver will read this upload with. The host sets the alignment to 1
  * and leaves the row length, image height and the three skips as the runtime last set them, so the
@@ -14398,6 +14384,25 @@ static GlUnpack gl_current_unpack(void) {
   return u;
 }
 
+void host_gl_tex_image_2d(int32_t id, double target, double level, double internal, double w, double h,
+                          double border, double format, double type, const uint8_t *data, size_t n) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  // The same check the 3D uploads make: a driver reads the whole region from this pointer, so a
+  // view that cannot cover the rows the pixel-unpack state walks is refused here, before it is.
+  if (n != 0) {
+    const GlUnpack unpack = gl_current_unpack();
+    if (!gl_upload_fits(w, h, 1, format, type, n, &unpack)) return;
+  }
+  glTexImage2D((GLenum)target, (GLint)level, (GLint)internal, (GLsizei)w, (GLsizei)h, (GLint)border,
+               (GLenum)format, (GLenum)type, n ? data : NULL);
+}
+
+void host_gl_tex_image_2d_null(int32_t id, double target, double level, double internal, double w, double h,
+                               double border, double format, double type) {
+  host_gl_tex_image_2d(id, target, level, internal, w, h, border, format, type, NULL, 0);
+}
 void host_gl_tex_image_3d(int32_t id, double target, double level, double internal, double w, double h, double depth,
                           double border, double format, double type, const uint8_t *data, size_t n) {
   GlCanvas *g = gl_at(id);
@@ -14418,6 +14423,12 @@ void host_gl_tex_sub_image_2d(int32_t id, double target, double level, double x,
   GlCanvas *g = gl_at(id);
   if (!gl_ready(g)) return;
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  // The same check the 3D uploads make: a driver reads the whole region from this pointer, so a
+  // view that cannot cover the rows the pixel-unpack state walks is refused here, before it is.
+  if (n != 0) {
+    const GlUnpack unpack = gl_current_unpack();
+    if (!gl_upload_fits(w, h, 1, format, type, n, &unpack)) return;
+  }
   glTexSubImage2D((GLenum)target, (GLint)level, (GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h, (GLenum)format,
                   (GLenum)type, n ? data : NULL);
 }

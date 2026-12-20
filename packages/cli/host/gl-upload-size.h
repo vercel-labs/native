@@ -12,8 +12,9 @@
 #include <math.h>
 #include <stddef.h>
 
-/** Bytes per pixel for a format/type pair, or 0 for a pair this check does not know; the driver
- *  then raises the mismatch itself, before it reads any of the data. */
+/** Bytes per pixel for a format/type pair, or 0 for a pair whose read this check does not know
+ *  how to count. A 0 is never an upload to pass on: the caller refuses it, because a driver that
+ *  does not reject the pair itself would read a region the check never bounded. */
 static size_t gl_pixel_bytes(double format, double type) {
   int components;
   switch ((unsigned)format) {
@@ -38,8 +39,11 @@ static size_t gl_pixel_bytes(double format, double type) {
     case 0x8363: /* UNSIGNED_SHORT_5_6_5 */
       return (unsigned)format == 0x1907u ? 2u : 0u;
     case 0x8033: /* UNSIGNED_SHORT_4_4_4_4 */ case 0x8034: /* UNSIGNED_SHORT_5_5_5_1 */
-    case 0x8368: /* UNSIGNED_INT_2_10_10_10_REV */ case 0x8C3E: /* UNSIGNED_INT_5_9_9_9_REV */
       return (unsigned)format == 0x1908u ? 4u : 0u;
+    case 0x8368: /* UNSIGNED_INT_2_10_10_10_REV */
+      return (unsigned)format == 0x1908u || (unsigned)format == 0x8D99u ? 4u : 0u;
+    case 0x8C3E: /* UNSIGNED_INT_5_9_9_9_REV */
+      return (unsigned)format == 0x1907u ? 4u : 0u;
     case 0x8C3B: /* UNSIGNED_INT_10F_11F_11F_REV */
       return (unsigned)format == 0x1907u ? 4u : 0u;
     case 0x84FA: /* UNSIGNED_INT_24_8 */
@@ -76,14 +80,15 @@ static GlUnpack gl_unpack_tight(void) {
 }
 
 /** Whether an upload of `width` x `height` x `depth` from a view of `n` bytes stays inside it,
- *  read the way `unpack` says the driver will walk it (a NULL `unpack` is the tight state). An
- *  unknown format/type pair, a non-positive dimension or a region that runs past its source image
- *  answers 1 or 0 as the driver's own rules would: this check only refuses a view too short for a
- *  read that will happen. */
+ *  read the way `unpack` says the driver will walk it (a NULL `unpack` is the tight state). A
+ *  non-positive dimension reads nothing and answers 1, since the driver rejects it before it
+ *  reads. Everything else is counted: an unknown format/type pair, a span the arithmetic cannot
+ *  hold exactly, a region whose rows start below its source image and a view too short for the
+ *  read all answer 0, so a pointer the driver walks is always one this check bounded. */
 static int gl_upload_fits(double width, double height, double depth, double format, double type,
                           size_t n, const GlUnpack *unpack) {
   size_t bytes = gl_pixel_bytes(format, type);
-  if (bytes == 0u) return 1;
+  if (bytes == 0u) return 0;
   if (!(width > 0.0) || !(height > 0.0) || !(depth > 0.0)) return 1;
   const GlUnpack tight = gl_unpack_tight();
   const GlUnpack *u = unpack == NULL ? &tight : unpack;
@@ -93,9 +98,9 @@ static int gl_upload_fits(double width, double height, double depth, double form
   double image_height = u->image_height > 0u ? (double)u->image_height : height;
   double skip_rows = (double)u->skip_rows, skip_pixels = (double)u->skip_pixels;
   double skip_images = (double)u->skip_images;
-  // A region whose rows start below its source image is the driver's INVALID_OPERATION, and it
-  // raises it without reading the data.
-  if (skip_rows + height > image_height) return 1;
+  // The rows the region skips inside its source image are counted, not waved through: a desktop
+  // driver does not enforce the WebGL rule that a region past its image's bottom is an error
+  // before it reads, so a view that cannot cover the rows below the skip must be refused here.
   double row_bytes = row_length * bpp;
   double padded = row_bytes + fmod(alignment - fmod(row_bytes, alignment), alignment);
   // The last row is not padded, and a row length wider than the region gives that row its own

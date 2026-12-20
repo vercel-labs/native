@@ -641,3 +641,26 @@ row("imageheight-2d-skipimages-7", code());
 gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 2, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(8));
 row("imageheight-2d-skipimages-8", code());
 gl.pixelStorei(gl.UNPACK_SKIP_IMAGES, 0);
+
+// A pixel-store value GL rejects is INVALID_VALUE and leaves the state as it was, so the count
+// that walks the view keeps the value the driver keeps: a 2x1 RGBA8 row still needs its 8 bytes.
+gl.pixelStorei(gl.UNPACK_SKIP_ROWS, -1);
+row("unpack-negative-skip", code());
+gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 2, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(7));
+row("unpack-negative-skip-short", code());
+gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 2, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(8));
+row("unpack-negative-skip-exact", code());
+row("unpack-negative-skip-state", gl.getParameter(gl.UNPACK_SKIP_ROWS) as number);
+
+// The packed pairs the byte count used to miss read four bytes a pixel, and a pair the count does
+// not know is refused rather than handed to the driver: a 2x2x2 region needs 32 bytes.
+const t9e5 = gl.createTexture()!;
+gl.bindTexture(gl.TEXTURE_3D, t9e5);
+gl.texStorage3D(gl.TEXTURE_3D, 1, 0x8C3D /* RGB9_E5 */, 2, 2, 2);
+gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 2, 2, gl.RGB, gl.UNSIGNED_INT_5_9_9_9_REV, new Uint8Array(31));
+row("rgb9e5-short", code());
+const t10a2 = gl.createTexture()!;
+gl.bindTexture(gl.TEXTURE_3D, t10a2);
+gl.texStorage3D(gl.TEXTURE_3D, 1, 0x906F /* RGB10_A2UI */, 2, 2, 2);
+gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 2, 2, gl.RGBA_INTEGER, gl.UNSIGNED_INT_2_10_10_10_REV, new Uint8Array(31));
+row("rgba-integer-2-10-10-10-short", code());
