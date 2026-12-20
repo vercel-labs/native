@@ -13,6 +13,7 @@
 //   npm test
 //   node tests/examples.ts counter todo      (just those examples)
 //   node tests/examples.ts --shard 1/4       (every fourth app, for a suite split across jobs)
+//   NATIVE_SDK_CLI=$PWD/dist/native node tests/examples.ts   (built by the native executable)
 
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync } from "node:fs";
@@ -20,6 +21,10 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { decodePng } from "./png.ts";
 import type { Image } from "./png.ts";
+
+/** The command that builds each app: the CLI from source under Node, or the native executable
+ *  NATIVE_SDK_CLI names (the release build's, which CI checks the same examples with). */
+const CLI: string[] = process.env.NATIVE_SDK_CLI ? [process.env.NATIVE_SDK_CLI] : ["node", "compiler/cli.ts"];
 
 /** One app and the way a person drives it. */
 interface Example {
@@ -255,6 +260,16 @@ const EXAMPLES: { [name: string]: Example } = {
     steps: "frame 0 | frame 16 | click #continue | frame 16 | print #error-name | click #name | type Robin Avery | click #email | type robin@example.com | click #password | type password1 | click #confirm | type password1 | key Enter | frame 16 | print #step-indicator | print #summary-total",
     want: ["Enter your full name.", "✓Account2Shipping3Payment", "Total$65.00"],
   },
+  tonal: {
+    open: "frame 0 | frame 16 | wait 800 | frame 32",
+    // The curve's opening runs from the frame clock alone (it doesn't wait for the photograph to
+    // decode), and the check reads only what the frame callback writes: the highlight point's
+    // output and its gain. It starts at 198; twenty seconds on it has been up to 232 and eased
+    // back to 222. R replays the opening, but an r typed into a value field belongs to the
+    // field; pressed outside it, the point goes back to 198.
+    steps: "frame 0 | frame 16 | print #io-out | frame 600 | frame 20000 | frame 20016 | print #io-out | print #io-gain | click #value-0 | type r | frame 20100 | frame 21000 | print #io-out | click #share | key r | frame 21100 | print #io-out",
+    want: ["198", "222", "+0.3", "222", "198"],
+  },
   gallery: {
     open: "frame 0 | frame 16",
     // Four thousand plates in a windowed four-column grid; search narrows to the Coast tag and a
@@ -281,6 +296,16 @@ const EXAMPLES: { [name: string]: Example } = {
     // A drag of the card in "In progress" onto the "Next up" column.
     steps: "frame 0 | frame 16 | drag #card-k6 -280 0 | frame 16 | print #board-status | print #count-next",
     want: ["Moved “Drag a card between columns” to Next up", "3"],
+  },
+  board: {
+    open: "frame 0 | frame 16",
+    // No server runs in the gate: the page says it is offline, and a card added meanwhile waits for
+    // the connection rather than appearing. The draft stays in the field, unsent, so the user can
+    // submit it once the board is back.
+    steps: "frame 0 | frame 16 | wait 400 | frame 16 | print #status | click #text | type Buy milk | click #add | frame 16 | print #cards | print #text",
+    want: ["Offline", "0 cards", "Buy milk"],
+    // Offline, the card that was typed waits for the connection, so the picture is the same.
+    changes: false,
   },
   chat: {
     open: "frame 0 | frame 16",
@@ -319,6 +344,14 @@ const EXAMPLES: { [name: string]: Example } = {
     steps: "frame 0 | frame 16 | click #save | frame 16 | print #saved | click #tab-appearance | frame 16 | print #text-size | click #tab-advanced | frame 16 | click #reset-open | frame 100 | print #reset-dialog | click #reset-confirm | frame 100 | print #saved",
     want: ["Saved just now", "16", "Restore every default?This puts the profile, appearance, notifications and privacy settings back to their defaults. Forwarding addresses are cleared too.CancelRestore defaults", "Defaults restored"],
   },
+  rollout: {
+    open: "frame 0 | frame 16",
+    // No server runs in the gate: the source cannot connect, says it is reconnecting and retries,
+    // and no line ever arrives, so the picture is the same as the first frame's.
+    steps: "frame 0 | frame 16 | wait 800 | frame 16 | print #status | print #lines | print #progress",
+    want: ["Reconnecting…", "0 lines", "0 / 4 steps"],
+    changes: false,
+  },
   editor: {
     open: "frame 0 | frame 16",
     // The sample draft's counts, then the link dialog: a URL with nothing selected says what it
@@ -326,6 +359,13 @@ const EXAMPLES: { [name: string]: Example } = {
     // another branch.)
     steps: "frame 0 | frame 16 | print #word-count | click #link-open | frame 16 | click #link-url | type https://example.com | click #link-apply | frame 16 | print #saved",
     want: ["54 words", "Select a word first"],
+  },
+  strike: {
+    open: "frame 0 | frame 16",
+    // The feed runs on the frame clock once the canvas font has loaded: the clock in the title bar
+    // ticks and the last price follows the large buy 900 ms in.
+    steps: "frame 0 | wait 100 | frame 16 | print #clock | frame 900 | frame 1300 | frame 1316 | print #clock | print #last",
+    want: ["14:32:47", "14:32:48", "3,483.01"],
   },
 };
 
@@ -466,7 +506,7 @@ for (const name of apps) {
   // Windows runs an executable by its .exe name; the built path carries it there.
   const exe = join(out, process.platform === "win32" ? `${name}.exe` : name);
   const started = performance.now();
-  const b = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
+  const b = spawnSync(CLI[0], [...CLI.slice(1), "build", dir, "-o", exe], { encoding: "utf8" });
   const buildMs = performance.now() - started;
   if (b.status !== 0) {
     if (exempt) {

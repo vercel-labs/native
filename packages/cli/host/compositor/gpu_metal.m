@@ -30,6 +30,12 @@
 /** How many replaced scratch textures may wait for their frame's command buffer to complete. */
 #define GPU_SCRATCH_RETIRED 64
 #include "metal.h"
+#include "shader_manifest.h"
+
+/** The frame ring's first slot size on this host. The shared GPU_RING_INITIAL_BYTES (2 MB) sizes
+ *  the Windows ring; a page here should not pay six megabytes across its slots before its first
+ *  frame, so this host starts at 256 KB and doubles when a frame outgrows it. */
+#define GPU_METAL_RING_SEED_BYTES (256u * 1024u)
 
 /** How much fallback span texture memory the cache may hold. */
 #define GPU_FALLBACK_BUDGET_BYTES (64u * 1024u * 1024u)
@@ -102,10 +108,10 @@ typedef struct {
   // rendered into its depth's layer and composited before the next group at that depth starts, so
   // siblings share the texture; the frame that last used each entry is kept so a texture an
   // in-flight frame may still sample is never overwritten.
-  id<MTLTexture> scratchTex[GPU_SCRATCH_MAX_DEPTH][2];
-  int scratchW[GPU_SCRATCH_MAX_DEPTH][2];
-  int scratchH[GPU_SCRATCH_MAX_DEPTH][2];
-  uint64_t scratchFrame[GPU_SCRATCH_MAX_DEPTH][2];
+  id<MTLTexture> scratchTex[GPU_SCRATCH_MAX_DEPTH][3];
+  int scratchW[GPU_SCRATCH_MAX_DEPTH][3];
+  int scratchH[GPU_SCRATCH_MAX_DEPTH][3];
+  uint64_t scratchFrame[GPU_SCRATCH_MAX_DEPTH][3];
   size_t scratchBytes;
   /** The pool's byte budget: GPU_SCRATCH_BUDGET_BYTES unless a test asked for a smaller one. */
   size_t scratchBudget;
@@ -165,6 +171,66 @@ static id<MTLTexture> gpu_make_erf_lut(id<MTLDevice> device) {
 }
 
 static id<MTLBuffer> gpu_ring_alloc(GpuMetal *m, size_t bytes, NSUInteger *offOut);
+
+/** A pipeline the draws need, built on the frame that first draws with it. The rasterizer no
+ *  longer compiles the whole set when it is created: a page of plain boxes pays for the quad
+ *  pipeline alone, and a page that never draws text, shadows, masks or groups never pays for
+ *  theirs. Answers nil when the metallib carries no such pipeline. */
+enum {
+  GPU_PIPE_QUAD = 0,
+  GPU_PIPE_POLY,
+  GPU_PIPE_IMAGE,
+  GPU_PIPE_GRADIENT,
+  GPU_PIPE_SHADOW,
+  GPU_PIPE_GLYPH_MONO,
+  GPU_PIPE_GLYPH_COLOR,
+  GPU_PIPE_MASK,
+};
+
+static id<MTLRenderPipelineState> gpu_pipeline(GpuMetal *m, int which) {
+  if (m == NULL || m->backend == NULL) return nil;
+  switch (which) {
+    case GPU_PIPE_QUAD:
+      if (m->quadPipeline == nil) m->quadPipeline = mt_backend_pipeline(m->backend, "ui_quad");
+      return m->quadPipeline;
+    case GPU_PIPE_POLY:
+      if (m->polyPipeline == nil) m->polyPipeline = mt_backend_pipeline(m->backend, "ui_poly");
+      return m->polyPipeline;
+    case GPU_PIPE_IMAGE:
+      if (m->imagePipeline == nil) m->imagePipeline = mt_backend_pipeline(m->backend, "ui_image");
+      return m->imagePipeline;
+    case GPU_PIPE_GRADIENT:
+      if (m->gradientPipeline == nil) {
+        m->gradientPipeline = mt_backend_pipeline(m->backend, "ui_gradient");
+      }
+      return m->gradientPipeline;
+    case GPU_PIPE_SHADOW:
+      if (m->shadowPipeline == nil) m->shadowPipeline = mt_backend_pipeline(m->backend, "ui_shadow");
+      return m->shadowPipeline;
+    case GPU_PIPE_GLYPH_MONO:
+      if (m->glyphMonoPipeline == nil) {
+        m->glyphMonoPipeline = mt_backend_pipeline(m->backend, "ui_glyph_mono");
+      }
+      return m->glyphMonoPipeline;
+    case GPU_PIPE_GLYPH_COLOR:
+      if (m->glyphColorPipeline == nil) {
+        m->glyphColorPipeline = mt_backend_pipeline(m->backend, "ui_glyph_color");
+      }
+      return m->glyphColorPipeline;
+    case GPU_PIPE_MASK:
+      if (m->maskPipeline == nil) m->maskPipeline = mt_backend_pipeline(m->backend, "ui_mask");
+      return m->maskPipeline;
+    default:
+      return nil;
+  }
+}
+
+/** The erf lookup table the shadow shader samples, made when a shadow first draws. */
+static id<MTLTexture> gpu_erf_lut(GpuMetal *m) {
+  if (m == NULL) return nil;
+  if (m->erfLut == nil) m->erfLut = gpu_make_erf_lut(m->device);
+  return m->erfLut;
+}
 
 /** How many mask textures the cache may hold, and how much memory they may take. */
 #define GPU_MASK_MAX 64
@@ -312,14 +378,16 @@ static int gpu_mask_render(GpuMetal *m, id<MTLCommandBuffer> cb, const ShadowMas
   id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
   [enc setViewport:(MTLViewport){0.0, 0.0, (double)mask->w, (double)mask->h, 0.0, 1.0}];
   float view[2] = {(float)mask->w, (float)mask->h};
-  [enc setRenderPipelineState:m->shadowPipeline];
+  id<MTLRenderPipelineState> pl = gpu_pipeline(m, GPU_PIPE_SHADOW);
+  if (pl == nil) { [enc endEncoding]; return 0; }
+  [enc setRenderPipelineState:pl];
   [enc setVertexBuffer:buf offset:shOff atIndex:0];
   [enc setVertexBuffer:buf offset:xfOff atIndex:1];
   [enc setVertexBytes:view length:sizeof(view) atIndex:3];
   [enc setFragmentBuffer:buf offset:shOff atIndex:0];
   [enc setFragmentBuffer:buf offset:xfOff atIndex:1];
   [enc setFragmentBuffer:buf offset:clOff atIndex:2];
-  [enc setFragmentTexture:m->erfLut atIndex:1];
+  [enc setFragmentTexture:gpu_erf_lut(m) atIndex:1];
   [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:1];
   [enc endEncoding];
   return 1;
@@ -340,23 +408,11 @@ GpuMetal *gpu_metal_create(CompBackend *backend, void *layer) {
     long kb = strtol(budget_kb, NULL, 10);
     if (kb > 0) m->scratchBudget = (size_t)kb * 1024u;
   }
-  m->quadPipeline = mt_backend_pipeline(backend, "ui_quad");
-  m->polyPipeline = mt_backend_pipeline(backend, "ui_poly");
-  m->imagePipeline = mt_backend_pipeline(backend, "ui_image");
-  m->gradientPipeline = mt_backend_pipeline(backend, "ui_gradient");
-  m->shadowPipeline = mt_backend_pipeline(backend, "ui_shadow");
-  m->glyphMonoPipeline = mt_backend_pipeline(backend, "ui_glyph_mono");
-  m->glyphColorPipeline = mt_backend_pipeline(backend, "ui_glyph_color");
-  m->maskPipeline = mt_backend_pipeline(backend, "ui_mask");
+  // The pipelines are built by the draws that first need them (see gpu_pipeline), so a page that
+  // never draws text or a shadow does not compile their shaders on its first frame.
   m->maskContentTex = [NSMutableArray array];
   m->maskMaskTex = [NSMutableArray array];
-  m->erfLut = gpu_make_erf_lut(m->device);
-  if (m->device == nil || m->queue == nil || m->quadPipeline == nil ||
-      m->polyPipeline == nil || m->imagePipeline == nil || m->gradientPipeline == nil ||
-      m->shadowPipeline == nil || m->erfLut == nil ||
-      m->glyphMonoPipeline == nil || m->glyphColorPipeline == nil) {
-    return NULL;
-  }
+  if (m->device == nil || m->queue == nil) return NULL;
   if (layer != NULL) m->layer = (__bridge CAMetalLayer *)layer;
   m->ring = [NSMutableArray arrayWithCapacity:GPU_RING_SLOTS];
   for (int i = 0; i < GPU_RING_SLOTS; i++) {
@@ -398,7 +454,7 @@ static id<MTLBuffer> gpu_ring_reserve(GpuMetal *m, size_t need) {
   id held = m->ring[(NSUInteger)m->ringSlot];
   id<MTLBuffer> buf = held == [NSNull null] ? nil : (id<MTLBuffer>)held;
   if (buf != nil && m->ringCap[m->ringSlot] >= need) return buf;
-  size_t cap = GPU_RING_INITIAL_BYTES;
+  size_t cap = GPU_METAL_RING_SEED_BYTES;
   while (cap < need) cap *= 2;
   if (cap > GPU_RING_MAX_BYTES) return nil;
   id<MTLBuffer> grown = [m->device newBufferWithLength:(NSUInteger)cap
@@ -533,17 +589,21 @@ int gpu_metal_fallback_texture(GpuMetal *m, uint64_t key, const unsigned char *r
 uint64_t gpu_metal_frame_seq(GpuMetal *m) { return m == NULL ? 0 : m->frameSeq; }
 
 int gpu_metal_glyphs_available(GpuMetal *m) {
-  return m != NULL && m->glyphMonoPipeline != nil && m->glyphColorPipeline != nil;
+  // A capability answer, not a build: the glyph pipelines compile on the first frame that draws
+  // text.
+  return m != NULL && m->backend != NULL &&
+         native_shader_pipeline_index("ui_glyph_mono") >= 0 &&
+         native_shader_pipeline_index("ui_glyph_color") >= 0;
 }
 
 int gpu_metal_atlas_pages(GpuMetal *m) { return m == NULL ? 0 : m->atlasPages; }
 
-int gpu_metal_atlas_upload(GpuMetal *m, int color, int page, int x, int y, int w, int h,
-                           const void *pixels, int stride) {
+int gpu_metal_atlas_upload(GpuMetal *m, int color, int page, int pageW, int pageH, int x, int y,
+                           int w, int h, const void *pixels, int stride) {
   if (m == NULL || pixels == NULL || page < 0 || page >= 8 || w <= 0 || h <= 0) return 0;
   if (m->atlasTex[color][page] == nil) {
-    int pw = color ? GPU_ATLAS_COLOR_PAGE_W : GPU_ATLAS_MONO_PAGE_W;
-    int ph = color ? GPU_ATLAS_COLOR_PAGE_H : GPU_ATLAS_MONO_PAGE_H;
+    int pw = pageW > 0 ? pageW : (color ? GPU_ATLAS_COLOR_PAGE_W : GPU_ATLAS_MONO_PAGE_W);
+    int ph = pageH > 0 ? pageH : (color ? GPU_ATLAS_COLOR_PAGE_H : GPU_ATLAS_MONO_PAGE_H);
     MTLTextureDescriptor *td = [MTLTextureDescriptor
         texture2DDescriptorWithPixelFormat:(color ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatR8Unorm)
                                      width:(NSUInteger)pw
@@ -610,13 +670,18 @@ typedef struct {
   MTLClearColor clear;
   int depth;
   id<MTLRenderCommandEncoder> enc;
+  /** A damaged frame's rectangle: the pass draws only inside it, so the picture it loads keeps
+   *  everything else. */
+  int clipped;
+  int cx, cy, cw, ch;
 } ScenePass;
 
 static int gpu_encode_draws(ScenePass *p, const GpuScene *scene, id<MTLBuffer> tableBuf,
                             NSUInteger xformOff, NSUInteger clipOff, NSUInteger stopOff);
 static int gpu_encode_scene(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *scene,
                             id<MTLTexture> tex, int w, int h, int viewW, int viewH, int depth,
-                            MTLClearColor clear, int clearFirst);
+                            MTLClearColor clear, int clearFirst, int cx, int cy, int cw, int ch,
+                            int masks);
 static int gpu_render_scene_masks(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *scene,
                                   int depth);
 
@@ -644,6 +709,11 @@ static int scene_pass_open(ScenePass *p, int clear) {
   p->enc = [p->cb renderCommandEncoderWithDescriptor:rp];
   if (p->enc == nil) return 0;
   [p->enc setViewport:(MTLViewport){0.0, 0.0, (double)p->w, (double)p->h, 0.0, 1.0}];
+  // A damaged frame's pass draws only its rectangle: the picture it loads keeps the rest.
+  if (p->clipped) {
+    [p->enc setScissorRect:(MTLScissorRect){(NSUInteger)p->cx, (NSUInteger)p->cy,
+                                            (NSUInteger)p->cw, (NSUInteger)p->ch}];
+  }
   return 1;
 }
 
@@ -677,7 +747,7 @@ static void gpu_scratch_sweep(GpuMetal *m) {
 static int gpu_scratch_evict_cold(GpuMetal *m) {
   int freed = 0;
   for (int d = 0; d < GPU_SCRATCH_MAX_DEPTH; d++) {
-    for (int s = 0; s < 2; s++) {
+    for (int s = 0; s < 3; s++) {
       if (m->scratchTex[d][s] == nil) continue;
       if (m->scratchFrame[d][s] == m->frameSeq || m->scratchFrame[d][s] + GPU_RING_SLOTS > m->frameSeq) {
         continue; // in use now, or a frame that may still sample it
@@ -693,7 +763,7 @@ static int gpu_scratch_evict_cold(GpuMetal *m) {
 }
 
 static id<MTLTexture> gpu_scratch(GpuMetal *m, int depth, int slot, int w, int h) {
-  if (m == nil || depth < 0 || depth >= GPU_SCRATCH_MAX_DEPTH || slot < 0 || slot > 1) return nil;
+  if (m == nil || depth < 0 || depth >= GPU_SCRATCH_MAX_DEPTH || slot < 0 || slot > 2) return nil;
   if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return nil;
   id<MTLTexture> cur = m->scratchTex[depth][slot];
   int cw = m->scratchW[depth][slot], ch = m->scratchH[depth][slot];
@@ -788,7 +858,7 @@ static id<MTLTexture> gpu_render_effect(GpuMetal *m, id<MTLCommandBuffer> cb, co
   // the padding at its origin; only the group's box is sampled back. A pooled texture was just
   // cleared over the group's extent, so the pass loads instead of clearing the allocation.
   if (!gpu_encode_scene(m, cb, es, a, lw, lh, lw, lh, depth + 1, MTLClearColorMake(0.0, 0.0, 0.0, 0.0),
-                        pooled ? 0 : 1)) {
+                        pooled ? 0 : 1, 0, 0, 0, 0, 1)) {
     return nil;
   }
   if (reach > 0) {
@@ -816,7 +886,7 @@ static id<MTLTexture> gpu_render_effect(GpuMetal *m, id<MTLCommandBuffer> cb, co
 static int gpu_render_scene_masks(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *scene,
                                   int depth) {
   if (scene == NULL || scene->mask_count <= 0) return 1;
-  if (m->maskPipeline == nil) return 0;
+  if (native_shader_pipeline_index("ui_mask") < 0) return 0;
   NSUInteger base = m->maskMaskTex.count;
   ((GpuScene *)scene)->mask_slot = (int)base;
   for (int i = 0; i < scene->mask_count; i++) {
@@ -834,11 +904,11 @@ static int gpu_render_scene_masks(GpuMetal *m, id<MTLCommandBuffer> cb, const Gp
     // Each side renders its own groups and masks first, so a group inside the mask composites its
     // texture instead of drawing nothing.
     if (!gpu_encode_scene(m, cb, ms, mtex, gw, gh, gw, gh, depth + 1,
-                          MTLClearColorMake(0.0, 0.0, 0.0, 0.0), 1)) {
+                          MTLClearColorMake(0.0, 0.0, 0.0, 0.0), 1, 0, 0, 0, 0, 1)) {
       return 0;
     }
     if (!gpu_encode_scene(m, cb, cs, ctex, gw, gh, gw, gh, depth + 1,
-                          MTLClearColorMake(0.0, 0.0, 0.0, 0.0), 1)) {
+                          MTLClearColorMake(0.0, 0.0, 0.0, 0.0), 1, 0, 0, 0, 0, 1)) {
       return 0;
     }
     [m->maskMaskTex replaceObjectAtIndex:base + (NSUInteger)i withObject:mtex];
@@ -851,9 +921,12 @@ static int gpu_render_scene_masks(GpuMetal *m, id<MTLCommandBuffer> cb, const Gp
  *  layer has to be rendered in between) of its draw list. */
 static int gpu_encode_scene(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *scene,
                             id<MTLTexture> tex, int w, int h, int viewW, int viewH, int depth,
-                            MTLClearColor clear, int clearFirst) {
+                            MTLClearColor clear, int clearFirst, int cx, int cy, int cw, int ch,
+                            int masks) {
   if (m == NULL || cb == nil || scene == NULL || tex == nil) return 0;
-  if (!gpu_render_scene_masks(m, cb, scene, depth)) return 0;
+  // A damaged frame draws the same scene once per damaged rectangle: the shadow masks are the
+  // scene's, not a rectangle's, so the first pass renders them and the rest draw with them.
+  if (masks && !gpu_render_scene_masks(m, cb, scene, depth)) return 0;
   NSUInteger xformOff = 0, clipOff = 0, stopOff = 0;
   id<MTLBuffer> tb = gpu_tables(m, scene, &xformOff, &clipOff, &stopOff);
   if (tb == nil) return 0;
@@ -868,6 +941,11 @@ static int gpu_encode_scene(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene
   p.clear = clear;
   p.depth = depth;
   p.enc = nil;
+  p.clipped = cw > 0 && ch > 0;
+  p.cx = cx;
+  p.cy = cy;
+  p.cw = cw;
+  p.ch = ch;
   // A pooled texture the caller already cleared over its active extent loads instead.
   if (!scene_pass_open(&p, clearFirst)) return 0;
   int n = gpu_encode_draws(&p, scene, tb, xformOff, clipOff, stopOff);
@@ -896,7 +974,7 @@ static int gpu_encode_draws(ScenePass *p, const GpuScene *scene, id<MTLBuffer> t
         draw->kind != GPU_BATCH_POLY && draw->kind != GPU_BATCH_IMAGE &&
         draw->kind != GPU_BATCH_SHADOW && draw->kind != GPU_BATCH_GLYPH_MONO &&
         draw->kind != GPU_BATCH_GLYPH_COLOR && draw->kind != GPU_BATCH_MASK &&
-        draw->kind != GPU_BATCH_EFFECT_BLUR) {
+        draw->kind != GPU_BATCH_EFFECT_BLUR && draw->kind != GPU_BATCH_BACKDROP_BLUR) {
       return -1;
     }
     if (draw->kind == GPU_BATCH_QUAD) {
@@ -914,7 +992,9 @@ static int gpu_encode_draws(ScenePass *p, const GpuScene *scene, id<MTLBuffer> t
         GpuQuad q = scene->quads[scene->draws[i + r].index];
         memcpy(dst + (size_t)r * sizeof(GpuQuad), &q, sizeof(q));
       }
-      [p->enc setRenderPipelineState:m->quadPipeline];
+      id<MTLRenderPipelineState> pl = gpu_pipeline(m, GPU_PIPE_QUAD);
+      if (pl == nil) return -1;
+      [p->enc setRenderPipelineState:pl];
       [p->enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
       [p->enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
       [p->enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
@@ -937,7 +1017,9 @@ static int gpu_encode_draws(ScenePass *p, const GpuScene *scene, id<MTLBuffer> t
       if (ringBuf == nil) { return -1; }
       GpuGradient g = scene->gradients[draw->index];
       memcpy((unsigned char *)ringBuf.contents + ringOff, &g, sizeof(g));
-      [p->enc setRenderPipelineState:m->gradientPipeline];
+      id<MTLRenderPipelineState> pl = gpu_pipeline(m, GPU_PIPE_GRADIENT);
+      if (pl == nil) return -1;
+      [p->enc setRenderPipelineState:pl];
       [p->enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
       [p->enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
       [p->enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
@@ -987,7 +1069,9 @@ static int gpu_encode_draws(ScenePass *p, const GpuScene *scene, id<MTLBuffer> t
       im.clip_id = ef->clip_id;
       im.flags = linear ? GPU_IMAGE_LINEAR : 0;
       memcpy((unsigned char *)ringBuf.contents + ringOff, &im, sizeof(im));
-      [p->enc setRenderPipelineState:m->imagePipeline];
+      id<MTLRenderPipelineState> pl = gpu_pipeline(m, GPU_PIPE_IMAGE);
+      if (pl == nil) return -1;
+      [p->enc setRenderPipelineState:pl];
       [p->enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
       [p->enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
       [p->enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
@@ -998,6 +1082,93 @@ static int gpu_encode_draws(ScenePass *p, const GpuScene *scene, id<MTLBuffer> t
       instances++;
       m->lastStatsDraws++;
       m->lastStatsGroups++;
+      i++;
+      continue;
+    }
+    if (draw->kind == GPU_BATCH_BACKDROP_BLUR) {
+      if ((size_t)draw->index >= (size_t)scene->backdrop_count) return -1;
+      const GpuBackdrop *bd = &scene->backdrops[draw->index];
+      int rx = (int)bd->region[0], ry = (int)bd->region[1];
+      int rw = (int)bd->region[2], rh = (int)bd->region[3];
+      int bx = (int)bd->box[0], by = (int)bd->box[1];
+      int bw = (int)bd->box[2], bh = (int)bd->box[3];
+      // The pass ends so the pixels painted behind the element can be read from the target, and
+      // resumes on top of them.
+      scene_pass_close(p);
+      if (rw <= 0 || rh <= 0 || bw <= 0 || bh <= 0) {
+        if (!scene_pass_open(p, 0)) return -1;
+        i++;
+        continue;
+      }
+      id<MTLTexture> bsrc = gpu_scratch(m, p->depth, 2, rw, rh);
+      if (bsrc == nil) return -1;
+      m->lastStatsPassPixels += (uint64_t)rw * (uint64_t)rh;
+      id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+      if (blit == nil) return -1;
+      [blit copyFromTexture:p->target
+                sourceSlice:0
+                sourceLevel:0
+               sourceOrigin:MTLOriginMake((NSUInteger)rx, (NSUInteger)ry, 0)
+                 sourceSize:MTLSizeMake((NSUInteger)rw, (NSUInteger)rh, 1)
+                  toTexture:bsrc
+           destinationSlice:0
+           destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+      [blit endEncoding];
+      // The replay's backdrop pass runs ceil(3 sigma) taps, capped at 96: match its kernel so the
+      // two paths agree where a wide blur is still fading at the box edge.
+      double blurSigma = (double)bd->sigma;
+      int taps = (int)ceil(3.0 * blurSigma);
+      if (taps > 96) taps = 96;
+      if (taps > 0) {
+        id<MTLTexture> btmp = gpu_scratch(m, p->depth, 1, rw, rh);
+        if (btmp == nil || btmp == bsrc) return -1;
+        m->lastStatsPassPixels += 2u * (uint64_t)rw * (uint64_t)rh;
+        if (!mt_tex_blur_cb(m->backend, cb, bsrc, btmp, bsrc, blurSigma, taps, rw, rh)) return -1;
+      }
+      if (!scene_pass_open(p, 0)) return -1;
+      ringBuf = gpu_ring_alloc(m, sizeof(GpuImage), &ringOff);
+      if (ringBuf == nil) return -1;
+      tableBuf = m->ring[(NSUInteger)m->ringSlot];
+      GpuImage bim;
+      memset(&bim, 0, sizeof(bim));
+      bim.dst_box[0] = (float)((double)bx / scene->scale);
+      bim.dst_box[1] = (float)((double)by / scene->scale);
+      bim.dst_box[2] = (float)((double)bw / scene->scale);
+      bim.dst_box[3] = (float)((double)bh / scene->scale);
+      // The pooled scratch may be larger than this backdrop: the blit filled only its top-left
+      // rw by rh texels, so the box's UVs are against the allocation and sampling is clamped to
+      // the copied region. Against rw/rh a smaller backdrop reusing a larger texture would sample
+      // the whole allocation and paint the wrong pixels.
+      double tw = (double)m->scratchW[p->depth][2], th = (double)m->scratchH[p->depth][2];
+      if (tw < (double)rw) tw = (double)rw;
+      if (th < (double)rh) th = (double)rh;
+      bim.src_uv[0] = (float)((double)(bx - rx) / tw);
+      bim.src_uv[1] = (float)((double)(by - ry) / th);
+      bim.src_uv[2] = (float)((double)(bx - rx + bw) / tw);
+      bim.src_uv[3] = (float)((double)(by - ry + bh) / th);
+      bim.uv_clamp[0] = 0.0f;
+      bim.uv_clamp[1] = 0.0f;
+      bim.uv_clamp[2] = (float)((double)rw / tw);
+      bim.uv_clamp[3] = (float)((double)rh / th);
+      bim.tint[0] = bim.tint[1] = bim.tint[2] = bim.tint[3] = bd->alpha;
+      bim.texture_id = 0;
+      bim.xform_id = 0;
+      bim.clip_id = bd->clip_id;
+      bim.flags = 0;
+      memcpy((unsigned char *)ringBuf.contents + ringOff, &bim, sizeof(bim));
+      id<MTLRenderPipelineState> pl = gpu_pipeline(m, GPU_PIPE_IMAGE);
+      if (pl == nil) return -1;
+      [p->enc setRenderPipelineState:pl];
+      [p->enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
+      [p->enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
+      [p->enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
+      [p->enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
+      [p->enc setVertexBytes:view length:viewBytes atIndex:3];
+      [p->enc setFragmentTexture:bsrc atIndex:0];
+      [p->enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+      instances++;
+      m->lastStatsDraws++;
       i++;
       continue;
     }
@@ -1022,7 +1193,9 @@ static int gpu_encode_draws(ScenePass *p, const GpuScene *scene, id<MTLBuffer> t
         im.clip_id = mk->clip_id;
         im.flags = 0;
         memcpy((unsigned char *)ringBuf.contents + ringOff, &im, sizeof(im));
-        [p->enc setRenderPipelineState:m->maskPipeline];
+        id<MTLRenderPipelineState> pl = gpu_pipeline(m, GPU_PIPE_MASK);
+        if (pl == nil) return -1;
+        [p->enc setRenderPipelineState:pl];
         [p->enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
         [p->enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
         [p->enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
@@ -1049,7 +1222,9 @@ static int gpu_encode_draws(ScenePass *p, const GpuScene *scene, id<MTLBuffer> t
         GpuPoly g = scene->polys[scene->draws[i + r].index];
         memcpy(dst + (size_t)r * sizeof(GpuPoly), &g, sizeof(g));
       }
-      [p->enc setRenderPipelineState:m->polyPipeline];
+      id<MTLRenderPipelineState> pl = gpu_pipeline(m, GPU_PIPE_POLY);
+      if (pl == nil) return -1;
+      [p->enc setRenderPipelineState:pl];
       [p->enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
       [p->enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
       [p->enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
@@ -1126,7 +1301,9 @@ static int gpu_encode_draws(ScenePass *p, const GpuScene *scene, id<MTLBuffer> t
           }
           id<MTLTexture> src = mt_backend_texture(m->backend, mask->tex);
           if (src != nil) {
-            [p->enc setRenderPipelineState:m->imagePipeline];
+            id<MTLRenderPipelineState> pl = gpu_pipeline(m, GPU_PIPE_IMAGE);
+      if (pl == nil) return -1;
+      [p->enc setRenderPipelineState:pl];
             [p->enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
             [p->enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
             [p->enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
@@ -1159,14 +1336,16 @@ static int gpu_encode_draws(ScenePass *p, const GpuScene *scene, id<MTLBuffer> t
           GpuShadow s2 = scene->shadows[scene->draws[i + r + q].index];
           memcpy(dst + (size_t)q * sizeof(GpuShadow), &s2, sizeof(s2));
         }
-        [p->enc setRenderPipelineState:m->shadowPipeline];
+        id<MTLRenderPipelineState> pl = gpu_pipeline(m, GPU_PIPE_SHADOW);
+        if (pl == nil) return -1;
+        [p->enc setRenderPipelineState:pl];
         [p->enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
         [p->enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
         [p->enc setVertexBytes:view length:sizeof(float) * 2 atIndex:3];
         [p->enc setFragmentBuffer:ringBuf offset:ringOff atIndex:0];
         [p->enc setFragmentBuffer:tableBuf offset:xformOff atIndex:1];
         [p->enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
-        [p->enc setFragmentTexture:m->erfLut atIndex:1];
+        [p->enc setFragmentTexture:gpu_erf_lut(m) atIndex:1];
         [p->enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
                instanceCount:(NSUInteger)n];
         instances += n;
@@ -1194,7 +1373,9 @@ static int gpu_encode_draws(ScenePass *p, const GpuScene *scene, id<MTLBuffer> t
           memcpy(dst + (size_t)r * sizeof(GpuGlyph), &g, sizeof(g));
         }
         GlyphTune tune = {1.0f, 1.0f, {0.0f, 0.0f}};
-        [p->enc setRenderPipelineState:color ? m->glyphColorPipeline : m->glyphMonoPipeline];
+        id<MTLRenderPipelineState> pl = gpu_pipeline(m, color ? GPU_PIPE_GLYPH_COLOR : GPU_PIPE_GLYPH_MONO);
+        if (pl == nil) return -1;
+        [p->enc setRenderPipelineState:pl];
         [p->enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
         [p->enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
         [p->enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
@@ -1223,7 +1404,9 @@ static int gpu_encode_draws(ScenePass *p, const GpuScene *scene, id<MTLBuffer> t
     memcpy((unsigned char *)ringBuf.contents + ringOff, &im, sizeof(im));
     id<MTLTexture> src = mt_backend_texture(m->backend, (int)im.texture_id);
     if (src != nil) {
-      [p->enc setRenderPipelineState:m->imagePipeline];
+      id<MTLRenderPipelineState> pl = gpu_pipeline(m, GPU_PIPE_IMAGE);
+      if (pl == nil) return -1;
+      [p->enc setRenderPipelineState:pl];
       [p->enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
       [p->enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
       [p->enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
@@ -1305,13 +1488,87 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
     if (gpu_mask_render(m, cb, mask, sh, x)) m->lastStatsDraws++;
   }
 
-  if (!gpu_encode_scene(m, cb, scene, tex, pw, ph, pw, ph, 0, clear, 1)) return 0;
+  if (!gpu_encode_scene(m, cb, scene, tex, pw, ph, pw, ph, 0, clear, 1, 0, 0, 0, 0, 1)) return 0;
   __block dispatch_semaphore_t sem = m->inFlight;
   [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
     (void)done;
     dispatch_semaphore_signal(sem);
   }];
   if (drawable != nil) [cb presentDrawable:drawable];
+  [cb commit];
+  m->ringNext = (m->ringSlot + 1) % GPU_RING_SLOTS;
+  m->lastStatsFallbacks = scene->fallback_count;
+  m->lastCommandBuffer = cb;
+  m->lastCpuMs = CACurrentMediaTime() * 1000.0 - started;
+  return 1;
+}
+
+/** Draws a damaged frame's scene into the presenter stage texture: the picture there keeps every
+ *  pixel outside the damaged rectangles, and each rectangle is drawn by itself (a scissor, so a
+ *  command that paints past it — a fallback raster of a whole box, say — can't reach the rest of
+ *  the picture). The host presents the patched picture with the compositor's own present. */
+int gpu_metal_draw_scene_damaged(GpuMetal *m, const GpuScene *scene, const int *rects, int count,
+                                 int pw, int ph) {
+  if (m == NULL || scene == NULL || rects == NULL || count <= 0 || !m->frameOpen) return 0;
+  if (pw <= 0 || ph <= 0) return 0;
+  double started = CACurrentMediaTime() * 1000.0;
+  m->lastWidth = pw;
+  m->lastHeight = ph;
+  m->lastOffscreen = NO;
+  id<MTLTexture> tex = m->stageTexture;
+  m->stageTexture = nil;
+  if (tex == nil) return 0;
+  id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+  [m->maskContentTex removeAllObjects];
+  [m->maskMaskTex removeAllObjects];
+  // The shadow masks are rendered once, into textures of their own; a rectangle's pass then draws
+  // the tinted quads the scene names.
+  const char *no_masks = getenv("NATIVE_GPU_NO_MASKS");
+  if (no_masks == NULL || strcmp(no_masks, "0") == 0) {
+    for (int i = 0; i < scene->draw_count; i++) {
+      if (scene->draws[i].kind != GPU_BATCH_SHADOW) continue;
+      if ((size_t)scene->draws[i].index >= (size_t)scene->shadow_count) continue;
+      const GpuShadow *sh = &scene->shadows[scene->draws[i].index];
+      if (sh->xform_id < 0 || (size_t)sh->xform_id >= (size_t)scene->transform_count) continue;
+      const GpuTransform *x = &scene->transforms[sh->xform_id];
+      ShadowMaskKey k;
+      float lo[2], hi[2];
+      if (!gpu_shadow_mask_key(sh, x, &k, lo, hi)) continue;
+      gpu_mask_intern(m, &k, lo, hi, scene->draws[i].index);
+    }
+  }
+  for (int mi = 0; mi < m->maskCount; mi++) {
+    ShadowMask *mask = &m->masks[mi];
+    if (!mask->queued) continue;
+    mask->queued = 0;
+    if (mask->shadowIndex < 0 || (size_t)mask->shadowIndex >= (size_t)scene->shadow_count) continue;
+    const GpuShadow *sh = &scene->shadows[mask->shadowIndex];
+    if (sh->xform_id < 0 || (size_t)sh->xform_id >= (size_t)scene->transform_count) continue;
+    const GpuTransform *x = &scene->transforms[sh->xform_id];
+    if (gpu_mask_render(m, cb, mask, sh, x)) m->lastStatsDraws++;
+  }
+  int drawn = 0;
+  for (int i = 0; i < count; i++) {
+    int x = rects[i * 4 + 0], y = rects[i * 4 + 1];
+    int w = rects[i * 4 + 2], h = rects[i * 4 + 3];
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > pw) w = pw - x;
+    if (y + h > ph) h = ph - y;
+    if (w <= 0 || h <= 0) continue;
+    // Load the picture, not clear it: this pass is a patch over the frame the window shows.
+    if (!gpu_encode_scene(m, cb, scene, tex, pw, ph, pw, ph, 0, MTLClearColorMake(0, 0, 0, 0),
+                          0, x, y, w, h, drawn == 0)) {
+      return 0;
+    }
+    drawn++;
+  }
+  if (drawn == 0) return 0;
+  __block dispatch_semaphore_t sem = m->inFlight;
+  [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+    (void)done;
+    dispatch_semaphore_signal(sem);
+  }];
   [cb commit];
   m->ringNext = (m->ringSlot + 1) % GPU_RING_SLOTS;
   m->lastStatsFallbacks = scene->fallback_count;
@@ -1350,10 +1607,24 @@ int gpu_metal_end_frame(GpuMetal *m) {
     if (cb != nil && cb.GPUStartTime > 0 && cb.GPUEndTime >= cb.GPUStartTime) {
       gpuMs = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
     }
-    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d tracked=%d atlas_pages=%d groups=%d cpu_ms=%.2f gpu_ms=%.2f pool_kb=%zu scratch_px=%llu\n",
+    // The rasterizer's own resources, so the size gates read them instead of a process row that
+    // also carries the compositor's drawables and surfaces.
+    size_t ring = 0;
+    for (int i = 0; i < GPU_RING_SLOTS; i++) ring += m->ringCap[i];
+    int atlasKb = 0;
+    for (int kind = 0; kind < 2; kind++) {
+      for (int page = 0; page < 8; page++) {
+        id<MTLTexture> t = m->atlasTex[kind][page];
+        if (t == nil) continue;
+        atlasKb += (int)(((size_t)t.width * (size_t)t.height *
+                          (kind == GPU_ATLAS_COLOR ? 4u : 1u)) / 1024u);
+      }
+    }
+    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d tracked=%d atlas_pages=%d groups=%d cpu_ms=%.2f gpu_ms=%.2f pool_kb=%zu scratch_px=%llu atlas_kb=%d ring_kb=%zu scratch_kb=%zu\n",
             m->lastStatsDraws, m->lastStatsInstances, m->lastStatsFallbacks, m->lastStatsTracked,
             m->atlasPages, m->lastStatsGroups, m->lastCpuMs, gpuMs, m->scratchBytes / 1024u,
-            (unsigned long long)m->lastStatsPassPixels);
+            (unsigned long long)m->lastStatsPassPixels, atlasKb, ring / 1024u,
+            m->scratchBytes / 1024u);
   }
   return 1;
 }
@@ -1455,10 +1726,10 @@ static int metal_dev_glyphs_available(void *impl) {
   return gpu_metal_glyphs_available((__bridge GpuMetal *)impl);
 }
 
-static int metal_dev_atlas_upload(void *impl, int color, int page, int x, int y, int w, int h,
-                                  const void *pixels, int stride) {
-  return gpu_metal_atlas_upload((__bridge GpuMetal *)impl, color, page, x, y, w, h, pixels,
-                                stride);
+static int metal_dev_atlas_upload(void *impl, int color, int page, int pageW, int pageH, int x,
+                                  int y, int w, int h, const void *pixels, int stride) {
+  return gpu_metal_atlas_upload((__bridge GpuMetal *)impl, color, page, pageW, pageH, x, y, w, h,
+                                pixels, stride);
 }
 
 static int metal_dev_atlas_pages(void *impl) {
@@ -1486,6 +1757,11 @@ static void metal_dev_wait_texture(void *impl, int tex) {
   gpu_metal_wait_texture((__bridge GpuMetal *)impl, tex);
 }
 
+static int metal_dev_draw_scene_damaged(void *impl, const GpuScene *scene, const int *rects,
+                                        int count, int pw, int ph) {
+  return gpu_metal_draw_scene_damaged((__bridge GpuMetal *)impl, scene, rects, count, pw, ph);
+}
+
 static const GpuRasterDeviceOps kMetalRasterDeviceOps = {
   metal_dev_begin_frame,
   metal_dev_draw_scene,
@@ -1502,6 +1778,7 @@ static const GpuRasterDeviceOps kMetalRasterDeviceOps = {
   metal_dev_fallback_texture,
   metal_dev_fallback_end_frame,
   metal_dev_wait_texture,
+  metal_dev_draw_scene_damaged,
 };
 
 GpuRasterDevice *gpu_metal_device(GpuMetal *m) {

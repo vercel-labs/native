@@ -53,6 +53,12 @@ export const WINDOWS_COMPOSITOR_SOURCES = [
   "compositor/tiles.c",
   "compositor/chunks.c",
   "compositor/d3d11.cpp",
+  // The backend-neutral GPU scene and its D3D12 device: gpu_scene_win.c compiles the shared
+  // builder as C against the Windows command struct, and gpu_d3d12.cpp draws it. Both are inert
+  // unless NATIVE_GPU_RASTER=1 makes a frame take that path.
+  "compositor/gpu_atlas.c",
+  "compositor/gpu_scene_win.c",
+  "compositor/gpu_d3d12.cpp",
 ];
 
 /** The Wayland window layer and its checked-in protocol glue, for a Linux target. It is a
@@ -81,6 +87,7 @@ export const LINUX_WINDOW_SOURCES = [
  *  calls is part of the host source itself, as on macOS. */
 export const LINUX_GPU_SOURCES = [
   "compositor/vulkan.c",
+  "compositor/gpu_vulkan.c",
 ];
 
 /** Every source a build compiles into the host, the platform's own first. */
