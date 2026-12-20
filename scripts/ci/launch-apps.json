@@ -1,0 +1,12 @@
+{
+  "examples": [
+    "halyard",
+    "player",
+    "pulse",
+    "quarry",
+    "three-hero",
+    "three-game",
+    "ui-dashboard",
+    "ui-settings"
+  ]
+}

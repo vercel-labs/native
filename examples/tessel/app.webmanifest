@@ -1,0 +1,7 @@
+{
+  "name": "Tessel",
+  "short_name": "Tessel",
+  "id": "dev.native-sdk.tessel",
+  "version": "1.0.0",
+  "icons": [{ "src": "icon.png", "sizes": "1024x1024", "type": "image/png" }]
+}

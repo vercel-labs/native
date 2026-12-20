@@ -2,6 +2,7 @@
   "title": "Guides",
   "pages": [
     "how-it-works",
+    "web-and-node",
     "live-editing",
     "headless-testing",
     "windows",

@@ -449,10 +449,18 @@ export function writeDeb(file: string, result: BuildResult, app: LinuxApp, arch:
       { name: "data.tar.gz", data: dataTar },
     ]);
     mkdirSync(dirname(file), { recursive: true });
+    clearArtifact(file);
     writeFileSync(file, deb);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
+}
+
+/** Removes a symbolic link sitting at a packaging tool's output name, so the tool writes a file of
+ *  its own rather than through it. A regular file is left for the tool to replace. */
+function clearArtifact(file: string): void {
+  const held = lstatSync(file, { throwIfNoEntry: false });
+  if (held !== undefined && held.isSymbolicLink()) rmSync(file, { force: true });
 }
 
 /** The appimagetool to run, from APPIMAGETOOL or PATH, or null when it isn't installed. */
@@ -486,6 +494,7 @@ export function writeAppImage(file: string, result: BuildResult, app: LinuxApp, 
       "",
     ].join("\n"));
     chmodSync(run, 0o755);
+    clearArtifact(file);
     const r = spawnSync(tool, ["--no-appstream", appDir, file], {
       encoding: "utf8",
       env: { ...process.env, APPIMAGE_EXTRACT_AND_RUN: "1", ARCH: appImageArch(arch), VERSION: app.version },

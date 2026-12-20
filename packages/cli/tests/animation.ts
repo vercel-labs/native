@@ -18,9 +18,12 @@ writeFileSync(join(dir, "index.html"), `<!doctype html>
 #c { animation: spin 1s linear 2s infinite alternate both paused; }
 #d { animation-name: none; animation-duration: 3s; }
 #f { transition: all 1s linear; }
+#g { transition: opacity; }
+#h { transition: opacity 0s allow-discrete; }
+#i { transition: opacity 0s 1s; }
 </style>
 </head><body>
-<div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div><div id="e"></div><div id="f"></div>
+<div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div><div id="e"></div><div id="f"></div><div id="g"></div><div id="h"></div><div id="i"></div>
 <script>
   const cs = (id) => getComputedStyle(document.getElementById(id));
   const val = (id, prop) => cs(id).getPropertyValue(prop);
@@ -51,6 +54,9 @@ writeFileSync(join(dir, "index.html"), `<!doctype html>
   console.log('e dur=' + val('e', 'transition-duration'));
   console.log('f prop=' + val('f', 'transition-property'));
   console.log('f dur=' + val('f', 'transition-duration'));
+  console.log('g shorthand=' + val('g', 'transition'));
+  console.log('h shorthand=' + val('h', 'transition'));
+  console.log('i shorthand=' + val('i', 'transition'));
 </script>
 </body></html>`);
 
@@ -75,7 +81,7 @@ const want = [
   "b prop=width, background-color",
   "b dur=1s, 0.5s",
   "b tf=linear, cubic-bezier(0.1, 0.7, 1, 0.1)",
-  "b shorthand=width 1s linear 0s, background-color 0.5s cubic-bezier(0.1, 0.7, 1, 0.1) 2s",
+  "b shorthand=width 1s linear, background-color 0.5s cubic-bezier(0.1, 0.7, 1, 0.1) 2s",
   "c name=spin",
   "c dur=1s",
   "c delay=2s",
@@ -91,6 +97,10 @@ const want = [
   "e dur=0.1s",
   "f prop=all",
   "f dur=1s",
+  // Chrome 158 omits a zero duration as well; the delay keeps it where the layer has one.
+  "g shorthand=opacity",
+  "h shorthand=opacity allow-discrete",
+  "i shorthand=opacity 0s 1s",
 ];
 const ok = r.status === 0 && JSON.stringify(got) === JSON.stringify(want);
 console.log(`${ok ? "ok  " : "FAIL"} transition and animation values parse, compute and serialize`);

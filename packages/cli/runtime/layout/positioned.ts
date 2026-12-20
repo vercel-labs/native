@@ -3,10 +3,11 @@
 import * as P from "../../shared/props.ts";
 import { Node, document, boxKids, isInTopLayer } from "../dom.ts";
 import { fitHeight, layoutBox } from "./box.ts";
-import { aspectRatio, aspectW, borderBottom, borderLeft, borderRight, borderTop, boundedRatioH, clampH, clampW, clipsX, clipsY, display, isIntrinsicSize, isOutOfFlow, isReplaced, len, lenPhys, padV, place, sizeUnit, specH, specW, viewport, zeroIfNaN, allChildren } from "./box-model.ts";
-import { contentMinWidth, maxContentWidth } from "./text.ts";
-import { isRtl, isVerticalText, lineHeightPx, usedWritingMode } from "../style.ts";
+import { aspectRatio, aspectW, borderBottom, borderLeft, borderRight, borderTop, boundedRatioH, clampH, clampOrthoWidth, clampW, clipsX, clipsY, display, inlineMirrored, intrinsicBoxW, isIntrinsicSize, isOutOfFlow, isReplaced, len, lenPhys, padH, padV, place, sizeUnit, specH, specW, stretchFill, viewport, zeroIfNaN, allChildren } from "./box-model.ts";
+import { contentMaxWidth, contentMinWidth, maxContentWidth } from "./text.ts";
+import { isVerticalText, lineHeightPx, usedWritingMode } from "../style.ts";
 import { hasTransform, pageMatrix } from "../transform.ts";
+import { LAYER_FILTER, LAYER_TRANSFORM, willChangeBits } from "../layers.ts";
 import { mul } from "../../shared/css/transforms.ts";
 import type { Matrix } from "../../shared/css/transforms.ts";
 import { hasFilterContext } from "../filters.ts";
@@ -27,6 +28,18 @@ import { hasMask } from "../mask.ts";
  * clipped to a shape or masked (CSS Masking: clip-path and mask-image both make the box a
  * containing block for its out-of-flow descendants).
  */
+/**
+ * Whether a will-change of a containing-block property makes the box one now, before the property
+ * has a value (CSS Will Change 1, 2). The root element never becomes one this way, and transform
+ * only does on a box a transform applies to: a non-replaced inline box is not one.
+ */
+function willChangeContainingBlock(el: Node): boolean {
+  const bits = willChangeBits(el);
+  if (el === document.documentElement) return false;
+  if ((bits & LAYER_FILTER) !== 0) return true;
+  return (bits & LAYER_TRANSFORM) !== 0 && (display(el) !== P.D_INLINE || isReplaced(el));
+}
+
 export function containingBlock(el: Node): Node | null {
   // An element in the top layer sits in the viewport whatever its ancestors are: a transformed,
   // filtered, clipped or masked ancestor does not place it, as in a browser.
@@ -35,6 +48,7 @@ export function containingBlock(el: Node): Node | null {
   let a = el.parentElement;
   while (a !== null) {
     if (hasTransform(a) || hasFilterContext(a) || hasClipPath(a) || hasMask(a) ||
+      willChangeContainingBlock(a) ||
       a.sv[P.P_PERSPECTIVE] >= 0 || a.sv[P.P_BACKFACE_VISIBILITY] === P.BFV_HIDDEN ||
       (a.sv[P.P_CONTAIN] & P.CONTAIN_LAYOUT) !== 0) return a;
     if (!fixed && a.sv[P.P_POSITION] !== P.POS_STATIC) return a;
@@ -108,6 +122,29 @@ function chainOffset(el: Node, stop: Node | null, horizontal: boolean): number {
   return s;
 }
 
+/**
+ * The border-box width `width: stretch` asks for in a turned frame: the block axis filled, less the
+ * `%` margins that fill nets out, which measure the containing block's inline size down the page
+ * (CSS Writing Modes 3 §§7.2-7.3) rather than the width they are taken off. The fill is the
+ * inset-modified containing block's (CSS Sizing 4 §5, Position 3): a definite `left` or `right`
+ * moves it in, an auto start inset takes the static position, and an auto end inset the block edge,
+ * exactly as the horizontal path below resolves the same value.
+ */
+function orthoStretchWidth(el: Node, cbW: number, cbH: number, staticBlock: number): number {
+  return stretchFill(el, true, orthoBlockAvail(el, cbW, staticBlock), cbH);
+}
+
+/**
+ * The width of the inset-modified containing block in a turned frame, floored at zero before any
+ * margin is taken off it (CSS Position 3 §3.5.1), so crossed insets leave negative margins room.
+ */
+function orthoBlockAvail(el: Node, cbW: number, staticBlock: number): number {
+  const left = lenPhys(el, P.P_LEFT, cbW);
+  const right = lenPhys(el, P.P_RIGHT, cbW);
+  const start = !Number.isNaN(left) ? left : !Number.isNaN(right) ? 0 : staticBlock;
+  return Math.max(0, cbW - start - (Number.isNaN(right) ? 0 : right));
+}
+
 /** Lays out and places one out-of-flow box, then the out-of-flow boxes inside it. */
 export function placeOutOfFlow(el: Node): void {
   const cb = containingBlock(el);
@@ -156,6 +193,20 @@ export function placeOutOfFlow(el: Node): void {
   const cbWm = usedWritingMode(cbEl);
   const cbRl = turnedCb && cbWm !== P.WM_VERTICAL_LR && cbWm !== P.WM_SIDEWAYS_LR;
   const blockPadStart = turnedCb ? (cbRl ? borderRight(cbEl) : borderLeft(cbEl)) : padX;
+  // The inline axis runs down the page in a turned frame; whether it runs up it instead is what
+  // mirrors the inline start onto the bottom edge, as a right-to-left line does in every vertical
+  // mode and sideways-lr does with a left-to-right one (CSS Writing Modes 3 §7.1).
+  const inlineTurned = turnedCb && inlineMirrored(cbEl);
+  // How far the content box's inline start lies past the padding box's, on the side the line starts
+  // from — the bottom one when the line runs up the page. A block-level box that takes the static
+  // position starts at that content edge, so this is its distance from the inline start. It is the
+  // containing block's used bottom padding as its own layout resolved it, which a `%` measures
+  // against the inline size of the containing block's containing block; re-resolving it against the
+  // containing block's height here would miss that basis. Its padding box's bottom edge is one
+  // bottom border inside the border box, and the content box's bottom edge its bottom padding
+  // above that.
+  const startInlinePad = !inlineTurned || cb === null ? 0
+    : Math.max(0, cbEl.h - borderBottom(cbEl) - cbEl.contentY - cbEl.contentH);
   // Where the box would go in the flow, from the containing block's padding box. An auto offset
   // takes that place, so an auto width has only the room from there to the block's end (CSS 2.1
   // 10.3.7), which a grid area can leave larger than the area itself.
@@ -188,30 +239,116 @@ export function placeOutOfFlow(el: Node): void {
   const stretchH = sizeUnit(el, P.P_HEIGHT) === P.U_STRETCH;
 
   const replaced = isReplaced(el);
-  // A box in a vertical containing block has its content laid out in that frame: its width is the
-  // frame's block size and its height the frame's inline size, so layoutBox takes the height as its
-  // first size and the width as the second (CSS Writing Modes 3 §7.1). The offsets it is placed by
-  // stay physical, which is why the equations below run on the physical sizes as usual.
-  // Only a box whose own writing mode runs down the page as well lays its content out in that
-  // frame: a horizontal box inside a vertical one keeps the page's axes, so its width stays its
-  // inline size and the height its block size (CSS Writing Modes 3 §7.1).
+  // A box in a vertical containing block has its inline axis down the page and its block axis
+  // across it (CSS Writing Modes 3 §7.1), so its inline size is its height and its block size its
+  // width whatever its own writing mode. The insets and margins it is placed by stay physical:
+  // `top` and `bottom` pin or measure the inline size, `left` and `right` the block size. A box
+  // whose own writing mode runs down the page as well lays its content out in the frame's axes and
+  // layoutBox takes the inline size first; a horizontal box in that containing block keeps the
+  // page's axes, where the width comes first.
   el.inVtext = turnedCb && isVerticalText(el) ? 1 : 0;
   if (turnedCb) {
-    // The inline size — the height — is the one asked for, or the one top and bottom pin, or the
-    // longest line the content makes.
-    let inline = specW(el, cbW);
-    if (Number.isNaN(inline) && hasT && hasB && !replaced) inline = Math.max(0, cbH - top - bottom - mt - mb);
-    if (Number.isNaN(inline)) inline = maxContentWidth(el, cbW, cbH);
-    inline = clampW(el, inline, cbW);
-    // The block size — the width — is the one asked for, or the one left and right pin; an auto one
-    // is the stack of lines the content makes, which layoutBox measures.
-    let block = specH(el, cbW, cbH);
-    if (Number.isNaN(block) && hasL && hasR && !replaced) block = Math.max(0, cbW - left - right - ml - mr);
-    if (!Number.isNaN(block)) block = clampH(el, block, cbW, cbH);
-    layoutBox(el, cbW, cbH, inline, block, false);
-    if (Number.isNaN(block)) el.h = clampH(el, el.h, cbW, cbH);
+    const vEl = el.inVtext !== 0;
+    // The stretch flags are read off the physical properties themselves: in a turned frame the
+    // inline size down the page is the box's height and the block size across it its width,
+    // whatever the box's own writing mode or the frame a previous placement left it in.
+    const inlineStretch = el.su[P.P_HEIGHT] === P.U_STRETCH;
+    const blockStretch = el.su[P.P_WIDTH] === P.U_STRETCH;
+    // Percentages resolve against the containing block's own axes: its inline size for margins
+    // (CSS Box 3), its width for `left` and `right`, its height for `top` and `bottom`.
+    const pml = zeroIfNaN(lenPhys(el, P.P_MARGIN_LEFT, cbH));
+    const pmr = zeroIfNaN(lenPhys(el, P.P_MARGIN_RIGHT, cbH));
+    const pmt = zeroIfNaN(lenPhys(el, P.P_MARGIN_TOP, cbH));
+    const pmb = zeroIfNaN(lenPhys(el, P.P_MARGIN_BOTTOM, cbH));
+    const pLeft = lenPhys(el, P.P_LEFT, cbW);
+    const pRight = lenPhys(el, P.P_RIGHT, cbW);
+    const pTop = lenPhys(el, P.P_TOP, cbH);
+    const pBottom = lenPhys(el, P.P_BOTTOM, cbH);
+    const hL = !Number.isNaN(pLeft);
+    const hR = !Number.isNaN(pRight);
+    const hT = !Number.isNaN(pTop);
+    const hB = !Number.isNaN(pBottom);
+    // The inline size — the height — is the one asked for, the one top and bottom pin, or the
+    // content's: a vertical box takes the longest line it makes, a horizontal one its content's
+    // height, which layoutBox measures when it is handed no size. `%` padding measures the
+    // containing block's inline size, which runs down the page here, on every side (CSS Writing
+    // Modes 3 §§7.2-7.3), so that is the basis the box model is measured against whether the box
+    // turns with the frame or lays its content out across it.
+    let inline = vEl ? specW(el, cbH) : specH(el, cbH, cbH);
+    // A stretch inline size is the inset-modified containing block's, as it is in a horizontal
+    // containing block: a definite inset keeps its space, and with both insets auto the fill runs
+    // from the box's static position to the padding edge (CSS Sizing 4 §5, Position 3). A line
+    // running up the page starts at the content edge past the start padding, which is the distance
+    // the placement below uses.
+    if (inlineStretch) {
+      const startInline = hT ? pTop : hB ? 0
+        : inlineTurned ? (el.wasInline ? el.staticFlow : startInlinePad) : staticRelY;
+      // The inset-modified size is floored at zero before the margins come off it (CSS Position 3
+      // §3.5.1), so crossed insets still leave a negative margin its room.
+      inline = Math.max(0, Math.max(0, cbH - startInline - (hB ? pBottom : 0)) - pmt - pmb);
+    }
+    if (Number.isNaN(inline) && hT && hB && !replaced) inline = Math.max(0, cbH - pTop - pBottom - pmt - pmb);
+    if (vEl && Number.isNaN(inline)) inline = maxContentWidth(el, cbW, cbH);
+    if (!Number.isNaN(inline)) inline = vEl ? clampW(el, inline, cbH) : clampH(el, inline, cbH, cbH);
+    // The block size — the width — is the one asked for, the one left and right pin, or, for a
+    // horizontal box, the room they leave. A vertical box takes the stack of lines its content
+    // makes, which layoutBox measures when it is handed no block size. A horizontal box states its
+    // width against the containing block's width, which is its block axis, while the padding that
+    // width is made of still measures the inline size: `specW` resolved both against the width, so
+    // the padding it added is moved onto the inline basis here.
+    let block: number;
+    if (vEl) {
+      // A stretch width fills the inset-modified block axis, net of the `%` margins that fill nets
+      // out, which measure the containing block's inline size down the page (CSS Writing Modes 3
+      // §§7.2-7.3) rather than the width they are taken off.
+      block = blockStretch
+        ? Math.max(0, orthoBlockAvail(el, cbW, staticBlock) - pml - pmr)
+        : specH(el, cbH, cbW);
+    } else {
+      // An intrinsic width is measured here rather than through specW, which reads the padding off
+      // the width basis: on the inline one it is already a border-box size with that padding in it.
+      // A stretch width fills the block axis net of margins that measure the inline one, so it is
+      // resolved here too rather than through specW's width-basis margins.
+      const u = sizeUnit(el, P.P_WIDTH);
+      const intrinsic = isIntrinsicSize(u);
+      const own = intrinsic ? intrinsicBoxW(el, u, cbW, cbH, NaN, true)
+        : u === P.U_STRETCH ? orthoStretchWidth(el, cbW, cbH, staticBlock)
+        : specW(el, cbW);
+      if (Number.isNaN(own) || intrinsic || el.sv[P.P_BOX_SIZING] === P.BS_BORDER || u === P.U_STRETCH) {
+        block = own;
+      } else block = own + padH(el, cbH) - padH(el, cbW);
+    }
+    if (Number.isNaN(block) && hL && hR && !replaced) {
+      block = Math.max(0, cbW - pLeft - pRight - pml - pmr);
+    } else if (Number.isNaN(block) && !vEl && !replaced) {
+      const start = hL ? pLeft : hR ? 0 : staticBlock;
+      const avail = Math.max(0, cbW - start - (hR ? pRight : 0) - pml - pmr);
+      // Shrink-to-fit is `min(max(preferred minimum, available), preferred)` (CSS 2.1 10.3.7).
+      const basis = Number.isNaN(inline) ? NaN : Math.max(0, inline - padV(el, cbH));
+      // The box's own `%` padding measures the containing block's inline size, which runs down the
+      // page here, so both intrinsic widths are measured on that basis (see clampOrthoWidth): the
+      // height handed to the measurement is the containing block's, and the box's own content
+      // height goes in as the size its children's `%` heights resolve against.
+      const prefMin = contentMinWidth(el, cbW, false, cbH, basis, true, false, true);
+      const pref = contentMaxWidth(el, cbW, cbH, basis, true, false, true);
+      block = Math.max(prefMin, Math.min(pref, avail));
+    }
+    if (!Number.isNaN(block)) block = vEl ? clampH(el, block, cbH, cbW) : clampOrthoWidth(el, block, cbW, cbH);
+    // layoutBox measures the containing block in the frame the box is laid out in: a turned box
+    // hands it the inline size first, and a horizontal box in a turned frame the inline size as
+    // well, since the padding it resolves measures that size. The second basis is the frame's
+    // block axis, which is the containing block's width for a turned box and its height for a
+    // horizontal one. A replaced box states its `%` width and min/max width across the page, on
+    // that block axis, rather than on the inline size its padding still measures, so it is handed
+    // that width basis explicitly (see layoutReplaced): the two sizes can be equal, in a square
+    // containing block, and the box is still orthogonal.
+    layoutBox(el, cbH, vEl ? cbW : cbH, vEl ? inline : block, vEl ? block : inline, false, undefined, undefined,
+      !vEl && replaced ? cbW : undefined);
+    // The box is back in the page's axes, so an auto block size is the width to clamp.
+    if (Number.isNaN(block)) el.w = vEl ? clampH(el, el.w, cbH, cbW) : clampOrthoWidth(el, el.w, cbW, cbH);
     el.fixedViewport = el.sv[P.P_POSITION] === P.POS_FIXED && cb === null;
-    placeInFrame(el, cbW, cbH, cbRl, isRtl(cbEl), staticBlock, staticRelY, padX, padY, coX, coY, scrolledOf(el, cb));
+    placeInFrame(el, cbW, cbH, cbRl, inlineTurned, staticBlock, staticRelY, startInlinePad, padX, padY, coX, coY,
+      scrolledOf(el, cb));
     return;
   }
   // A box whose top and bottom say how tall it is has a definite height already, and its content's
@@ -252,7 +389,11 @@ export function placeOutOfFlow(el: Node): void {
       const start = hasL ? left : hasR ? 0 : staticRelX;
       let avail = (cbW - start - (hasR ? right : 0) - ml - mr);
       if (table && avail > cbW) avail = cbW;
-      w = clampW(el, Math.min(maxContentWidth(el, cbW, NaN, basisH), Math.max(0, avail)), cbW);
+      // Shrink-to-fit is `min(max(preferred minimum, available), preferred)` (CSS 2.1 10.3.7):
+      // when less room is left than the content's minimum, the box keeps its minimum, not the room.
+      const prefMin = contentMinWidth(el, cbW, false, basisH);
+      const pref = maxContentWidth(el, cbW, NaN, basisH);
+      w = clampW(el, Math.max(prefMin, Math.min(pref, Math.max(0, avail))), cbW);
     }
   } else if (specWidth) {
     w = clampW(el, w, cbW);
@@ -404,35 +545,34 @@ export function growTransformedOverflow(page: Node): void {
   // paints at, each through the transforms above it (exact: every box is transformed on its own),
   // and the bounding box of the subtree in the parent's coordinates, for the parent's own scroll
   // extents when the parent carries a transform of its own.
-  const walk = (el: Node, m: Matrix | null, ex: number, ey: number): number[] => {
-    let pageX = -Infinity;
-    let pageY = -Infinity;
-    const box = [Infinity, Infinity, -Infinity, -Infinity];
-    for (const c of allChildren(el)) {
-      if (display(c) === P.D_NONE) continue;
-      const cx = ex + c.x;
-      const cy = ey + c.y;
-      const own = hasTransform(c) ? pageMatrix(c, cx, cy) : null;
-      // The ancestors' transforms carry the box too: a translation inside a translated box
-      // paints at the sum of the two, so the reach is the composed matrix, outermost last.
-      const total = own === null ? m : m === null ? own : mul(own, m);
-      const under = walk(c, total, cx, cy);
-      if (under[0] === -Infinity && under[1] === -Infinity && under[4] === -Infinity) continue;
-      // A fixed box anchored to the viewport scrolls with nothing: nothing it paints reaches a
-      // box outside it. A transform, filter or container above it anchors it instead, and then
-      // it moves with the page and does pass its reach on.
-      if (isOutOfFlow(c) && c.sv[P.P_POSITION] === P.POS_FIXED && containingBlock(c) === null) continue;
-      // An out-of-flow box belongs to its containing block's scroll extents, not to the boxes
-      // between the two.
-      const cb = isOutOfFlow(c) ? containingBlock(c) : el;
-      if (cb !== el) {
-        route(cb, under);
-        continue;
-      }
-      if (under[0] > pageX) pageX = under[0];
-      if (under[1] > pageY) pageY = under[1];
-      unionInto(box, under);
-    }
+  // One frame of the walk, with what its box hands its parent and where in its children it is.
+  interface WalkFrame {
+    el: Node;
+    m: Matrix | null;
+    ex: number;
+    ey: number;
+    kids: Node[];
+    at: number;
+    pageX: number;
+    pageY: number;
+    box: number[];
+    // The child being walked: its origin, and the matrix it paints through.
+    cx: number;
+    cy: number;
+    total: Matrix | null;
+  }
+  // The walk is an explicit stack rather than a recursion, so a page that nests boxes deeply (a
+  // chain of a thousand translated boxes is a page anyone can write) lays out without growing
+  // the thread's own stack past its limit.
+  const stack: WalkFrame[] = [];
+  const begin = (el: Node, m: Matrix | null, ex: number, ey: number): WalkFrame => ({
+    el, m, ex, ey, kids: allChildren(el), at: 0, pageX: -Infinity, pageY: -Infinity,
+    box: [Infinity, Infinity, -Infinity, -Infinity], cx: 0, cy: 0, total: null,
+  });
+  const finish = (f: WalkFrame): number[] => {
+    const { el, m, ex, ey, box } = f;
+    let pageX = f.pageX;
+    let pageY = f.pageY;
     const arrived = pending.get(el);
     if (arrived !== undefined) {
       pending.delete(el);
@@ -478,7 +618,45 @@ export function growTransformedOverflow(page: Node): void {
     const out = own === null ? box : transformBox(own, box[0], box[1], box[2], box[3]);
     return [pageX, pageY, out[0], out[1], out[2], out[3]];
   };
-  walk(page, null, page.x, page.y);
+  stack.push(begin(page, null, page.x, page.y));
+  while (stack.length > 0) {
+    const f = stack[stack.length - 1];
+    if (f.at < f.kids.length) {
+      const c = f.kids[f.at++];
+      if (display(c) === P.D_NONE) continue;
+      const cx = f.ex + c.x;
+      const cy = f.ey + c.y;
+      const own = hasTransform(c) ? pageMatrix(c, cx, cy) : null;
+      // The ancestors' transforms carry the box too: a translation inside a translated box
+      // paints at the sum of the two, so the reach is the composed matrix, outermost last.
+      const total = own === null ? f.m : f.m === null ? own : mul(own, f.m);
+      f.cx = cx;
+      f.cy = cy;
+      f.total = total;
+      stack.push(begin(c, total, cx, cy));
+      continue;
+    }
+    const under = finish(f);
+    stack.pop();
+    const parent = stack.length > 0 ? stack[stack.length - 1] : null;
+    if (parent === null) continue;
+    const c = f.el;
+    if (under[0] === -Infinity && under[1] === -Infinity && under[4] === -Infinity) continue;
+    // A fixed box anchored to the viewport scrolls with nothing: nothing it paints reaches a
+    // box outside it. A transform, filter or container above it anchors it instead, and then
+    // it moves with the page and does pass its reach on.
+    if (isOutOfFlow(c) && c.sv[P.P_POSITION] === P.POS_FIXED && containingBlock(c) === null) continue;
+    // An out-of-flow box belongs to its containing block's scroll extents, not to the boxes
+    // between the two.
+    const cb = isOutOfFlow(c) ? containingBlock(c) : parent.el;
+    if (cb !== parent.el) {
+      route(cb, under);
+      continue;
+    }
+    if (under[0] > parent.pageX) parent.pageX = under[0];
+    if (under[1] > parent.pageY) parent.pageY = under[1];
+    unionInto(parent.box, under);
+  }
 }
 
 /** Adds the box in `r`'s last four entries (or a child's `box`) to `into`. */
@@ -510,16 +688,23 @@ function transformBox(m: Matrix, x0: number, y0: number, x1: number, y1: number)
  * Undoes what the last pass added to the scroll extents. A box whose layout was reused still
  * carries it, and a translation that shrank since must not leave the larger extent behind.
  */
-function takeBackTransformGrowth(el: Node): void {
-  if (el.tW !== 0) {
-    el.naturalW -= el.tW;
-    el.tW = 0;
+function takeBackTransformGrowth(root: Node): void {
+  // An explicit stack, as the reach walk uses: a deeply nested page must not grow the thread's
+  // own stack to the depth of its boxes (see growTransformedOverflow).
+  const stack: Node[] = [root];
+  while (stack.length > 0) {
+    const el = stack.pop() as Node;
+    if (el.tW !== 0) {
+      el.naturalW -= el.tW;
+      el.tW = 0;
+    }
+    if (el.tH !== 0) {
+      el.naturalH -= el.tH;
+      el.tH = 0;
+    }
+    const kids = allChildren(el);
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
   }
-  if (el.tH !== 0) {
-    el.naturalH -= el.tH;
-    el.tH = 0;
-  }
-  for (const c of allChildren(el)) takeBackTransformGrowth(c);
 }
 
 /**
@@ -576,15 +761,19 @@ function scrolledOf(el: Node, cb: Node | null): number[] {
 
 /**
  * Places an out-of-flow box inside a vertical containing block: the block axis runs across the
- * page from the block-start edge and the inline axis down it, and the box's physical offsets and
- * margins decide where it goes on each, as they do in a horizontal containing block.
+ * page from the block-start edge and the inline axis down it. The box's physical offsets and
+ * margins decide where it goes on each, as they do in a horizontal containing block, except that
+ * the block-start inset is the side a right-to-left frame starts from and a right-to-left inline
+ * direction runs up from the bottom, which moves the inline start to the bottom edge as well.
  */
-function placeInFrame(el: Node, cbW: number, cbH: number, rl: boolean, rtlLine: boolean, staticBlock: number,
-  staticInline: number, padX: number, padY: number, coX: number, coY: number, scrolled: number[]): void {
-  const ml = zeroIfNaN(lenPhys(el, P.P_MARGIN_LEFT, cbW));
-  const mr = zeroIfNaN(lenPhys(el, P.P_MARGIN_RIGHT, cbW));
-  const mt = zeroIfNaN(lenPhys(el, P.P_MARGIN_TOP, cbW));
-  const mb = zeroIfNaN(lenPhys(el, P.P_MARGIN_BOTTOM, cbW));
+function placeInFrame(el: Node, cbW: number, cbH: number, rl: boolean, rtlInline: boolean, staticBlock: number,
+  staticInline: number, startPad: number, padX: number, padY: number, coX: number, coY: number,
+  scrolled: number[]): void {
+  // Percentage margins measure the containing block's inline size, which runs down the page here.
+  const ml = zeroIfNaN(lenPhys(el, P.P_MARGIN_LEFT, cbH));
+  const mr = zeroIfNaN(lenPhys(el, P.P_MARGIN_RIGHT, cbH));
+  const mt = zeroIfNaN(lenPhys(el, P.P_MARGIN_TOP, cbH));
+  const mb = zeroIfNaN(lenPhys(el, P.P_MARGIN_BOTTOM, cbH));
   const left = lenPhys(el, P.P_LEFT, cbW);
   const right = lenPhys(el, P.P_RIGHT, cbW);
   const top = lenPhys(el, P.P_TOP, cbH);
@@ -593,28 +782,47 @@ function placeInFrame(el: Node, cbW: number, cbH: number, rl: boolean, rtlLine: 
   const hasR = !Number.isNaN(right);
   const hasT = !Number.isNaN(top);
   const hasB = !Number.isNaN(bottom);
-  const autoL = sizeUnit(el, P.P_MARGIN_LEFT) === P.U_AUTO;
-  const autoR = sizeUnit(el, P.P_MARGIN_RIGHT) === P.U_AUTO;
-  const autoT = sizeUnit(el, P.P_MARGIN_TOP) === P.U_AUTO;
-  const autoB = sizeUnit(el, P.P_MARGIN_BOTTOM) === P.U_AUTO;
+  // The margins are physical here, whatever frame the box was laid out in, so their units are read
+  // from the properties themselves rather than through the frame's axes.
+  const autoL = el.su[P.P_MARGIN_LEFT] === P.U_AUTO;
+  const autoR = el.su[P.P_MARGIN_RIGHT] === P.U_AUTO;
+  const autoT = el.su[P.P_MARGIN_TOP] === P.U_AUTO;
+  const autoB = el.su[P.P_MARGIN_BOTTOM] === P.U_AUTO;
   // The block axis: the box's width and its left and right offsets. The offsets are physical, so
   // only the static position comes from the flow, which runs away from the block-start edge — the
-  // right one in a right-to-left frame.
+  // right one in a right-to-left frame. An over-constrained axis keeps that start inset, which is
+  // `right` there and `left` in a left-to-right frame (CSS2.1 10.6.4, mapped by Writing Modes §7.1).
   let block: number;
-  if (hasL && hasR && !Number.isNaN(specH(el, cbW, cbH))) {
+  if (hasL && hasR && !Number.isNaN(el.w)) {
     const spare = cbW - left - right - el.w - (autoL ? 0 : ml) - (autoR ? 0 : mr);
-    block = autoL && autoR ? left + spare / 2 : autoL ? left + spare : left + ml;
+    if (autoL && autoR) block = left + spare / 2;
+    else if (autoL) block = left + spare;
+    else if (autoR) block = left + ml;
+    else block = rl ? cbW - right - el.w - mr : left + ml;
   } else if (hasL) block = left + ml;
   else if (hasR) block = cbW - right - el.w - mr;
   else block = rl ? cbW - staticBlock - el.w - mr : staticBlock + ml;
-  // The inline axis: its height and its top and bottom offsets. A right-to-left line runs from the
-  // bottom up, so a box that follows the text sits above it, mirrored by its own inline extent.
-  const mirrored = el.wasInline && rtlLine;
-  const startInline = mirrored ? cbH - el.staticFlow - el.h - mb : staticInline + mt;
+  // The inline axis: its height and its top and bottom offsets. A right-to-left inline direction
+  // runs from the bottom up, so the inline start is the bottom edge: a block-level box that takes
+  // the static position starts at the content edge past the start padding, a box that follows the
+  // text sits above it mirrored by its own inline extent. An over-constrained axis keeps the start
+  // inset, which is `top` for a left-to-right line and `bottom` for a right-to-left one
+  // (CSS2.1 10.3.7, §7.1).
+  const mirrored = rtlInline;
+  const startInline = mirrored
+    ? cbH - (el.wasInline ? el.staticFlow : startPad) - el.h - mb
+    : staticInline + mt;
   let inline: number;
-  if (hasT && hasB && !Number.isNaN(specW(el, cbW))) {
+  if (hasT && hasB && !Number.isNaN(el.h)) {
     const spare = cbH - top - bottom - el.h - (autoT ? 0 : mt) - (autoB ? 0 : mb);
-    inline = autoT && autoB ? top + spare / 2 : autoT ? top + spare : top + mt;
+    // Two auto margins take an equal share of what the box leaves, unless that is negative: then
+    // the inline-start margin stays zero and the inline-end one takes the deficit (CSS2.1 10.3.7),
+    // so the box keeps `top` on a line running down the page and starts `top` plus the deficit in
+    // from it on a line running up.
+    if (autoT && autoB) inline = spare >= 0 ? top + spare / 2 : mirrored ? top + spare : top;
+    else if (autoT) inline = top + spare;
+    else if (autoB) inline = top + mt;
+    else inline = mirrored ? cbH - bottom - el.h - mb : top + mt;
   } else if (hasT) inline = top + mt;
   else if (hasB) inline = cbH - bottom - el.h - mb;
   else inline = startInline;
@@ -625,10 +833,18 @@ function placeInFrame(el: Node, cbW: number, cbH: number, rl: boolean, rtlLine: 
 }
 
 /** Positions the out-of-flow boxes inside a subtree that has already been laid out. */
-export function placeNestedOutOfFlow(el: Node): void {
-  for (const c of boxKids(el)) {
-    if (display(c) === P.D_NONE) continue;
-    if (isOutOfFlow(c)) placeOutOfFlow(c);
-    else placeNestedOutOfFlow(c);
+export function placeNestedOutOfFlow(root: Node): void {
+  // Deep pages place their boxes walk by walk, not call by call: the children go on an explicit
+  // stack, in order.
+  const stack: Node[] = [root];
+  while (stack.length > 0) {
+    const el = stack.pop() as Node;
+    const kids = boxKids(el);
+    for (let i = kids.length - 1; i >= 0; i--) {
+      const c = kids[i];
+      if (display(c) === P.D_NONE) continue;
+      if (isOutOfFlow(c)) placeOutOfFlow(c);
+      else stack.push(c);
+    }
   }
 }

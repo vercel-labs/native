@@ -5,7 +5,7 @@ import { Element, Node, boxKids, hasLineFragment } from "../dom.ts";
 import { layoutBox } from "./box.ts";
 import { allChildren, aspectRatio, blockEndBorder, blockStartBorder, borderBottom, borderLeft, borderRight, borderTop, clampW, display, inlineStartBorder, isBfcRoot, isButtonBox, isFloat, isOutOfFlow, isReplaced, len, marginH, padH, padV, place, sizeUnit, specW, zeroIfNaN } from "./box-model.ts";
 import { clearBottom, FloatBox, FloatCtx, floatBottom, floatFitY, floatSides, Flow, floatSlot, lineFitY } from "./floats.ts";
-import { breakLines, floatLineTop, isBlankPieces, isCollapsibleRun, layoutInlinePieces, measurePieces, piecesClearFloat, placeAbsOfBlankRun, Piece, splitFlow } from "./inline.ts";
+import { breakLines, floatLineTop, isBlankPieces, isCollapsibleRun, isNoLineBoxRun, layoutInlinePieces, measurePieces, piecesClearFloat, placeAbsOfBlankRun, Piece, splitFlow } from "./inline.ts";
 import { anonymousTableWidth, isTableDisplay, isTableInternal, layoutAnonymousTable, tableShrinkWidth, tableUsedWidth } from "./table.ts";
 import { maxContentWidth, minContentWidth } from "./text.ts";
 import { floatShapePolygon } from "../clip.ts";
@@ -86,6 +86,46 @@ function clearClamp(n: Node): void {
 
 
 
+
+/** The static position of an inline-level out-of-flow box: where an empty inline box of the same
+ *  outer width would sit on the line at `y`. The line's range is the content edge narrowed by the
+ *  floats that reach it, and the box sits at the alignment point the container's resolved
+ *  text-align names in that range (left/right are physical; start/end follow direction; justify
+ *  lays out from the start). In a right-to-left line the inline start is the right edge, so the
+ *  box's left edge is the point less its width. */
+function absStaticX(el: Node, box: Node, ctx: FloatCtx, left: number, innerW: number, y: number): number {
+  const s = floatSlot(ctx, y, 1, left, innerW);
+  const x0 = s[0] > left ? s[0] - left : 0;
+  const x1 = s[1] < left + innerW ? s[1] - left : innerW;
+  const w = Math.max(0, Math.min(x1 - x0, absStaticWidth(box, innerW)));
+  const t = el.sv[P.P_TEXT_ALIGN];
+  const rtl = el.sv[P.P_DIRECTION] === P.DIR_RTL;
+  // start and end name the line's own sides: start is the left edge of a left-to-right line and
+  // the right edge of a right-to-left one, and end is the other way round. justify lays out from
+  // the start, as does the initial value.
+  const atEnd = t === P.T_END || t === (rtl ? P.T_LEFT : P.T_RIGHT);
+  // Where the zero-width empty box sits in the line's range, by the container's alignment.
+  let point: number;
+  if (t === P.T_CENTER) point = x0 + (x1 - x0) / 2;
+  else if (atEnd) point = rtl ? x0 : x1;
+  else point = rtl ? x1 : x0;
+  // A left-to-right line starts at the left edge, so the box begins there; a right-to-left one
+  // starts at the right edge, so its left edge is the point less the box's own width.
+  return rtl ? point - w : point;
+}
+
+/** The outer width an out-of-flow box's hypothetical inline box takes on the line, 0 when its
+ *  width is auto (the box is laid out later; the placement point is then the alignment point). */
+function absStaticWidth(box: Node, innerW: number): number {
+  const w = len(box, P.P_WIDTH, innerW);
+  if (Number.isNaN(w)) return 0;
+  // A border-box width already holds the padding and borders, so only the margins are added to
+  // it; a content-box one needs them too, and either way each counted exactly once.
+  // padH already carries the inline borders, so adding them again would count them twice.
+  const outer = box.sv[P.P_BOX_SIZING] === P.BS_BORDER ? w : w + padH(box, innerW);
+  return outer + marginH(box, innerW);
+}
+
 export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number, pt: number, flow?: Flow): number {
   // A fieldset's rendered legend sits in its top border, out of the flow its content runs in:
   // what it adds beyond that border pushes the content down.
@@ -139,6 +179,23 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
   // content, first in the item.
   const entries = splitFlow(allChildren(el).filter((c) => c !== legend && (c.pseudoKind !== P.PE_MARKER ||
     c.sv[P.P_LIST_STYLE_POSITION] !== P.LSP_OUTSIDE)), innerW, innerH);
+  // Whether each entry is the last in-flow content of the box: a line box, a float-run or an
+  // in-flow block child after it means the margin group at the block-end edge starts below it, so
+  // only the last one can carry a trim of that edge into its own children.
+  const lastInFlow: boolean[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    let last = true;
+    for (let j = i + 1; j < entries.length; j++) {
+      const e = entries[j];
+      if (e.abs !== null || (e.block !== null && isFloat(e.block))) continue;
+      // A run that draws no line box does not separate the child from the edge; a forced break
+      // or preserved white space makes a line, so it does.
+      if (e.block === null && isNoLineBoxRun(e.pieces)) continue;
+      last = false;
+      break;
+    }
+    lastInFlow.push(last);
+  }
   // Inline-level content between block-level siblings, floats included, forms one anonymous
   // block box. The floats in it are out of flow, so they don't start a new inline formatting
   // context: the runs on either side of one share its lines, laid out together. They go as high
@@ -192,8 +249,10 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       // auto offsets to fall back on. A pending margin above it is real space in the flow, so
       // the box would have gone below it; a margin at the top edge escapes the box instead.
       const a = entry.abs;
-      a.staticX = pl;
       a.staticY = pt + y + (leading ? 0 : pendP + pendN);
+      // An inline-level box's static position is where an empty inline box would go: beside the
+      // floats that reach the line, not at the box's own content edge (CSS 2.1 9.4.2, 10.3.7).
+      a.staticX = a.wasInline ? pl + absStaticX(el, a, ctx, f.x, innerW, by + a.staticY) : pl;
       a.staticValid = true;
       continue;
     }
@@ -225,8 +284,8 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       for (; j < entries.length; j++) {
         const e = entries[j];
         if (e.abs !== null) {
-          e.abs.staticX = pl;
           e.abs.staticY = pt + y + (leading ? 0 : pendP + pendN);
+          e.abs.staticX = e.abs.wasInline ? pl + absStaticX(el, e.abs, ctx, f.x, innerW, by + e.abs.staticY) : pl;
           e.abs.staticValid = true;
           continue;
         }
@@ -234,7 +293,8 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
           // A run of nothing but collapsible white space makes no line box; the boxes out of
           // flow in it still need their static position.
           if (isCollapsibleRun(e.pieces)) {
-            placeAbsOfBlankRun(e.pieces, pl, pt + y + (leading ? 0 : pendP + pendN));
+            const blankTop = pt + y + (leading ? 0 : pendP + pendN);
+            placeAbsOfBlankRun(e.pieces, pl, blankTop, (b) => absStaticX(el, b, ctx, f.x, innerW, by + blankTop));
             continue;
           }
           for (const p of e.pieces) pieces.push(p);
@@ -502,8 +562,10 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
     // own formatting context starts afresh.
     const cx = pl + zeroIfNaN(len(c, P.P_MARGIN_LEFT, innerW)) + inlineStartBorder(c) +
       zeroIfNaN(len(c, P.P_PADDING_LEFT, innerW));
+    const trimChildEnd = trimsEnd && openBottom && lastInFlow[i];
     const childFlow = startsBfc ? undefined
-      : new Flow(ctx, bx + cx, by + pt + top + blockStartBorder(c) + zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mgP, mgN, trimTop, false);
+      : new Flow(ctx, bx + cx, by + pt + top + blockStartBorder(c) + zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mgP, mgN, trimTop,
+        trimChildEnd);
     const boxesBefore = ctx.boxes.length;
     // A button's box is as wide as its content, even as a block-level box.
     const shrink = shrinksToFit(c);
@@ -622,7 +684,7 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       c.escTopN = 0;
       while (ctx.boxes.length > boxesBefore) ctx.boxes.pop();
       const again = new Flow(ctx, bx + cx, by + pt + top + blockStartBorder(c) +
-        zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mtP, mtN, trimTop, false);
+        zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mtP, mtN, trimTop, trimChildEnd);
       layoutBox(c, innerW, innerH, NaN, NaN, shrink, undefined, again);
     }
     top = top2;

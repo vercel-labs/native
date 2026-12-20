@@ -3,8 +3,51 @@
 
 import { AbstractRange, Range, Text, document, invalidatePaint, type Node } from "./dom.ts";
 
-/** One range a highlight covers. A text node stands for a range over all of its text. */
-export type HighlightRange = Range | AbstractRange;
+/** One range a highlight covers. A text node stands for a range over all of its text; a Range
+ *  is an AbstractRange, so one element type covers both. */
+export type HighlightRange = AbstractRange;
+
+/** One detached range for every iterator that finishes over an empty highlight. A live Range
+ *  would join the document's live-range list on every iteration and make later edits walk them. */
+let emptyRange: Range | null = null;
+function emptyRangeSentinel(): HighlightRange {
+  if (emptyRange === null) {
+    emptyRange = document.createRange();
+    emptyRange.detach();
+  }
+  return emptyRange;
+}
+
+/** One highlight for every registry iterator that finishes over an empty registry. */
+let emptyHighlight: Highlight | null = null;
+function emptyHighlightSentinel(): Highlight {
+  if (emptyHighlight === null) emptyHighlight = new Highlight();
+  return emptyHighlight;
+}
+
+/** The iterator a highlight hands out. It is an ordinary class with a `next()` record, which is
+ *  the iterator protocol's shape: a for-of over a Highlight then drives it as the spec does. */
+export class HighlightIterator {
+  private readonly ranges: HighlightRange[];
+  private at = 0;
+  constructor(ranges: HighlightRange[]) {
+    this.ranges = ranges;
+  }
+  next(): { value: HighlightRange; done: boolean } {
+    if (this.at < this.ranges.length) {
+      const value = this.ranges[this.at];
+      this.at++;
+      return { value, done: false };
+    }
+    // The value beside `done` is never read; a range that exists keeps the slot's type. The
+    // empty case reuses one detached range: creating a live one per iteration would keep every
+    // Range in the document's live-range list and slow every later text edit.
+    return { value: this.ranges.length > 0 ? this.ranges[0] : emptyRangeSentinel(), done: true };
+  }
+  [Symbol.iterator](): HighlightIterator {
+    return this;
+  }
+}
 
 /** A range covering a whole text node, as the API's add() takes one. */
 function asRange(range: Range | Text | AbstractRange): HighlightRange {
@@ -78,8 +121,8 @@ export class Highlight {
   }
 
   /** Iterates the ranges, so a highlight spreads and loops over as a set does. */
-  [Symbol.iterator](): Iterator<HighlightRange> {
-    return this.ranges[Symbol.iterator]();
+  [Symbol.iterator](): HighlightIterator {
+    return new HighlightIterator(this.ranges);
   }
 }
 
@@ -99,6 +142,29 @@ function isHighlightName(name: string): boolean {
     if (!ok) return false;
   }
   return true;
+}
+
+/** The iterator a registry hands out: an ordinary class with the protocol's `next()` record, so
+ *  a for-of over `CSS.highlights` lowers to calls the compiler supports. */
+export class HighlightRegistryIterator {
+  private readonly entries: [string, Highlight][];
+  private at = 0;
+  constructor(entries: [string, Highlight][]) {
+    this.entries = entries;
+  }
+  next(): { value: [string, Highlight]; done: boolean } {
+    if (this.at < this.entries.length) {
+      const value = this.entries[this.at];
+      this.at++;
+      return { value, done: false };
+    }
+    // The value beside `done` is never read; a highlight that exists keeps the slot's type.
+    const last = this.entries.length;
+    return { value: last > 0 ? this.entries[last - 1] : ["", emptyHighlightSentinel()], done: true };
+  }
+  [Symbol.iterator](): HighlightRegistryIterator {
+    return this;
+  }
 }
 
 /**
@@ -174,8 +240,8 @@ export class HighlightRegistry {
   }
 
   /** Iterates [name, highlight] pairs, as a map does. */
-  [Symbol.iterator](): Iterator<[string, Highlight]> {
-    return this.entries()[Symbol.iterator]();
+  [Symbol.iterator](): HighlightRegistryIterator {
+    return new HighlightRegistryIterator(this.entries());
   }
 
   /**
