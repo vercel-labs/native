@@ -86,6 +86,9 @@ function shot(name: string, gpu: boolean): { image: Image; log: string } {
   const png = join(dir, `${name}.png`);
   const r = spawnSync(exe, [], { encoding: "utf8", env: {
     ...process.env, NATIVE_COMPOSITOR_LIVE: "1", NATIVE_SNAPSHOT_COMPOSITED: png,
+    // Metal's API validation checks that every draw's buffers cover the shader's uniform
+    // struct, so a layout drift between metal.m and shaders.metal fails this suite.
+    MTL_DEBUG_LAYER: "1",
     NATIVE_GPU_RASTER: gpu ? "1" : "0", NATIVE_GPU_RASTER_STATS: gpu ? "1" : "0",
   } });
   if (r.status !== 0) {

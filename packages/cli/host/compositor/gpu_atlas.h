@@ -14,8 +14,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define GPU_ATLAS_MONO_PAGE_W 2048
-#define GPU_ATLAS_MONO_PAGE_H 2048
+/** A page starts small and later pages of a kind double, up to this: a page of a few dozen
+ *  glyphs should not cost four megabytes before it is half full. Every page keeps its own size,
+ *  and a glyph's UVs are computed against the page it sits on. */
+#define GPU_ATLAS_MONO_PAGE_W 1024
+#define GPU_ATLAS_MONO_PAGE_H 1024
+#define GPU_ATLAS_MONO_PAGE_MAX 2048
 #define GPU_ATLAS_MONO_MAX_PAGES 4
 #define GPU_ATLAS_COLOR_PAGE_W 1024
 #define GPU_ATLAS_COLOR_PAGE_H 1024
@@ -172,8 +176,17 @@ GpuAtlasHit gpu_atlas_glyph(GpuAtlas *atlas, const GpuGlyphKey *key,
 int gpu_atlas_take_upload(GpuAtlas *atlas, int kind, int page, GpuAtlasRect *rect,
                           const uint8_t **pixels, size_t *stride);
 
-/** A page's CPU pixels, for tests and for the host's upload. NULL for an unallocated page. */
+/** A page's CPU pixels, for tests and for the host's upload. NULL for an unallocated page, and
+ *  NULL once the page's last upload was taken: the pixels are re-made, zeroed, when the next
+ *  glyph packs into it. */
 uint8_t *gpu_atlas_page_pixels(GpuAtlas *atlas, int kind, int page);
+
+/** A page's pixel size: pages of one kind may differ, so a texture matches the page it holds. */
+void gpu_atlas_page_dims(const GpuAtlas *atlas, int kind, int page, int *w, int *h);
+
+/** The host finished uploading the page's taken rect: the CPU pixels are dropped, since the
+ *  page's texture is now the only copy anything samples. The next packed glyph re-makes them. */
+void gpu_atlas_uploaded(GpuAtlas *atlas, int kind, int page);
 
 /** Bytes a page pixel takes. */
 int gpu_atlas_pixel_size(int kind);
