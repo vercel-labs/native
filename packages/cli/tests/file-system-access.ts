@@ -255,6 +255,29 @@ function runWithSwap(program: string, env: Record<string, string>, marker: strin
   });
 }
 
+/** A run whose app keeps the event loop free: `work` runs on a timer for as long as the app is
+ *  alive, so a test can race the app instead of running it to completion first. */
+function runWhile(
+  program: string,
+  env: Record<string, string>,
+  steps: string,
+  work: () => void,
+  ms: number,
+): Promise<string[]> {
+  return new Promise((resolve) => {
+    const child = spawn(program, [], { env: { ...process.env, NATIVE_STEPS: steps, ...env } });
+    const timer = setInterval(work, 1);
+    const kill = setTimeout(() => child.kill("SIGKILL"), ms);
+    let out = "";
+    child.stdout.on("data", (d: any) => { out += String(d); });
+    child.on("close", () => {
+      clearInterval(timer);
+      clearTimeout(kill);
+      resolve(out.split("\n").slice(0, -1));
+    });
+  });
+}
+
 function run(steps: string, env: Record<string, string> = {}): string[] {
   const r = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_STEPS: steps, ...env } });
   if (r.status !== 0) throw new Error(`run failed\n${r.stderr}`);
@@ -377,21 +400,30 @@ if (linkMade) {
 }
 
 // A create is exclusive: a link planted at the name between the look and the make is never
-// followed, so the file it points at keeps its bytes.
+// followed, so the file it points at keeps its bytes. The app runs asynchronously here, because a
+// synchronous run blocks the event loop and the planter below would never fire between the app's
+// creates.
 if (linkMade) {
   const raced = join(fixtures, "create-race");
   mkdirSync(raced, { recursive: true });
   const target = join(fixtures, "create-race-victim.txt");
   writeFileSync(target, "victim bytes");
   const planted = join(raced, "race.txt");
-  const planter = setInterval(() => {
-    try { symlinkSync(target, planted); } catch {}
-    try { unlinkSync(planted); } catch {}
-  }, 1);
-  const createRun = body(run("click #create | wait 1500", { NATIVE_PICKER_FILES: raced }));
-  clearInterval(planter);
+  let plantedCount = 0;
+  const createRun = await runWhile(
+    exe,
+    { NATIVE_PICKER_FILES: raced },
+    "click #create | wait 1500",
+    () => {
+      try { symlinkSync(target, planted); } catch {}
+      try { unlinkSync(planted); } catch {}
+      plantedCount++;
+    },
+    20000,
+  );
   try { unlinkSync(planted); } catch {}
   for (const line of createRun) console.log(`     got ${line}`);
+  check("the race plants links while the app creates", plantedCount > 0, String(plantedCount));
   check("a create never truncates the file a raced link points at",
     readFileSync(target, "utf8") === "victim bytes", JSON.stringify(readFileSync(target, "utf8")));
   check("a create finishes while links are planted at its name",
