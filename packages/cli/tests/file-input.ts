@@ -7,6 +7,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { suggestedDownloadName } from "../runtime/download-name.ts";
+import { downloadMark, markDownloadedFile, marksDownloads } from "../runtime/download-mark.ts";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -266,6 +267,28 @@ same("a download attribute name wins over the header",
   suggestedDownloadName("attr.bin", "attachment; filename=server.bin", "http://x/url.bin"), "attr.bin");
 same("an RFC 5987 name is decoded",
   suggestedDownloadName("", "attachment; filename*=UTF-8''caf%C3%A9.txt", "http://x/url.bin"), "café.txt");
+// A saved file records the zone it came from where the platform has such a mark: the Internet
+// zone for every download, and the address itself only when it is an http(s) one.
+const httpsMark = downloadMark("https://example.com/report.pdf");
+check("a download mark names the Internet zone", httpsMark.indexOf("[ZoneTransfer]") === 0 && httpsMark.indexOf("ZoneId=3") >= 0, JSON.stringify(httpsMark));
+same("a download mark names the address it came from",
+  httpsMark.split("\n").filter((line) => line.startsWith("HostUrl=")), ["HostUrl=https://example.com/report.pdf"]);
+check("a data: download mark carries only the zone",
+  downloadMark("data:text/plain,bytes").indexOf("HostUrl=") < 0, JSON.stringify(downloadMark("data:text/plain,bytes")));
+check("a download mark leaves out an address too long to repeat",
+  downloadMark("https://example.com/" + "a".repeat(3000)).indexOf("HostUrl=") < 0);
+check("only Windows records a download's zone",
+  marksDownloads("win32") && !marksDownloads("darwin") && !marksDownloads("linux"));
+const marked = join(fixtures, "marked.txt");
+writeFileSync(marked, "bytes");
+await markDownloadedFile(marked, "https://example.com/marked.txt", "win32");
+same("a marked download carries the zone in its Zone.Identifier stream",
+  readFileSync(marked + ":Zone.Identifier", "utf8"), "[ZoneTransfer]\nZoneId=3\nHostUrl=https://example.com/marked.txt\n");
+const unmarked = join(fixtures, "unmarked.txt");
+writeFileSync(unmarked, "bytes");
+await markDownloadedFile(unmarked, "https://example.com/unmarked.txt", process.platform);
+check("this platform writes no zone stream beside the saved file", !existsSync(unmarked + ":Zone.Identifier"));
+
 mkdirSync(fixtures, { recursive: true });
 const alpha = join(fixtures, "alpha.txt");
 const beta = join(fixtures, "beta.png");

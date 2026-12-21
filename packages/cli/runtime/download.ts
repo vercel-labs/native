@@ -13,6 +13,7 @@ import { dirname, join } from "node:path";
 import { fetch as runtimeFetch } from "./fetch.ts";
 import { pickSave } from "./file-picker.ts";
 import { suggestedDownloadName } from "./download-name.ts";
+import { markDownloadedFile } from "./download-mark.ts";
 import type { HTMLAnchorElement } from "./dom.ts";
 
 /** An unguessable name beside the target for the bytes a download is still writing. */
@@ -53,6 +54,10 @@ async function saveUrl(href: string, wanted: string): Promise<void> {
     return;
   }
   const headers: any = (response as any).headers;
+  // The address the bytes really came from: a redirect that answered the request names it, and a
+  // saved file is marked with that address rather than the one the link held.
+  const answered = (response as any).url;
+  const source = typeof answered === "string" && answered !== "" ? answered : href;
   const disposition = headers !== null && headers !== undefined && typeof headers.get === "function"
     ? headers.get("content-disposition") : null;
   const suggested = suggestedDownloadName(wanted, disposition, href);
@@ -83,6 +88,9 @@ async function saveUrl(href: string, wanted: string): Promise<void> {
       await partial.handle.writeFile(new Uint8Array(await response.arrayBuffer()));
     }
     await partial.handle.close();
+    // The mark goes on the temporary file, so the rename that publishes the target carries it: no
+    // moment exists where the saved file is visible without it.
+    await markDownloadedFile(partial.path, source);
     await rename(partial.path, target);
   } catch {
     if (reader !== null) { try { await reader.cancel(); } catch {} }
