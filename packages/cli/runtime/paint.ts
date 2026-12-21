@@ -35,7 +35,7 @@ import { hasTransform, isBackFacing, pageMatrix, pageQuad, toLocalPoint } from "
 import { compositableBits } from "./animation.ts";
 import { LAYER_TRANSFORM, willChangeBits } from "./layers.ts";
 import { setPointHitsHook } from "./point-hook.ts";
-import { backdropReuses, damage, damageSerialsText, damageTouches, damageVerify, lastInkHitsDamage,noteScrollThumb, AUTO_OUTLINE_WIDTH, onDamagePath, outlineReach, paintBoundsOf, recordFullInk } from "./paint-damage.ts";
+import { backdropReuses, beginFullOwnRecord, beginOwnRecord, damage, damageSerialsText, damageTouches, damageVerify, endOwnRecord, lastInkHitsDamage,noteScrollThumb, noteOwnPlace, AUTO_OUTLINE_WIDTH, onDamagePath, outlineReach, ownPaintBox, paintBoundsOf, recordFullInk } from "./paint-damage.ts";
 import { setPaintBoundsHook } from "./invalidation.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { elementFilter, elementBackdropFilter } from "./filters.ts";
@@ -2999,6 +2999,13 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
 function paintBoxBody(el: Node, x: number, y: number, parentOpacity: number, skipBg: boolean,
   below: Node[] | null = null, mode: number = 0, wrapped: boolean = false, groupApplied: boolean = false): void {
   frameTimes.painted++;
+  // A presented walk reads every box it visits: its own place is what the walk a change makes up
+  // from compares against (see addFollowingSiblingDamage), and a box it culls keeps the place the
+  // presented list already holds for it.
+  if (el.nodeType === 1) {
+    const own = ownPaintBox(el);
+    if (own !== null) noteOwnPlace(el, own);
+  }
   // A damaged frame paints only what can reach a damaged rectangle: a subtree whose ink misses
   // them all has no pixels to change. Asked before the top-layer and backface tests: those cost a
   // set lookup and a matrix per box, and a culled box needs neither.
@@ -4067,6 +4074,8 @@ export function paintRootDamage(root: Node, rects: number[][]): boolean {
     paintRoot(root);
     return true;
   }
+  // The boxes this walk reads are the ones the presented picture now holds.
+  beginOwnRecord();
   // The list from here holds only the damaged regions, so a scroll of what it paints can't be
   // composited from it: noteScroll records that for the scroll containers it walks.
   paintState.partial = true;
@@ -4095,6 +4104,7 @@ export function paintRootDamage(root: Node, rects: number[][]): boolean {
   canvasEl = null;
   if (damageVerify.on) hostVerifyDamage(spec, viewport.w, viewport.h);
   hostPresentDamage(spec, widthOf(root), heightOf(root));
+  endOwnRecord();
   endSelectionPaint();
   return false;
 }
@@ -4195,6 +4205,9 @@ function recordFull(root: Node, present: boolean): void {
     endSelectionPaint();
     return;
   }
+  // A full paint reads every box: its own places are recorded from scratch, replacing the record
+  // the last presented list left, so a box that left the page is not held there (beginFullOwnRecord).
+  if (present) beginFullOwnRecord();
   // The canvas takes the root's (or body's) background as a whole: its colour and its images.
   canvasEl = canvasSource(root);
   if (canvasEl !== null) {
@@ -4217,6 +4230,7 @@ function recordFull(root: Node, present: boolean): void {
   if (replayAllOn && present && replayAllCount < 0) replayAllCount = hostPaintIndex();
   if (present) {
     hostPresent(widthOf(root), heightOf(root));
+    endOwnRecord();
     endFullPaint();
   }
   endSelectionPaint();
