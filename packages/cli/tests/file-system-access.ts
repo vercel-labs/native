@@ -29,7 +29,7 @@ button { position: absolute; left: 10px; width: 100px; height: 24px; }
 #special { top: 180px; } #mode { top: 214px; } #swap { top: 248px; }
 #order { top: 180px; left: 220px; } #fail { top: 214px; left: 220px; }
 #keep { top: 248px; left: 220px; }
-#create { top: 282px; }
+#create { top: 282px; } #dirswap { top: 282px; left: 220px; }
 #drop { position: absolute; left: 10px; top: 130px; width: 200px; height: 60px; background: #eeeeee; }
 </style></head><body>
 <button id="open">open</button>
@@ -44,6 +44,7 @@ button { position: absolute; left: 10px; width: 100px; height: 24px; }
 <button id="fail">fail</button>
 <button id="keep">keep</button>
 <button id="create">create</button>
+<button id="dirswap">dirswap</button>
 <div id="drop">drop here</div>
 <script src="app.ts"></script>
 </body></html>`;
@@ -196,6 +197,14 @@ document.getElementById("create")!.addEventListener("click", () => {
   }).catch((e: any) => fail("create err", e));
 });
 
+document.getElementById("dirswap")!.addEventListener("click", () => {
+  showDirectoryPicker().then((dir: any) => {
+    log("dirswap got");
+    return new Promise<void>((resolve) => setTimeout(resolve, 300)).then(() => dir.keys().next());
+  }).then((r: any) => log("dirswap listed " + r.value))
+    .catch((e: Error) => log("dirswap err " + e.message.split(":")[0]));
+});
+
 document.getElementById("drop")!.addEventListener("dragover", (event: any) => {
   event.preventDefault();
 });
@@ -230,9 +239,9 @@ const folder = join(fixtures, "folder");
 mkdirSync(folder, { recursive: true });
 writeFileSync(join(folder, "one.txt"), "one body");
 
-function runWithSwap(program: string, env: Record<string, string>, marker: string, swap: () => void, ms: number): Promise<{ lines: string[]; timedOut: boolean }> {
+function runWithSwap(program: string, env: Record<string, string>, marker: string, swap: () => void, ms: number, steps = "click #swap | wait 1200"): Promise<{ lines: string[]; timedOut: boolean }> {
   return new Promise((resolve) => {
-    const child = spawn(program, [], { env: { ...process.env, NATIVE_STEPS: "click #swap | wait 1200", ...env } });
+    const child = spawn(program, [], { env: { ...process.env, NATIVE_STEPS: steps, ...env } });
     let out = "", swapped = false, timedOut = false;
     const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, ms);
     child.stdout.on("data", (d: any) => {
@@ -387,6 +396,26 @@ if (linkMade) {
     readFileSync(target, "utf8") === "victim bytes", JSON.stringify(readFileSync(target, "utf8")));
   check("a create finishes while links are planted at its name",
     createRun.join("\n").indexOf("create done") >= 0, createRun.join("\n"));
+}
+
+// A folder replaced after the picker answered is refused, so a walk never lists what took its
+// place.
+{
+  const picked = join(fixtures, "dirswap-picked");
+  const other = join(fixtures, "dirswap-other");
+  mkdirSync(picked, { recursive: true });
+  mkdirSync(other, { recursive: true });
+  writeFileSync(join(picked, "mine.txt"), "mine");
+  writeFileSync(join(other, "theirs.txt"), "theirs");
+  const dirSwap = await runWithSwap(exe, { NATIVE_PICKER_FILES: picked }, "dirswap got", () => {
+    try { renameSync(picked, join(fixtures, "dirswap-moved")); } catch {}
+    try { mkdirSync(picked); } catch {}
+    writeFileSync(join(picked, "theirs.txt"), "theirs");
+  }, 5000, "click #dirswap | wait 1200");
+  for (const line of dirSwap.lines) console.log(`     got ${line}`);
+  const dirSwapText = dirSwap.lines.join("\n");
+  check("a folder replaced after the pick is refused",
+    dirSwapText.indexOf("dirswap err NotFoundError") >= 0, dirSwapText);
 }
 
 const orderOut = join(fixtures, "order.txt");

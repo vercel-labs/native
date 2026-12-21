@@ -8,7 +8,7 @@
 // the path it took before the API existed.
 
 import { lstat, mkdir, open, readdir, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
-import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, type Stats } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, type Stats } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { Blob, File, consumeUserActivation, hasTransientActivation } from "./dom.ts";
@@ -18,6 +18,13 @@ import { fileTypeNamed } from "./file-types.ts";
  *  A create through these flags either makes a new empty file or fails, so it never truncates. */
 const CREATE_EXCLUSIVE = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL |
   (fsConstants.O_NOFOLLOW ?? 0);
+
+/** Whether the platform has directory descriptors to open: Windows does not. */
+const POSIX = process.platform !== "win32";
+
+/** Directory descriptors and no-follow opens, as the platform defines them. */
+const DIRECTORY = POSIX ? (fsConstants.O_DIRECTORY ?? 0) : 0;
+const NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 
 /** The last segment of a path, "/" or "\\" separated: the file or folder's own name. */
 function baseNameOf(path: string): string {
@@ -228,9 +235,64 @@ export class FileSystemFileHandle extends FileSystemHandle {
 export class FileSystemDirectoryHandle extends FileSystemHandle {
   get [Symbol.toStringTag](): string { return "FileSystemDirectoryHandle"; }
 
+  /** The device and inode of the folder the handle was made for, or -1 for a handle whose path
+   *  named no folder when it was made. Every operation that reaches a child checks them again. */
+  private dev: number;
+  private ino: number;
+
+  constructor(kind: string, name: string, path: string) {
+    super(kind, name, path);
+    let dev = -1;
+    let ino = -1;
+    try {
+      const info = lstatSync(path);
+      if (info.isDirectory()) { dev = info.dev; ino = info.ino; }
+    } catch {
+      // A folder that is not there answers for itself when a child is asked for.
+    }
+    this.dev = dev;
+    this.ino = ino;
+  }
+
+  /** The folder the handle was made for, checked again: the same directory, reached without a
+   *  link at its own name. Node has no `openat`, so a child is still reached by path, and the
+   *  descriptor opened here is the proof that the folder a call is about to use is the one the
+   *  user chose. A folder swapped for another one, moved, or replaced by a link is refused
+   *  before a child of it is listed, read, made or removed. */
+  async checkUnchanged(what: string): Promise<void> {
+    const changed = (): Error => new Error("NotFoundError: Failed to execute '" + what +
+      "' on 'FileSystemDirectoryHandle': The folder changed after it was opened.");
+    let named: Stats;
+    try {
+      named = await lstat(this.path);
+    } catch (error) {
+      throw namedError(error, "NotFoundError", "Failed to execute '" + what +
+        "' on 'FileSystemDirectoryHandle': The folder could not be found.");
+    }
+    if (named.isSymbolicLink() || !named.isDirectory() || this.dev < 0 ||
+      named.dev !== this.dev || named.ino !== this.ino) {
+      throw changed();
+    }
+    if (!POSIX) return;
+    // O_NOFOLLOW refuses a link at the folder's own name, and the descriptor's own device and
+    // inode must be the ones the handle was made for: a name replaced in between fails here.
+    let fd = -1;
+    try {
+      fd = openSync(this.path, fsConstants.O_RDONLY | DIRECTORY | NOFOLLOW);
+      const opened = fstatSync(fd);
+      if (!opened.isDirectory() || opened.dev !== this.dev || opened.ino !== this.ino) throw changed();
+    } catch (error) {
+      if (error instanceof Error && error.message.indexOf("NotFoundError") >= 0) throw error;
+      throw changed();
+    } finally {
+      if (fd >= 0) { try { closeSync(fd); } catch {} }
+    }
+  }
+
   /** The file handle for a child entry, made when `create` asks for a missing one. */
   async getFileHandle(name: any, options?: any): Promise<FileSystemFileHandle> {
     const entry = entryName(name);
+    await this.checkUnchanged("getFileHandle");
     const path = join(this.path, entry);
     const create = options !== null && options !== undefined && options.create === true;
     for (let attempt = 0; ; attempt++) {
@@ -270,6 +332,7 @@ export class FileSystemDirectoryHandle extends FileSystemHandle {
   /** The folder handle for a child entry, made when `create` asks for a missing one. */
   async getDirectoryHandle(name: any, options?: any): Promise<FileSystemDirectoryHandle> {
     const entry = entryName(name);
+    await this.checkUnchanged("getDirectoryHandle");
     const path = join(this.path, entry);
     const create = options !== null && options !== undefined && options.create === true;
     try {
@@ -296,6 +359,7 @@ export class FileSystemDirectoryHandle extends FileSystemHandle {
   /** Removes a child entry; a folder with anything in it needs `recursive: true`. */
   async removeEntry(name: any, options?: any): Promise<void> {
     const entry = entryName(name);
+    await this.checkUnchanged("removeEntry");
     const path = join(this.path, entry);
     const recursive = options !== null && options !== undefined && options.recursive === true;
     let isDir = false;
@@ -372,15 +436,25 @@ class DirectoryIterator {
     return this;
   }
 
+  /** The member this walk is the iterator of, as a diagnostic names it. */
+  private member(): string {
+    return this.mode === 0 ? "keys" : this.mode === 1 ? "values" : "entries";
+  }
+
   async next(): Promise<any> {
     if (this.names === null) {
+      const what = this.member();
+      await this.dir.checkUnchanged(what);
+      let entries;
       try {
-        const entries = await readdir(this.dir.canonicalPath(), { withFileTypes: true });
-        // Links and special files (FIFOs, devices) are not entries a page may see.
-        this.names = entries.filter((e) => e.isFile() || e.isDirectory()).map((e) => e.name);
+        entries = await readdir(this.dir.canonicalPath(), { withFileTypes: true });
       } catch (error) {
         throw namedError(error, "NotFoundError", "Failed to read the folder's entries.");
       }
+      // A folder swapped while its entries were read is not one this walk may answer from.
+      await this.dir.checkUnchanged(what);
+      // Links and special files (FIFOs, devices) are not entries a page may see.
+      this.names = entries.filter((e) => e.isFile() || e.isDirectory()).map((e) => e.name);
       this.names.sort();
     }
     const list = this.names;
