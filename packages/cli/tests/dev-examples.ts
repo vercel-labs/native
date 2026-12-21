@@ -9,10 +9,11 @@
 
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
+import { exampleNames } from "../scripts/example-selection.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const CLI = join(ROOT, "compiler", "cli.ts");
@@ -31,11 +32,10 @@ if (libnodePack() === null) {
 }
 
 const wanted = process.argv.slice(2);
-const names = readdirSync(EXAMPLES, { withFileTypes: true })
-  .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
-  .map((entry) => entry.name)
-  .filter((name) => wanted.length === 0 || wanted.includes(name))
-  .sort();
+// The apps are the directories that hold a page: examples/ also carries shared kits beside them
+// (the Geist fonts, for one), which are no app and have no page to edit.
+const names = exampleNames(join(EXAMPLES, ".."))
+  .filter((name) => wanted.length === 0 || wanted.includes(name));
 if (names.length === 0) {
   console.error(`no such example: ${wanted.join(", ")}`);
   process.exit(2);

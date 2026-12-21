@@ -97,6 +97,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "vk-raster-host.ts",
   "vk-raster-seam.ts",
   "vk-present-live.ts",
+  "websocket-receiver.ts",
   "wpt-pin.ts",
   "wpt-select.ts",
 ]);
