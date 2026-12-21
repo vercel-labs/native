@@ -12,6 +12,8 @@
     "anim-custom-keyframes.ts": 144,
     "animate-computed-keys.ts": 178,
     "animate-current-time.ts": 194,
+    "animation-frame-values.ts": 150,
+    "document-timeline.ts": 140,
     "animation-name-case.ts": 126,
     "animation-ready.ts": 130,
     "animation.ts": 140,
