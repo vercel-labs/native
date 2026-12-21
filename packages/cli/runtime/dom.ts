@@ -59,7 +59,7 @@ import { pointHitsHook } from "./point-hook.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { cancelSmoothScrollHook, smoothScrollHook } from "./smooth-hook.ts";
 import { snapScrollPositionHook } from "./snap-hook.ts";
-import { Animation, KeyframeEffect, KeyframeRun, cancelTransitionOnDetach, elementAnimations, startScriptRun } from "./animation.ts";
+import { Animation, DocumentTimeline, KeyframeEffect, KeyframeRun, cancelTransitionOnDetach, documentTimeline, elementAnimations, startScriptRun } from "./animation.ts";
 export { KeyframeEffect };
 export type { ComputedEffectTiming, EffectTiming, KeyframeAnimationOptions } from "./animation.ts";
 import type { KeyframeAnimationOptions } from "./animation.ts";
@@ -112,7 +112,7 @@ export interface GetAnimationsOptions {
 }
 
 // The objects getAnimations() reports, re-exported so user code finds them with the DOM.
-export type { Animation } from "./animation.ts";
+export type { Animation, DocumentTimeline } from "./animation.ts";
 
 /**
  * Every event native dispatches, and the base of the specific kinds below. The constructor takes
@@ -2607,6 +2607,9 @@ export class Node extends EventTarget {
    */
   identClasses: string[] | null = null;
   identOther = false;
+  /** The inline block was written: its `style` attribute changed, which only a rule testing
+   *  `[style]` can see, so it is kept apart from the other attribute changes above. */
+  identStyle = false;
   /** A write on a box that isn't in the document: nothing in the page moves for it, but its own
    *  style has to be computed when a script reads it (see invalidateStyleOf and
    *  flushComputedStyle in cssom.ts). Cleared by every style pass that computes the node. */
@@ -16728,6 +16731,11 @@ export class Document extends Node {
   /** Every transition and animation running anywhere in the document. */
   getAnimations(): Animation[] {
     return elementAnimations(this.documentElement, true);
+  }
+
+  /** The timeline every animation in the document runs on, as Chrome's document.timeline is. */
+  get timeline(): DocumentTimeline {
+    return documentTimeline;
   }
 
   /** The element the page scrolls with: the root element, as in a standards-mode document. */
