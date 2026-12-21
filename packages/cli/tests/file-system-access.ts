@@ -29,6 +29,7 @@ button { position: absolute; left: 10px; width: 100px; height: 24px; }
 #special { top: 180px; } #mode { top: 214px; } #swap { top: 248px; }
 #order { top: 180px; left: 220px; } #fail { top: 214px; left: 220px; }
 #keep { top: 248px; left: 220px; }
+#create { top: 282px; }
 #drop { position: absolute; left: 10px; top: 130px; width: 200px; height: 60px; background: #eeeeee; }
 </style></head><body>
 <button id="open">open</button>
@@ -42,6 +43,7 @@ button { position: absolute; left: 10px; width: 100px; height: 24px; }
 <button id="order">order</button>
 <button id="fail">fail</button>
 <button id="keep">keep</button>
+<button id="create">create</button>
 <div id="drop">drop here</div>
 <script src="app.ts"></script>
 </body></html>`;
@@ -182,6 +184,16 @@ document.getElementById("dir")!.addEventListener("click", () => {
         .then(() => log("dir names " + nameError));
     });
   }).catch((e: any) => fail("dir top", e));
+});
+
+document.getElementById("create")!.addEventListener("click", () => {
+  showDirectoryPicker().then((dir: any) => {
+    // A link is planted at "race.txt" while these run: the file that appears there is never
+    // opened or cut short, only reported as a link.
+    const step = (i: number): any => i <= 0 ? Promise.resolve()
+      : dir.getFileHandle("race.txt", { create: true }).catch(() => undefined).then(() => step(i - 1));
+    return step(300).then(() => log("create done"));
+  }).catch((e: any) => fail("create err", e));
 });
 
 document.getElementById("drop")!.addEventListener("dragover", (event: any) => {
@@ -353,6 +365,28 @@ if (linkMade) {
     joined.indexOf("swap err NotReadableError") >= 0 && joined.indexOf("secret") < 0, joined);
   try { unlinkSync(path); } catch {}
   try { renameSync(moved, path); } catch {}
+}
+
+// A create is exclusive: a link planted at the name between the look and the make is never
+// followed, so the file it points at keeps its bytes.
+if (linkMade) {
+  const raced = join(fixtures, "create-race");
+  mkdirSync(raced, { recursive: true });
+  const target = join(fixtures, "create-race-victim.txt");
+  writeFileSync(target, "victim bytes");
+  const planted = join(raced, "race.txt");
+  const planter = setInterval(() => {
+    try { symlinkSync(target, planted); } catch {}
+    try { unlinkSync(planted); } catch {}
+  }, 1);
+  const createRun = body(run("click #create | wait 1500", { NATIVE_PICKER_FILES: raced }));
+  clearInterval(planter);
+  try { unlinkSync(planted); } catch {}
+  for (const line of createRun) console.log(`     got ${line}`);
+  check("a create never truncates the file a raced link points at",
+    readFileSync(target, "utf8") === "victim bytes", JSON.stringify(readFileSync(target, "utf8")));
+  check("a create finishes while links are planted at its name",
+    createRun.join("\n").indexOf("create done") >= 0, createRun.join("\n"));
 }
 
 const orderOut = join(fixtures, "order.txt");

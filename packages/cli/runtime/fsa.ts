@@ -14,6 +14,11 @@ import { dirname, join } from "node:path";
 import { Blob, File, consumeUserActivation, hasTransientActivation } from "./dom.ts";
 import { fileTypeNamed } from "./file-types.ts";
 
+/** Creation that never opens an entry that is already there: exclusive, and no link at the name.
+ *  A create through these flags either makes a new empty file or fails, so it never truncates. */
+const CREATE_EXCLUSIVE = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL |
+  (fsConstants.O_NOFOLLOW ?? 0);
+
 /** The last segment of a path, "/" or "\\" separated: the file or folder's own name. */
 function baseNameOf(path: string): string {
   let cut = -1;
@@ -228,23 +233,36 @@ export class FileSystemDirectoryHandle extends FileSystemHandle {
     const entry = entryName(name);
     const path = join(this.path, entry);
     const create = options !== null && options !== undefined && options.create === true;
-    try {
-      const info = await lstat(path);
-      if (info.isSymbolicLink()) throw new Error("NotFoundError: Failed to execute 'getFileHandle' on 'FileSystemDirectoryHandle': The entry is a link.");
-      if (info.isDirectory()) {
-        throw new Error("TypeMismatchError: Failed to execute 'getFileHandle' on 'FileSystemDirectoryHandle': The entry is a directory.");
-      }
-    } catch (error) {
-      if (error instanceof Error && error.message.indexOf("TypeMismatchError") >= 0) throw error;
-      const missing = error === null || error === undefined ? "" : String((error as any).code);
-      if (missing !== "ENOENT" || !create) {
-        throw namedError(error, "NotFoundError", "Failed to execute 'getFileHandle' on 'FileSystemDirectoryHandle': The file could not be found.");
-      }
+    for (let attempt = 0; ; attempt++) {
       try {
-        await writeFile(path, "");
-      } catch (makeError) {
-        throw namedError(makeError, "NotAllowedError", "Failed to execute 'getFileHandle' on 'FileSystemDirectoryHandle': The file could not be created.");
+        const info = await lstat(path);
+        if (info.isSymbolicLink()) throw new Error("NotFoundError: Failed to execute 'getFileHandle' on 'FileSystemDirectoryHandle': The entry is a link.");
+        if (info.isDirectory()) {
+          throw new Error("TypeMismatchError: Failed to execute 'getFileHandle' on 'FileSystemDirectoryHandle': The entry is a directory.");
+        }
+      } catch (error) {
+        if (error instanceof Error && error.message.indexOf("TypeMismatchError") >= 0) throw error;
+        const missing = error === null || error === undefined ? "" : String((error as any).code);
+        if (missing !== "ENOENT" || !create) {
+          throw namedError(error, "NotFoundError", "Failed to execute 'getFileHandle' on 'FileSystemDirectoryHandle': The file could not be found.");
+        }
+        // The file is made exclusively and without following a link at the name: an entry that
+        // appeared since the inspection fails the create instead of being opened and truncated,
+        // and the next round then answers for whatever is really there.
+        let made = false;
+        try {
+          const created = await open(path, CREATE_EXCLUSIVE, 0o600);
+          await created.close();
+          made = true;
+        } catch (makeError) {
+          const code = makeError === null || makeError === undefined ? "" : String((makeError as any).code);
+          if (code !== "EEXIST" || attempt >= 1) {
+            throw namedError(makeError, "NotAllowedError", "Failed to execute 'getFileHandle' on 'FileSystemDirectoryHandle': The file could not be created.");
+          }
+        }
+        if (!made) continue;
       }
+      break;
     }
     return new FileSystemFileHandle("file", entry, path);
   }
