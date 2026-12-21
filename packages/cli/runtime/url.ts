@@ -2,6 +2,7 @@
 // it does with a browser's. Everything a URL does is the host's; createObjectURL names a blob this
 // page holds, and revokeObjectURL forgets it.
 import { Blob } from "./dom.ts";
+import { FEATURE_DROP_FILES, FEATURE_FILE_INPUT } from "@native/features";
 import { URL as NodeURL, URLSearchParams as NodeURLSearchParams } from "node:url";
 
 /** The object URLs this page made and has not revoked, by their number. */
@@ -58,7 +59,7 @@ export class URL {
   static revokeObjectURL(url: string): void {
     if (!url.startsWith(OBJECT_URL_PREFIX)) return;
     const at = Number(url.slice(OBJECT_URL_PREFIX.length));
-    if (at > 0 && at < heldBlobs.length) heldBlobs[at] = null;
+    if ((FEATURE_FILE_INPUT || FEATURE_DROP_FILES ? at >= 0 : at > 0) && at < heldBlobs.length) heldBlobs[at] = null;
   }
 }
 
@@ -66,5 +67,5 @@ export class URL {
 export function objectUrlBlob(url: string): Blob | null {
   if (!url.startsWith(OBJECT_URL_PREFIX)) return null;
   const at = Number(url.slice(OBJECT_URL_PREFIX.length));
-  return at > 0 && at < heldBlobs.length ? heldBlobs[at] : null;
+  return (FEATURE_FILE_INPUT || FEATURE_DROP_FILES ? at >= 0 : at > 0) && at < heldBlobs.length ? heldBlobs[at] : null;
 }

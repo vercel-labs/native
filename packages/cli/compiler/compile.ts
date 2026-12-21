@@ -9,7 +9,7 @@
 // What's left for runtime: class and :hover/:active checks for conditional rules,
 // inheritance, layout, and paint.
 
-import { readFileSync, existsSync, writeFileSync, mkdirSync, openSync, closeSync, writeSync, lstatSync, chmodSync, rmSync, renameSync, constants as fsConstants } from "node:fs";
+import { readFileSync, readdirSync, existsSync, writeFileSync, mkdirSync, openSync, closeSync, writeSync, lstatSync, chmodSync, rmSync, renameSync, constants as fsConstants } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
@@ -19,7 +19,7 @@ import { TABLE_FIELDS } from "./fields.ts";
 import { documentMode, doctypeOf, pageCharset, parseHtml, findAll, textOf, type HElement, type HNode } from "./html.ts";
 import { genericFamily } from "../shared/css/types.ts";
 import { parseCss, compileDeclarations, scanFontFaces, scanFontFeatureValues, scanPaletteValues, fontPalettes, scanNamespaces, setSelectorNamespaces, GENERIC_FAMILIES, COMB_CHILD, ATTR_SEP, encodeCompound, compoundStates, type CssRule, type Selector, type Decl, type ChainLink, type Compound, type FontContext, type ContentContext, type FontFaceDecl, type FontPaletteDecl, type KeyframesContext, type PropertyRule, type CounterStyleContext, fontFileWeight } from "./css.ts";
-import { UA_CSS } from "./ua.ts";
+import { FILE_UA_CSS, UA_CSS } from "./ua.ts";
 import { isModuleText } from "./scripts.ts";
 import { LayerRegistry } from "./css/layers.ts";
 import * as P from "../shared/props.ts";
@@ -38,6 +38,7 @@ import { shadowRows } from "../shared/css/shadows.ts";
 import type { AppTables } from "../runtime/app/mount.ts";
 import { compileSvgImage } from "./svg-image.ts";
 import type { AssetBundle } from "./bundle.ts";
+import { NATIVE_BINARY, ROOT } from "./root.ts";
 
 /**
  * Every field of AppTables, with the name gen.ts exports it under. gen.ts and the dev data
@@ -440,10 +441,12 @@ export type WriteBytes = (fd: number, buffer: Uint8Array, offset: number, length
 /** Writes `bytes` to `fd` until every one of them is written. A write that makes no progress is a
  *  named error: a cache entry holding part of a payload would otherwise be published as if it
  *  were the whole image. */
-function writeAll(fd: number, bytes: Uint8Array, target: string, write: WriteBytes): void {
+function writeAll(fd: number, bytes: Uint8Array, target: string, write?: WriteBytes): void {
   let written = 0;
   while (written < bytes.length) {
-    const n = write(fd, bytes, written, bytes.length - written);
+    // The default writer is called directly: scriptc has no value form of a library function (
+    // the tests pass their own writer to exercise a short or stalled write).
+    const n = write === undefined ? writeSync(fd, bytes, written, bytes.length - written) : write(fd, bytes, written, bytes.length - written);
     if (!(n > 0)) {
       throw new Error(`native: wrote ${written} of ${bytes.length} bytes into ${target}; the build stopped rather than cache a partial payload`);
     }
@@ -456,7 +459,7 @@ function writeAll(fd: number, bytes: Uint8Array, target: string, write: WriteByt
  *  place, so whatever sits at the name — a file a previous run wrote, or a symlink planted there
  *  — is replaced, never followed: the file a build embeds is always the one decoded here. */
 export function writePrivateBytes(kind: string, url: string, ext: string, bytes: Uint8Array,
-  write: WriteBytes = writeSync): string {
+  write?: WriteBytes): string {
   const dir = privateTempDir(kind);
   const target = join(dir, createHash("sha1").update(url).digest("hex").slice(0, 20) + ext);
   const staged = join(dir, `.${process.pid}-${stagedPayloads++}${ext}`);
@@ -482,8 +485,57 @@ export function writePrivateBytes(kind: string, url: string, ext: string, bytes:
   return target;
 }
 
+/** The source extensions a file input's markup, script or style can live in. */
+const FILE_UI_SOURCE = /\.(?:m?[jt]sx?|cjs|html?)$/i;
+/** The words that mean a page can reach a file field or its button. A false positive costs only
+ *  the file UA rules; a false negative would leave a file field unstyled, so unreadable input
+ *  answers true. */
+const FILE_UI_TOKEN = /(?:\bfile\b|FileList|webkitdirectory|webkitRelativePath|showPicker|getAsFileSystemHandle|::file-selector-button|\bdownload\b)/;
+
+/**
+ * Whether the page, or a source beside it, can reach a file field: the file UA rules are parsed
+ * only then, so a build whose app has none carries no rule, selector or property for it. This is
+ * a lexical check, deliberately earlier and coarser than the build's feature scan, because the
+ * UA sheet is parsed before the page's scripts are lowered.
+ */
+function pageReachesFileInput(htmlPath: string, appDir: string): boolean {
+  const reads = (text: string): boolean => FILE_UI_TOKEN.test(text);
+  try {
+    if (reads(readFileSync(htmlPath, "utf8"))) return true;
+  } catch {
+    return true;
+  }
+  const walk = (dir: string, depth: number): boolean => {
+    if (depth > 8) return true;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return true;
+    }
+    for (const entry of entries) {
+      if (entry.name === "node_modules" || entry.name === ".git" || entry.name === ".native" || entry.name === "dist") continue;
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (walk(path, depth + 1)) return true;
+        continue;
+      }
+      if (!FILE_UI_SOURCE.test(entry.name)) continue;
+      try {
+        if (reads(readFileSync(path, "utf8"))) return true;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  };
+  return walk(appDir, 0);
+}
+
 export function compileApp(htmlPath: string, diags: Diagnostics, options: CompileOptions = {}): CompiledApp {
   const appDir = dirname(htmlPath);
+  // Whether the app can reach a file field, for the UA sheet below.
+  const fileUi = pageReachesFileInput(htmlPath, appDir);
   const resolveUrl = (href: string) => {
     const path = href.split(/[?#]/)[0];
     if (!path.startsWith("/") || !options.root) return join(appDir, path);
@@ -563,7 +615,15 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     return writePrivateBytes("htmlc-fonts", url, ext, bytes);
   };
 
-  // --- Images --------------------------------------------------------------
+  /** Writes a decoded data-URL payload into one of the shared temporary directories, owned by
+ *  the user alone. The options object also selects scriptc's fs-flags runtime build: scriptc
+ *  0.4.16 links scr_fs_bytes_write.o for a byte write but not scr_fs_flags.o, which that object
+ *  calls, so a plain two-argument write fails to link. */
+function writeTempBytes(target: string, bytes: Uint8Array): void {
+  writeFileSync(target, bytes, { mode: 0o600 });
+}
+
+// --- Images --------------------------------------------------------------
   // Like @font-face, a referenced file is resolved at build time, against the page (or the
   // site root when the URL starts with "/"); the runtime and host only ever see file paths.
   // Apps aren't bundled yet, so the path is the build-time location (see docs/supported.md).
@@ -922,7 +982,11 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
         continue;
       }
       if (options.testharness && /(^|\/)testharness\.js$/.test(src)) {
-        const shim = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "testharness.js"), "utf8");
+        const shim = readFileSync(NATIVE_BINARY
+          // The executable's import.meta.url is the file on the machine that compiled it; a
+          // checkout's executable finds the shim in the sources beside it (compiler/root.ts).
+          ? join(ROOT, "compiler", "testharness.js")
+          : join(dirname(fileURLToPath(import.meta.url)), "testharness.js"), "utf8");
         scripts.push({ path: null, text: shim, line: 1, col: 1, order: scriptOrder - 1, module: false });
         scriptText.push(shim);
         shimInjected = true;
@@ -1262,6 +1326,7 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     },
   };
   rules.push(...parseCss(UA_CSS, "<ua>", diags, "ua", undefined, undefined, null, props));
+  if (fileUi) rules.push(...parseCss(FILE_UA_CSS, "<ua>", diags, "ua", undefined, undefined, null, props));
   // Cascade layers span the document's author style sheets, and their order follows the order the
   // sheets are parsed in, which is the order they appear in the document.
   // @namespace prefixes are page-wide while the sheets parse; an undeclared prefix is an
@@ -1345,7 +1410,8 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
       : tag === P.PSEUDO_TAGS[P.PE_FIRST_LETTER] ? P.PE_FIRST_LETTER
       : tag === P.PSEUDO_TAGS[P.PE_SELECTION] ? P.PE_SELECTION
       : tag === P.PSEUDO_TAGS[P.PE_HIGHLIGHT] ? P.PE_HIGHLIGHT
-      : tag === P.PSEUDO_TAGS[P.PE_TARGET_TEXT] ? P.PE_TARGET_TEXT : P.PE_NONE;
+      : tag === P.PSEUDO_TAGS[P.PE_TARGET_TEXT] ? P.PE_TARGET_TEXT
+      : tag === P.PSEUDO_TAGS[P.PE_FILE_SELECTOR_BUTTON] ? P.PE_FILE_SELECTOR_BUTTON : P.PE_NONE;
 
   /**
    * Could a rule style this element's ::before, ::after or ::marker? The box is generated for
@@ -1490,7 +1556,7 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     hints.push(hintDecls);
     if (el.tag === "input" && (el.attrs.get("type") ?? "").toLowerCase() === "file") usesPickers = true;
     if (el.attrs.has("download")) usesPickers = true;
-    if (el.tag === "input" && !["text", "password", "search", "email", "url", "tel", "number", "checkbox", "radio", "range", "hidden", "button", "submit", "reset", "color", "date", "month", "week", "time", "datetime-local", ""].includes((el.attrs.get("type") ?? "").toLowerCase())) {
+    if (el.tag === "input" && !["text", "password", "search", "email", "url", "tel", "number", "checkbox", "radio", "range", "file", "hidden", "button", "submit", "reset", "color", "date", "month", "week", "time", "datetime-local", ""].includes((el.attrs.get("type") ?? "").toLowerCase())) {
       diags.warn(htmlFile, el.line, el.col, `<input type="${el.attrs.get("type")}"> isn't supported yet; it renders as a text field`);
     }
     sourceEls.push(el);
@@ -1527,6 +1593,12 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     // itself never lays out or paints; the field reads the style when it draws the text.
     const placeholder = (localTag === "input" || localTag === "textarea") && hasPseudoRule(el, P.PE_PLACEHOLDER);
     if (placeholder) addPseudo(idx, P.PE_PLACEHOLDER);
+    // A file field's ::file-selector-button is a style carrier the field paints its button with;
+    // it takes no room, so it is made like ::placeholder's. Only a file field has one: a rule
+    // naming the pseudo on any other kind of field styles nothing, as it does in Chrome.
+    const fileButton = usesPickers && localTag === "input" &&
+      (el.attrs.get("type") ?? "").toLowerCase() === "file" && hasPseudoRule(el, P.PE_FILE_SELECTOR_BUTTON);
+    if (fileButton) addPseudo(idx, P.PE_FILE_SELECTOR_BUTTON);
     // A dialog's ::backdrop is painted by the top layer, never in the flow; the UA sheet gives it
     // display: none so that it takes no room here.
     const backdrop = localTag === "dialog" && hasPseudoRule(el, P.PE_BACKDROP);
@@ -1806,7 +1878,10 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     const at = pseudo === P.PE_NONE ? i : node.parent;
     if (at < 0) return;
     const origin = nodes[at];
-    const src = sourceEls[at]!;
+    // Null for a node the build made up (a generated wrapper), which has no source position.
+    const src = sourceEls[at];
+    const srcLine = src?.line ?? 1;
+    const srcCol = src?.col ?? 1;
     const cands: Candidate[] = [];
     for (const rule of rules) {
       const parts = partsOf(rule.decls);
@@ -1854,7 +1929,7 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     const hintDecls = hints[at];
     if (pseudo === P.PE_NONE && hintDecls.length > 0) {
       const sel: Selector = { tag: null, id: null, root: false, classes: [], states: 0, nthStart: [], nthEnd: [], attrs: [], nots: [], has: [], chain: [], specificity: 0, pseudo: P.PE_NONE, pseudoName: "", text: "[attrs]" };
-      const hintRule: CssRule = { selectors: [], decls: hintDecls, order: -1, origin: "author", file: htmlFile, line: src.line, col: src.col, media: "", layer: -1, container: "", scope: "", starting: false };
+      const hintRule: CssRule = { selectors: [], decls: hintDecls, order: -1, origin: "author", file: htmlFile, line: srcLine, col: srcCol, media: "", layer: -1, container: "", scope: "", starting: false };
       cands.push({ sel, rule: hintRule, decls: hintDecls, important: false, rank: rankOf(hintRule, false, 0) });
     }
     // The slot an SVG element keeps for its presentation attributes: it sits where a hint does
@@ -1862,14 +1937,14 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     // own (the runtime fills them from the attributes the element carries at the time).
     if (pseudo === P.PE_NONE && hintSlots[at]) {
       const sel: Selector = { tag: null, id: null, root: false, classes: [], states: 0, nthStart: [], nthEnd: [], attrs: [], nots: [], has: [], chain: [], specificity: 0, pseudo: P.PE_NONE, pseudoName: "", text: "[attrs]" };
-      const slotRule: CssRule = { selectors: [], decls: [], order: -1, origin: "author", file: htmlFile, line: src.line, col: src.col, media: "", layer: -1, container: "", scope: "", starting: false };
+      const slotRule: CssRule = { selectors: [], decls: [], order: -1, origin: "author", file: htmlFile, line: srcLine, col: srcCol, media: "", layer: -1, container: "", scope: "", starting: false };
       cands.push({ sel, rule: slotRule, decls: [], important: false, rank: rankOf(slotRule, false, 0), hint: true });
     }
 
     // The style="" attribute is reported on here, then parsed again by the runtime, which owns
     // the inline declarations so that scripts can change them (see runtime/cssom.ts).
     if (pseudo === P.PE_NONE && node.style !== "") {
-      compileDeclarations(node.style, () => [src.line, src.col], htmlFile, diags, styleContext, contentContext);
+      compileDeclarations(node.style, () => [srcLine, srcCol], htmlFile, diags, styleContext, contentContext);
     }
     cands.sort((a, b) => a.rank - b.rank || a.rule.order - b.rule.order);
     if (cands.some((c) => c.rule.starting)) startingNodes[at] = true;

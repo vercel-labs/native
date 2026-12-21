@@ -78,6 +78,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "metallib-target.ts",
   "package-imports.ts",
   "package-linux.ts",
+  "picker-sources.ts",
   "png-decode.ts",
   "props.ts",
   "refresh-schedule.ts",
@@ -98,6 +99,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "vk-raster-host.ts",
   "vk-raster-seam.ts",
   "vk-present-live.ts",
+  "websocket-receiver.ts",
   "wpt-pin.ts",
   "wpt-select.ts",
 ]);

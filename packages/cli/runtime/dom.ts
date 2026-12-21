@@ -1,5 +1,6 @@
 import { svgDetach } from "./svg-detach.ts";
 import { autoLayerDetach } from "./auto-layer-detach.ts";
+import { ownDetach } from "./own-detach.ts";
 import { textRunDependence } from "./text-runs.ts";
 // The DOM subset native supports. Anything not declared here is a type error at build time,
 // which is how unsupported DOM APIs get reported.
@@ -40,6 +41,9 @@ import type { CSSStyleDeclaration } from "./cssom.ts";
 import { hostFileRead, hostSetTitle, hostVideoCanPlay, hostWindowFullscreen, hostWindowFullscreenState } from "./host.ts";
 import { queryEditCommandState, runEditCommand, supportsEditCommand } from "./editing.ts";
 import { followLinkHook } from "./link-hook.ts";
+import { dataTransferItemsFactory, downloadHandler, fileInputHooks } from "./feature-hooks.ts";
+import { FEATURE_DOWNLOAD, FEATURE_DROP_FILES, FEATURE_FILE_INPUT } from "@native/features";
+import type { FileList } from "./file-list.ts";
 import { runCommandHook } from "./command-hook.ts";
 import { ROW_GROUP, ROW_OPTION, closeSelectPopup, openSelectPopup, selectPopupSerial } from "./select-popup.ts";
 import type { SelectPopupRow } from "./select-popup.ts";
@@ -57,7 +61,7 @@ import { pointHitsHook } from "./point-hook.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { cancelSmoothScrollHook, smoothScrollHook } from "./smooth-hook.ts";
 import { snapScrollPositionHook } from "./snap-hook.ts";
-import { Animation, KeyframeEffect, KeyframeRun, cancelTransitionOnDetach, elementAnimations, startScriptRun } from "./animation.ts";
+import { Animation, DocumentTimeline, KeyframeEffect, KeyframeRun, cancelTransitionOnDetach, documentTimeline, elementAnimations, startScriptRun } from "./animation.ts";
 export { KeyframeEffect };
 export type { ComputedEffectTiming, EffectTiming, KeyframeAnimationOptions } from "./animation.ts";
 import type { KeyframeAnimationOptions } from "./animation.ts";
@@ -110,7 +114,7 @@ export interface GetAnimationsOptions {
 }
 
 // The objects getAnimations() reports, re-exported so user code finds them with the DOM.
-export type { Animation } from "./animation.ts";
+export type { Animation, DocumentTimeline } from "./animation.ts";
 
 /**
  * Every event native dispatches, and the base of the specific kinds below. The constructor takes
@@ -512,7 +516,8 @@ export class DataTransfer {
   private formats: string[] = [];
   private data: string[] = [];
   /** The files the payload carries: the ones a drag from outside the app dropped, or ones a
-   *  script put in as it made the payload. */
+   *  script put in as it made the payload. With the file features in, the drop handler puts a
+   *  FileList here (the installer's items list makes one on first use). */
   files: File[] = [];
 
   /**
@@ -526,8 +531,13 @@ export class DataTransfer {
     return out;
   }
 
-  /** The entries the payload holds: its files first, then its string formats. */
-  get items(): DataTransferItem[] {
+  /** The entries the payload holds: its files first, then its string formats. With file
+   *  payloads in, the installer's list is the one a drag can add files to. */
+  get items(): any {
+    if (FEATURE_DROP_FILES) {
+      const make = dataTransferItemsFactory();
+      if (make !== null) return make(this);
+    }
     const out: DataTransferItem[] = [];
     for (const f of this.files) out.push(new DataTransferItem("file", f.type, f));
     for (const t of this.formats) out.push(new DataTransferItem("string", t));
@@ -2610,6 +2620,9 @@ export class Node extends EventTarget {
    */
   identClasses: string[] | null = null;
   identOther = false;
+  /** The inline block was written: its `style` attribute changed, which only a rule testing
+   *  `[style]` can see, so it is kept apart from the other attribute changes above. */
+  identStyle = false;
   /** A write on a box that isn't in the document: nothing in the page moves for it, but its own
    *  style has to be computed when a script reads it (see invalidateStyleOf and
    *  flushComputedStyle in cssom.ts). Cleared by every style pass that computes the node. */
@@ -2994,7 +3007,8 @@ export class Node extends EventTarget {
       : tag === P.PSEUDO_TAGS[P.PE_HIGHLIGHT] ? P.PE_HIGHLIGHT
       : tag === P.PSEUDO_TAGS[P.PE_TARGET_TEXT] ? P.PE_TARGET_TEXT
       : tag === P.PSEUDO_TAGS[P.PE_SCROLL_MARKER] ? P.PE_SCROLL_MARKER
-      : tag === P.PSEUDO_TAGS[P.PE_SCROLL_MARKER_GROUP] ? P.PE_SCROLL_MARKER_GROUP : P.PE_NONE;
+      : tag === P.PSEUDO_TAGS[P.PE_SCROLL_MARKER_GROUP] ? P.PE_SCROLL_MARKER_GROUP
+      : FEATURE_FILE_INPUT && tag === P.PSEUDO_TAGS[P.PE_FILE_SELECTOR_BUTTON] ? P.PE_FILE_SELECTOR_BUTTON : P.PE_NONE;
     this.ownText = text;
     this.rules = rules;
     this.sensitiveStates = states;
@@ -3455,6 +3469,8 @@ export class Node extends EventTarget {
     if (wasConnected && CUSTOM_DEFS > 0) disconnectedSubtree(child);
     if (wasConnected && svgDetach.fn !== null) svgDetach.fn(child);
     if (wasConnected && autoLayerDetach.fn !== null) autoLayerDetach.fn(child);
+    // The painter's record of where each box painted goes with the boxes that leave the page.
+    if (wasConnected && ownDetach.fn !== null) ownDetach.fn(child);
     // A transition doesn't survive the element leaving the document: it is canceled there.
     if (wasConnected) cancelTransitionOnDetach(child);
     noteStructureChange(this);
@@ -3559,6 +3575,7 @@ export class Node extends EventTarget {
     if (wasConnected && CUSTOM_DEFS > 0) for (const c of removed) disconnectedSubtree(c);
     if (wasConnected && svgDetach.fn !== null) for (const c of removed) svgDetach.fn(c);
     if (wasConnected && autoLayerDetach.fn !== null) for (const c of removed) autoLayerDetach.fn(c);
+    if (wasConnected && ownDetach.fn !== null) for (const c of removed) ownDetach.fn(c);
     // One childList record carries both sides: replace all is a single mutation, as a browser
     // reports it (removedChildren and addedChildren together), so inserting the new nodes one by
     // one through appendChild would report one record per node instead.
@@ -4611,7 +4628,8 @@ const KNOWN_PSEUDO_TYPES = new Set([
   // Tree-abiding pseudo-elements have an interface of their own; ::first-line, ::first-letter
   // and ::selection don't, and pseudo() answers null for them.
   "::before", "::after", "::marker", "::placeholder", "::backdrop", "::scroll-marker",
-  "::scroll-marker-group", "::view-transition", "::details-content", "::file-selector-button",
+  "::scroll-marker-group", "::view-transition", "::details-content",
+  ...(FEATURE_FILE_INPUT ? ["::file-selector-button"] : []),
   "::cue", "::column",
 ]);
 
@@ -6140,6 +6158,10 @@ export class Element extends Node {
     if (t === "::after") return this.afterPseudo;
     if (t === "::marker") return this.markerPseudo;
     if (t === "::placeholder") return this.placeholderPseudo;
+    if (FEATURE_FILE_INPUT && t === "::file-selector-button") {
+      const hooks = fileInputHooks();
+      return hooks === null ? null : hooks.pseudoBox(this);
+    }
     if (t === "::backdrop") return this.backdropPseudo;
     if (t === "::first-line") return this.firstLinePseudo;
     if (t === "::first-letter") return this.firstLetterPseudo;
@@ -6175,10 +6197,24 @@ export class Element extends Node {
     if (kind === P.PE_SELECTION) return this.selectionPseudo;
     if (kind === P.PE_TARGET_TEXT) return this.targetTextPseudo;
     if (kind === P.PE_BACKDROP) return this.backdropPseudo;
+    if (FEATURE_FILE_INPUT && kind === P.PE_FILE_SELECTOR_BUTTON) {
+      const hooks = fileInputHooks();
+      return hooks === null ? null : hooks.pseudoBox(this);
+    }
     return null;
   }
 
   setPseudoRules(kind: number, rules: readonly number[]): void {
+    if (FEATURE_FILE_INPUT && kind === P.PE_FILE_SELECTOR_BUTTON) {
+      if (rules.length === 0) {
+        const hooks = fileInputHooks();
+        const box = hooks === null ? null : hooks.pseudoBox(this);
+        if (box !== null) box.rules = rules;
+        return;
+      }
+      this.setCarrierRules(kind, rules);
+      return;
+    }
     if (kind === P.PE_PLACEHOLDER) {
       // ::placeholder exists on a form field only: a tailwind-style `::placeholder { color }`
       // rule matches every element's placeholder, but only an <input> or <textarea> has one.
@@ -6222,6 +6258,10 @@ export class Element extends Node {
         : kind === P.PE_TARGET_TEXT ? this.targetTextPseudo
         : kind === P.PE_BACKDROP ? this.backdropPseudo
         : null;
+    if (FEATURE_FILE_INPUT && kind === P.PE_FILE_SELECTOR_BUTTON) {
+      const hooks = fileInputHooks();
+      box = hooks === null ? null : hooks.pseudoBox(this);
+    }
     if (box === null) {
       box = newElementFor(P.PSEUDO_TAGS[kind], "", "", rules, 0, false);
       box.parentNode = this;
@@ -6230,6 +6270,10 @@ export class Element extends Node {
       else if (kind === P.PE_FIRST_LETTER) this.firstLetterPseudo = box;
       else if (kind === P.PE_SELECTION) this.selectionPseudo = box;
       else if (kind === P.PE_TARGET_TEXT) this.targetTextPseudo = box;
+      else if (FEATURE_FILE_INPUT && kind === P.PE_FILE_SELECTOR_BUTTON) {
+        const hooks = fileInputHooks();
+        if (hooks !== null) hooks.setPseudoBox(this, box);
+      }
       else this.backdropPseudo = box;
       return;
     }
@@ -6255,6 +6299,10 @@ export class Element extends Node {
     if (kind === P.PE_MARKER) return this.markerPseudo !== null;
     if (kind === P.PE_PLACEHOLDER) return this.placeholderPseudo !== null;
     if (kind === P.PE_BACKDROP) return this.backdropPseudo !== null;
+    if (FEATURE_FILE_INPUT && kind === P.PE_FILE_SELECTOR_BUTTON) {
+      const hooks = fileInputHooks();
+      return hooks !== null && hooks.pseudoBox(this) !== null;
+    }
     return false;
   }
 
@@ -6270,6 +6318,12 @@ export class Element extends Node {
     if (kind === P.PE_PLACEHOLDER) {
       if (this.placeholderPseudo === null && (this.localName === "input" || this.localName === "textarea")) this.addPseudoChild(kind, []);
       return this.placeholderPseudo;
+    }
+    if (FEATURE_FILE_INPUT && kind === P.PE_FILE_SELECTOR_BUTTON) {
+      const hooks = fileInputHooks();
+      const box = hooks === null ? null : hooks.pseudoBox(this);
+      if (box === null && this.localName === "input") this.addPseudoChild(kind, []);
+      return box;
     }
     const existing = kind === P.PE_BEFORE ? this.beforePseudo : kind === P.PE_AFTER ? this.afterPseudo : null;
     if (existing === null) {
@@ -6288,6 +6342,12 @@ export class Element extends Node {
       // The field reads the placeholder box's style when it draws its text; the box itself is
       // display: none, so it takes no room and paints nothing.
       this.placeholderPseudo = p;
+      this.kids.push(p);
+    } else if (FEATURE_FILE_INPUT && kind === P.PE_FILE_SELECTOR_BUTTON) {
+      // A file field paints its own button in the style this box carries, so the box itself
+      // takes no room.
+      const hooks = fileInputHooks();
+      if (hooks !== null) hooks.setPseudoBox(this, p);
       this.kids.push(p);
     } else if (kind === P.PE_MARKER) {
       this.markerPseudo = p;
@@ -7321,7 +7381,6 @@ export class File extends Blob {
   get [Symbol.toStringTag](): string { return "File"; }
   readonly name: string;
   readonly lastModified: number;
-
   constructor(parts: any[], name: string, options?: { type?: string; lastModified?: number }) {
     // Passing undefined for an optional property is not the same as leaving it out under
     // exactOptionalPropertyTypes, so the options object is made only when there is a type.
@@ -7340,8 +7399,6 @@ export class File extends Blob {
     return file;
   }
 }
-
-export type FileList = readonly File[];
 
 /**
  * What a form entry carries: a control's text, or a file a file field holds.
@@ -7488,10 +7545,10 @@ function collectFormEntries(form: HTMLFormElement, data: FormData): void {
 }
 
 /** A boolean attribute as a property: presence is true, and setting it reflects. */
-function attributeFlag(el: Element, name: string): boolean {
+export function attributeFlag(el: Element, name: string): boolean {
   return el.getAttribute(name) !== null;
 }
-function setAttributeFlag(el: Element, name: string, on: boolean): void {
+export function setAttributeFlag(el: Element, name: string, on: boolean): void {
   if (on) el.setAttribute(name, "");
   else el.removeAttribute(name);
 }
@@ -8330,7 +8387,13 @@ export class HTMLFormElement extends HTMLElement {
     const controls = this.elements;
     for (const c of controls) {
       if (c instanceof HTMLInputElement) {
-        c.value = c.defaultValue;
+        // A file field resets to no files: its value is never the value attribute.
+        if (FEATURE_FILE_INPUT && c.type.toLowerCase() === "file") {
+          const hooks = fileInputHooks();
+          if (hooks !== null) hooks.clear(c);
+        } else {
+          c.value = c.defaultValue;
+        }
         c.checked = c.defaultChecked;
       } else if (c instanceof HTMLTextAreaElement) {
         c.value = c.defaultValue;
@@ -8582,6 +8645,17 @@ export function runClickDefault(target: Node, user: boolean = false): void {
   let link: Node | null = target;
   while (link !== null && !(link instanceof HTMLAnchorElement)) link = link.parentNode;
   if (link !== null && link.hasAttribute("href")) {
+    // A link with a download attribute saves its target instead of navigating: the Save dialog
+    // opens with the name the attribute gives (or the server's, or the URL's own). The handler is
+    // installed only when the page can use it (runtime/install-file-input.ts); a build without
+    // it has no handler and follows the link, while a download-only app still saves.
+    if (FEATURE_DOWNLOAD) {
+      const download = downloadHandler();
+      if (download !== null && link.hasAttribute("download")) {
+        download(link);
+        return;
+      }
+    }
     followLinkHook(link.getAttribute("href") ?? "", link.getAttribute("target"), link.getAttribute("rel"));
     return;
   }
@@ -8655,6 +8729,13 @@ export function runClickDefault(target: Node, user: boolean = false): void {
       const kind = controlKind(box.type);
       if (kind === CONTROL_CHECKBOX || kind === CONTROL_RADIO) return;
       if (kind === CONTROL_RANGE) return;
+      // A file field opens the system's picker. A click the pointer made carries the gesture
+      // that lets it, and a script's click opens it only while one is active, as in a browser.
+      if (FEATURE_FILE_INPUT && kind === CONTROL_FILE) {
+        const hooks = fileInputHooks();
+        if (hooks !== null && !inDisabledFormControl(box) && (user || hasTransientActivation())) hooks.open(box);
+        return;
+      }
       break;
     }
     if (box instanceof HTMLButtonElement) break;
@@ -8799,6 +8880,8 @@ export const CONTROL_CHECKBOX = 1;
 export const CONTROL_RADIO = 2;
 export const CONTROL_RANGE = 3;
 export const CONTROL_COLOR = 4;
+/** A file field: the choose-files button and the name of what it holds. */
+export const CONTROL_FILE = 5;
 
 /** Which control an <input> of this type is, or CONTROL_NONE when native paints no box for it. */
 export function controlKind(type: string): number {
@@ -8807,6 +8890,7 @@ export function controlKind(type: string): number {
   if (t === "radio") return CONTROL_RADIO;
   if (t === "range") return CONTROL_RANGE;
   if (t === "color") return CONTROL_COLOR;
+  if (FEATURE_FILE_INPUT && t === "file") return CONTROL_FILE;
   return CONTROL_NONE;
 }
 
@@ -9145,7 +9229,7 @@ export function refreshFormState(el: Element, need: number): void {
  * asks about a form state, since one control's change shows up in its own rules, its siblings'
  * and its form's alike; otherwise only the text the field draws changes.
  */
-function noteControlChange(el: Element): void {
+export function noteControlChange(el: Element): void {
   // Rules on form states can restyle the field (and, through a sibling selector, its neighbours):
   // the subtree restyle asks the page whether that is safe and falls back to a page pass when not.
   if ((stateUsage.mask & P.S_FORM_STATES) !== 0) invalidateStyleOf(el);
@@ -13842,7 +13926,8 @@ export class HTMLInputElement extends HTMLElement {
   private disabledFlag = false;
   /** The message setCustomValidity() was given, which a failed check reports. */
   private customMessage = "";
-  /** The files a file input holds. There is no file picker, so only a script puts files here. */
+  /** The files the field holds, for a build that left the file features out: only a script puts
+   *  files here. With them in, the list is the installer's (runtime/file-input.ts). */
   private fileList: File[] = [];
   /** The value ranges a script made over this control's value. */
   readonly valueRanges: OpaqueRange[] = [];
@@ -13882,12 +13967,29 @@ export class HTMLInputElement extends HTMLElement {
     if ((t === "checkbox" || t === "radio") && this.val === "" && this.getAttribute("value") === null) return "on";
     // A colour field always holds a colour: with no value it shows black, as Chrome does.
     if (t === "color" && this.val === "") return "#000000";
+    // A file field's value is the fake path HTML gives it (runtime/file-input.ts makes it).
+    if (FEATURE_FILE_INPUT && t === "file") {
+      const hooks = fileInputHooks();
+      return hooks === null ? "" : hooks.value(this);
+    }
     return this.val;
   }
   set value(v: any) {
     // A script may hand the field anything: the IDL attribute converts with ToString, with null
     // as the one exception ({ [LegacyNullToEmptyString] }), so undefined reads as "undefined".
     const given = v === null ? "" : typeof v === "string" ? v : String(v);
+    // A file field's value may only be set to the empty string, which empties its selection; a
+    // path is never written to it from script, as the HTML spec says.
+    if (FEATURE_FILE_INPUT && this.type.toLowerCase() === "file") {
+      if (given === "") {
+        const hooks = fileInputHooks();
+        if (hooks !== null) hooks.clear(this);
+      } else {
+        const hooks = fileInputHooks();
+        if (hooks !== null) hooks.throwValueError();
+      }
+      return;
+    }
     // A date or time field holds a canonical value, or nothing when the text names none.
     const kind = dateKindOf(this.type);
     if (kind !== null) {
@@ -14181,12 +14283,24 @@ export class HTMLInputElement extends HTMLElement {
   set accept(v: string) {
     this.setAttribute("accept", v);
   }
-  /** The files the field holds, which only a file field has: nothing opens a picker here, so
-   *  this stays empty unless a script sets it. */
-  get files(): readonly File[] | null {
-    return this.type.toLowerCase() === "file" ? this.fileList : null;
+  /** The files the field holds. Only a file field has any: another kind of field answers null,
+   *  and a script setting files there changes nothing. The file field's list is the installer's
+   *  (runtime/file-input.ts); without one, the field keeps the list a script handed it. */
+  get files(): FileList | null {
+    if (FEATURE_FILE_INPUT && this.type.toLowerCase() === "file") {
+      const hooks = fileInputHooks();
+      if (hooks !== null) return hooks.files(this) as any;
+    }
+    return (this.type.toLowerCase() === "file" ? this.fileList : null) as any;
   }
-  set files(list: readonly File[]) {
+  set files(list: any) {
+    if (FEATURE_FILE_INPUT && this.type.toLowerCase() === "file") {
+      const hooks = fileInputHooks();
+      if (hooks !== null) {
+        hooks.setFiles(this, list);
+        return;
+      }
+    }
     this.fileList = list.slice();
   }
   /** The datalist the list attribute names, or null when it names none. */
@@ -14353,11 +14467,28 @@ export class HTMLInputElement extends HTMLElement {
   setAttribute(name: string, value: string | number | boolean): void {
     if (name === "value") {
       // The attribute is the default value; the field's value starts out as it does on the web.
+      // A file field takes no value from it at all: its value is the files it holds.
       super.setAttribute(name, value);
-      this.value = typeof value === "string" ? value : String(value);
+      if (!FEATURE_FILE_INPUT || this.type.toLowerCase() !== "file") this.value = typeof value === "string" ? value : String(value);
     } else if (name === "type") {
+      const wasFile = FEATURE_FILE_INPUT && this.type.toLowerCase() === "file";
       const nextKind = dateKindOf(String(value));
       super.setAttribute(name, value);
+      // A file field's value is the fake path HTML gives it, never a value a script wrote: coming
+      // into the file state drops any selection and starts empty, and leaving it starts from the
+      // default value again, as Chrome does (a value attribute applies once the field isn't a
+      // file field any more).
+      if (FEATURE_FILE_INPUT) {
+        if (String(value).trim().toLowerCase() === "file") {
+          const hooks = fileInputHooks();
+          if (hooks !== null) hooks.typeChanged(this, false);
+          this.val = "";
+        } else if (wasFile) {
+          const hooks = fileInputHooks();
+          if (hooks !== null) hooks.typeChanged(this, true);
+          this.val = this.defaultValue;
+        }
+      }
       // A field whose type changes takes the new type's value sanitisation: a colour field keeps a
       // colour of what it held, and shows black when it held none; a date field keeps the value
       // only when it is one the new type accepts.
@@ -14433,6 +14564,10 @@ export class HTMLInputElement extends HTMLElement {
         let any = false;
         for (const r of group) if (r.checked) any = true;
         state.valueMissing = !any;
+      } else if (FEATURE_FILE_INPUT && type === "file") {
+        // A required file field is satisfied by any chosen file, and only by one.
+        const hooks = fileInputHooks();
+        state.valueMissing = hooks === null || hooks.missing(this);
       } else if (type !== "range") {
         state.valueMissing = this.val === "";
       }
@@ -16531,6 +16666,11 @@ export class Document extends Node {
     return elementAnimations(this.documentElement, true);
   }
 
+  /** The timeline every animation in the document runs on, as Chrome's document.timeline is. */
+  get timeline(): DocumentTimeline {
+    return documentTimeline;
+  }
+
   /** The element the page scrolls with: the root element, as in a standards-mode document. */
   get scrollingElement(): HTMLElement {
     return this.documentElement;
@@ -18366,3 +18506,4 @@ function xmlMarkup(node: Node): string {
 
 // Filled in by mount() from the compiled node tables before user code runs.
 export const document: Document = new HTMLDocument();
+
