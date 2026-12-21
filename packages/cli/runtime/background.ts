@@ -16,7 +16,7 @@ import { fontMetrics, textWidth } from "./layout/text.ts";
 import { innerRadii, rounded } from "./radius.ts";
 import type { Radii } from "./radius.ts";
 import { hasTransform } from "./transform.ts";
-import { evalExpr } from "../shared/css/length-exprs.ts";
+import { computedExprText, evalExpr, sortedExprText } from "../shared/css/length-exprs.ts";
 import { rootFontSize } from "./root-size.ts";
 import { axisText } from "../shared/css/position.ts";
 import { gradientCss } from "../shared/css/gradients.ts";
@@ -150,14 +150,15 @@ export function resetRuntimeRows(): void {
   bg.extraGradientKeys.clear();
 }
 
-/** One axis of a background-position row list as CSS text, one entry per layer. */
-export function backgroundAxisText(id: number, vertical: boolean): string {
+/** One axis of a background-position row list as CSS text, one entry per layer: a specified one
+ *  keeps the unit it was written in (`1em`), and with `el` a computed one resolves it to px. */
+export function backgroundAxisText(id: number, vertical: boolean, el: Node | null = null): string {
   const row = id >= RUNTIME_BASE ? extraOf(P.BG_POSITION).get(id) : (id >= 0 && id < bg.positions.length ? bg.positions[id] : undefined);
   if (row === undefined || row.length < 6) return "";
   const parts: string[] = [];
   for (let i = 0; i + 5 < row.length; i += 6) {
-    parts.push(vertical ? axisText(row[i + 3], row[i + 4], row[i + 5], "top", "bottom")
-      : axisText(row[i], row[i + 1], row[i + 2], "left", "right"));
+    parts.push(vertical ? positionAxisText(row[i + 3], row[i + 4], row[i + 5], "top", "bottom", el)
+      : positionAxisText(row[i], row[i + 1], row[i + 2], "left", "right", el));
   }
   return parts.join(", ");
 }
@@ -545,8 +546,65 @@ const REPEAT_TEXT = ["repeat", "no-repeat", "space", "round"];
 const ATTACHMENT_TEXT = ["scroll", "fixed", "local"];
 const BOX_TEXT = ["border-box", "padding-box", "content-box"];
 
-/** One layer of a background longhand as CSS reads it back, or null when it can't be rebuilt. */
-function layerText(kind: number, row: readonly number[], layer: number): string | null {
+/**
+ * The px a computed background-size length resolves to on `el`, or NaN for a unit that keeps its
+ * own text (a percentage, a container unit, an expression). getComputedStyle reports a relative
+ * length as the pixels it resolves to: `1em 2em` reads back as `16px 32px` at the default size.
+ */
+function computedSizePx(el: Node, v: number, u: number): number {
+  if (u === P.U_PX) return v;
+  if (u === P.U_EM) return v * el.sv[P.P_FONT_SIZE];
+  if (u === P.U_REM) return v * rootFontSize();
+  if (u === P.U_VW || u === P.U_VH || u === P.U_LH || u === P.U_EX || u === P.U_CH ||
+    (u >= P.U_CQW && u <= P.U_CQMAX)) {
+    return pxOf(el, v, u, 0, el.sv[P.P_FONT_SIZE], containerBasis(el, false), containerBasis(el, true));
+  }
+  return NaN;
+}
+
+/**
+ * A calc() length's computed text on `el`: its lengths resolved to px (container units against
+ * the element's query container), a percentage kept. `nonNegative` clamps a length that resolves
+ * below zero to 0, as a property that takes no negative lengths (background-size) computes it.
+ */
+function computedCalcText(el: Node, v: number, nonNegative: boolean): string {
+  const text = computedExprText(v, viewport.w, viewport.h, el.sv[P.P_FONT_SIZE],
+    containerBasis(el, false), containerBasis(el, true), rootFontSize(), el.sv[P.P_LINE_HEIGHT]);
+  if (nonNegative && text.endsWith("px") && !text.startsWith("calc(") && Number(text.slice(0, -2)) < 0) return "0px";
+  return text;
+}
+
+/**
+ * One axis of a position layer as CSS writes it. A percentage or px offset reads through
+ * axisText (`center`, `left`, `right 10px`); another unit keeps its own (`1em`, `right 2rem`),
+ * and a computed one resolves to px against the element first.
+ */
+function positionAxisText(v: number, u: number, edge: number, start: string, end: string, el: Node | null): string {
+  if (u === P.U_PCT || u === P.U_PX) return axisText(v, u, edge, start, end);
+  if (el !== null) {
+    if (u === P.U_EXPR) {
+      const text = computedCalcText(el, v, false);
+      return edge === 1 ? end + " " + text : text;
+    }
+    const px = computedSizePx(el, v, u);
+    if (!Number.isNaN(px)) return axisText(Math.round(px * 1000) / 1000, P.U_PX, edge, start, end);
+  }
+  const text = u === P.U_EXPR ? sortedExprText(v) : sharedLengthText(v, u);
+  return edge === 1 ? end + " " + text : text;
+}
+
+/** An offset from the start edge with that edge's keyword in front (`left 1em`); a value that is
+ *  already a keyword (`left`, `center`) stays as it is. */
+function withEdgeKeyword(text: string, keyword: string): string {
+  if (/^(left|right|top|bottom|center)( |$)/.test(text)) return text;
+  return keyword + " " + text;
+}
+
+/**
+ * One layer of a background longhand as CSS reads it back, or null when it can't be rebuilt. With
+ * an element, the layer is its computed value: relative sizes resolve to px against it.
+ */
+function layerText(kind: number, row: readonly number[], layer: number, el: Node | null = null): string | null {
   const f = (i: number, stride: number): number => field(row, layer, i, stride);
   switch (kind) {
     case P.BG_IMAGE: {
@@ -568,15 +626,37 @@ function layerText(kind: number, row: readonly number[], layer: number): string 
       return (REPEAT_TEXT[x] ?? "repeat") + " " + (REPEAT_TEXT[y] ?? "repeat");
     }
     case P.BG_POSITION:
-      return axisText(f(0, 6), f(1, 6), f(2, 6), "left", "right") + " " +
-        axisText(f(3, 6), f(4, 6), f(5, 6), "top", "bottom");
+      // A position a mask shorthand left out (both edges 2) is mask-position's initial value,
+      // which reads back as its percentages (`0% 0%`) rather than as keywords.
+      if (f(2, 6) === 2 && f(5, 6) === 2) return sharedLengthText(f(0, 6), f(1, 6)) + " " + sharedLengthText(f(3, 6), f(4, 6));
+      {
+        let x = positionAxisText(f(0, 6), f(1, 6), f(2, 6), "left", "right", el);
+        let y = positionAxisText(f(3, 6), f(4, 6), f(5, 6), "top", "bottom", el);
+        // An offset from the far edge (`bottom 2em`) is written with its keyword, and the other
+        // axis then keeps its own edge keyword too, as the four-value form needs:
+        // `left 1em bottom 2em`, not `1em bottom 2em`.
+        if (el === null && (f(2, 6) === 1 || f(5, 6) === 1)) {
+          if (f(2, 6) !== 1) x = withEdgeKeyword(x, "left");
+          if (f(5, 6) !== 1) y = withEdgeKeyword(y, "top");
+        }
+        return x + " " + y;
+      }
     case P.BG_SIZE: {
       const sizeText = (v: number, u: number): string | null => {
         if (u === P.U_AUTO) return "auto";
         if (u === P.U_COVER) return "cover";
         if (u === P.U_CONTAIN) return "contain";
-        // A size keeps the unit the declaration wrote, like `1em 2em` in a mask or background.
-        if (u === P.U_EXPR) return null;
+        // A size keeps the unit the declaration wrote, like `1em 2em` in a mask or background;
+        // a computed one resolves it to px. A calc() keeps its expression, and a computed one
+        // that needs no percentage base resolves to px too.
+        if (u === P.U_EXPR) {
+          const text = el !== null ? computedCalcText(el, v, true) : sortedExprText(v);
+          return text === "" ? null : text;
+        }
+        if (el !== null) {
+          const px = computedSizePx(el, v, u);
+          if (!Number.isNaN(px)) return sharedLengthText(Math.round(px * 1000) / 1000, P.U_PX);
+        }
         return sharedLengthText(v, u);
       };
       const w = sizeText(f(0, 4), f(1, 4));
@@ -627,7 +707,7 @@ export function maskShorthandText(rowFor: (p: number, kind: number) => readonly 
   // The initial text of a layer list's entry, for the layers past the end of a shorter list.
   const initialText = (kind: number): string => kind === P.BG_IMAGE ? "none"
     : kind === P.BG_REPEAT ? "repeat"
-      : kind === P.BG_POSITION ? "center center"
+      : kind === P.BG_POSITION ? "0% 0%"
         : kind === P.BG_SIZE ? "auto" : "border-box";
   // A non-image list shorter than the layers the image list sets keeps cycling its own entries
   // across those layers, while the shorthand writes the initial value for the layers past its end.
@@ -659,13 +739,13 @@ export function maskShorthandText(rowFor: (p: number, kind: number) => readonly 
     // writes `mask: url(x); mask-position: 10% 20%, 30% 40%` as `url("x") 10% 20%, 30% 40%`,
     // not with the URL repeated for the second layer.
     if (image !== "none" && l < counts[0]) layer.push(image);
-    // A position the shorthand itself left at its center default is left out, while one the
-    // declaration spelled as `center` is written; the parser marks the implied one (edge 2). A
-    // layer past the end of a shorter position list takes that same implied center.
+    // A position the shorthand itself left at its initial `0% 0%` is left out, while one the
+    // declaration spelled is written; the parser marks the implied one (edge 2). A layer past the
+    // end of a shorter position list takes that same initial position.
     const pi = l < counts[2] ? l : -1;
-    const impliedCenter = pi < 0 || (field(rows[2], pi, 2, 6) === 2 && field(rows[2], pi, 5, 6) === 2);
+    const implied = pi < 0 || (field(rows[2], pi, 2, 6) === 2 && field(rows[2], pi, 5, 6) === 2);
     if (size !== "auto") layer.push(position + " / " + size);
-    else if (!impliedCenter) layer.push(position);
+    else if (!implied) layer.push(position);
     if (repeat !== "repeat") layer.push(repeat);
     if (origin === clip) {
       if (origin !== "border-box") layer.push(origin);
@@ -673,6 +753,51 @@ export function maskShorthandText(rowFor: (p: number, kind: number) => readonly 
       layer.push(origin, clip);
     }
     parts.push(layer.length === 0 ? "none" : layer.join(" "));
+  }
+  return parts.join(", ");
+}
+
+/** The background table kind a mask longhand's layers live in, or -1 for another property. The
+ *  mask image has no computed text yet (see valueText), so only its five companions answer. */
+function maskKind(p: number): number {
+  if (p === P.P_MASK_IMAGE) return -1;
+  const entry = MASK_LONGHANDS.find(([id]) => id === p);
+  return entry === undefined ? -1 : entry[1];
+}
+
+/** The background table kind a background longhand's layers live in, or -1 for another one. The
+ *  position axes have their own text (backgroundAxisText). */
+function backgroundKind(p: number): number {
+  return p === P.P_BACKGROUND_IMAGE ? P.BG_IMAGE
+    : p === P.P_BACKGROUND_REPEAT ? P.BG_REPEAT
+      : p === P.P_BACKGROUND_POSITION ? P.BG_POSITION
+        : p === P.P_BACKGROUND_SIZE ? P.BG_SIZE
+          : p === P.P_BACKGROUND_ORIGIN ? P.BG_ORIGIN
+            : p === P.P_BACKGROUND_CLIP ? P.BG_CLIP
+              : p === P.P_BACKGROUND_ATTACHMENT ? P.BG_ATTACHMENT : -1;
+}
+
+/** The layer stride of a background kind's rows. */
+function strideOf(kind: number): number {
+  return kind === P.BG_REPEAT ? 2 : kind === P.BG_SIZE ? 4 : kind === P.BG_POSITION ? 6 : 1;
+}
+
+/**
+ * A specified background longhand's layer list as CSS writes it, from the row id its declaration
+ * registered: `cover`, `calc(50% + 1em) auto`, `url("a.png"), none`. Null for a property that
+ * isn't a row-backed background longhand, and "" for a row that can't be rebuilt.
+ */
+export function backgroundRowText(p: number, id: number): string | null {
+  const kind = backgroundKind(p);
+  if (kind < 0) return null;
+  const row = rowOfId(kind, id);
+  if (row === null) return "";
+  const layers = Math.max(1, Math.floor(row.length / strideOf(kind)));
+  const parts: string[] = [];
+  for (let i = 0; i < layers; i++) {
+    const text = layerText(kind, row, i);
+    if (text === null) return "";
+    parts.push(text);
   }
   return parts.join(", ");
 }
@@ -692,8 +817,8 @@ export function maskLonghandText(p: number, row: readonly number[]): string {
   return parts.join(", ");
 }
 
-/** The computed text of a background longhand an element set, or null for an unset one (CSSOM
- *  names its initial value) or a list with a gradient in it. */
+/** The computed text of a background or mask longhand an element set, or null for an unset one
+ *  (CSSOM names its initial value) or a list with a gradient in it. */
 export function backgroundLonghandText(el: Node, p: number): string | null {
   const kind = p === P.P_BACKGROUND_IMAGE ? P.BG_IMAGE
     : p === P.P_BACKGROUND_REPEAT ? P.BG_REPEAT
@@ -701,21 +826,16 @@ export function backgroundLonghandText(el: Node, p: number): string | null {
         : p === P.P_BACKGROUND_SIZE ? P.BG_SIZE
           : p === P.P_BACKGROUND_ORIGIN ? P.BG_ORIGIN
             : p === P.P_BACKGROUND_CLIP ? P.BG_CLIP
-              : p === P.P_BACKGROUND_ATTACHMENT ? P.BG_ATTACHMENT : -1;
+              : p === P.P_BACKGROUND_ATTACHMENT ? P.BG_ATTACHMENT
+                : maskKind(p);
   if (kind < 0) return null;
-  const table = kind === P.BG_IMAGE ? bg.images
-    : kind === P.BG_REPEAT ? bg.repeats
-      : kind === P.BG_POSITION ? bg.positions
-        : kind === P.BG_SIZE ? bg.sizes
-          : kind === P.BG_ORIGIN ? bg.origins
-            : kind === P.BG_CLIP ? bg.clips : bg.attachments;
-  const row = rowOf(el, p, table, kind);
+  const row = rowOf(el, p, tableFor(kind), kind);
   if (row === null) return null;
   const stride = kind === P.BG_REPEAT ? 2 : kind === P.BG_SIZE ? 4 : kind === P.BG_POSITION ? 6 : 1;
   const layers = Math.max(1, Math.floor(row.length / stride));
   const parts: string[] = [];
   for (let i = 0; i < layers; i++) {
-    const text = layerText(kind, row, i);
+    const text = layerText(kind, row, i, el);
     if (text === null) return null;
     parts.push(text);
   }

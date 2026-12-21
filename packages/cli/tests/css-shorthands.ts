@@ -155,5 +155,27 @@ check("place-items: center legacy leaves justify-items the keyword alone",
   typeof pair === "string" ? pair : JSON.stringify(pair));
 check("place-items: legacy left is invalid", typeof compiled("place-items", "legacy left") === "string");
 
+// font: a spaced size/line-height pair (as CSSOM serializes it) parses like the unspaced one, and a
+// slash inside a quoted family name stays part of that name.
+function fontNames(value: string): { lh: string; names: string[] } | string {
+  const names: string[] = [];
+  const fonts = { family: (name: string): number => { names.push(name); return 0; }, available: () => true };
+  const out: Decl[] = [];
+  const err = compileValue("font", value, out, fonts as any);
+  if (err !== null) return err;
+  const lh = out.find((d) => d.p === P.P_LINE_HEIGHT);
+  return { lh: lh === undefined ? "" : lh.v + "/" + lh.u, names };
+}
+const spaced = fontNames("bold 12px / 20px serif");
+check("font: 12px / 20px sets the line height", typeof spaced !== "string" && spaced.lh === "20/" + P.U_PX,
+  JSON.stringify(spaced));
+const quoted = fontNames('12px "A / B", serif');
+check("font: a slash in a quoted family stays in the name",
+  typeof quoted !== "string" && quoted.lh === "0/" + P.U_NORMAL && quoted.names[0].toLowerCase() === "a / b",
+  JSON.stringify(quoted));
+const both = fontNames("12px / 20px 'A / B'");
+check("font: the size pair and a quoted family with a slash both parse",
+  typeof both !== "string" && both.lh === "20/" + P.U_PX && both.names[0].toLowerCase() === "a / b", JSON.stringify(both));
+
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

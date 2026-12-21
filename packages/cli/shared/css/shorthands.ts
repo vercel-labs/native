@@ -159,8 +159,11 @@ export function longhandIds(prop: string): number[] | null {
   if (prop === "text-emphasis") return [P.P_TEXT_EMPHASIS_STYLE, P.P_TEXT_EMPHASIS_COLOR];
   if (prop === "container") return [P.P_CONTAINER_NAME, P.P_CONTAINER_TYPE];
   if (prop === "text-wrap") return [P.P_TEXT_WRAP_MODE, P.P_TEXT_WRAP_STYLE];
-  // `font` sets the five font longhands.
-  if (prop === "font") return [P.P_FONT_SIZE, P.P_FONT_WEIGHT, P.P_LINE_HEIGHT, P.P_FONT_STYLE, P.P_FONT_FAMILY];
+  // `font` sets the font longhands, font-stretch among them: its parser writes the stretch (a
+  // keyword in the value, or normal), so a CSS-wide keyword reaches it too.
+  if (prop === "font") {
+    return [P.P_FONT_SIZE, P.P_FONT_WEIGHT, P.P_LINE_HEIGHT, P.P_FONT_STYLE, P.P_FONT_FAMILY, P.P_FONT_STRETCH];
+  }
   if (prop === "font-variant") {
     return [P.P_FONT_VARIANT_CAPS, P.P_FONT_VARIANT_LIGATURES, P.P_FONT_VARIANT_NUMERIC,
       P.P_FONT_VARIANT_EAST_ASIAN, P.P_FONT_VARIANT_POSITION, P.P_FONT_VARIANT_ALTERNATES];

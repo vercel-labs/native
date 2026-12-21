@@ -168,6 +168,127 @@ const o = document.createElement("div");
 document.body.appendChild(o);
 o.style.cssText = "width: 10px; all: initial; width: 20px";
 log("o " + getComputedStyle(o).width);
+
+// --- cssText groups a run of longhands only into a shorthand it can spell in full, so the text
+// parses back to the same values: flex-flow keeps its wrap, font keeps every part, and logical
+// border sides that differ stay apart rather than merging into one border-block value.
+const roundTrip = (src: HTMLElement): HTMLElement => {
+  const copy = document.createElement("div");
+  document.body.appendChild(copy);
+  copy.style.cssText = src.style.cssText;
+  return copy;
+};
+const q1 = document.createElement("div");
+document.body.appendChild(q1);
+q1.style.flexFlow = "column wrap";
+const q1b = roundTrip(q1);
+log("q1 " + JSON.stringify(q1.style.cssText) + " " + getComputedStyle(q1b).flexDirection + " " +
+  getComputedStyle(q1b).flexWrap);
+const q2 = document.createElement("div");
+document.body.appendChild(q2);
+q2.style.font = "italic bold 12px/20px serif";
+const q2b = roundTrip(q2);
+const q2cs = getComputedStyle(q2b);
+log("q2 " + [q2cs.fontStyle, q2cs.fontWeight, q2cs.fontSize, q2cs.lineHeight, q2cs.fontFamily].join(" ") + " " +
+  JSON.stringify(q2.style.cssText));
+// The five longhands a font declaration resets, written one at a time, are no run font can
+// spell (its serializer reads font-stretch too), so they serialize apart and parse back intact.
+const q2c = document.createElement("div");
+document.body.appendChild(q2c);
+q2c.style.fontSize = "12px";
+q2c.style.fontWeight = "700";
+q2c.style.lineHeight = "20px";
+q2c.style.fontStyle = "italic";
+q2c.style.fontFamily = "serif";
+const q2d = roundTrip(q2c);
+const q2dcs = getComputedStyle(q2d);
+log("q2 longhands " + [q2dcs.fontStyle, q2dcs.fontWeight, q2dcs.fontSize, q2dcs.lineHeight, q2dcs.fontFamily].join(" ") +
+  " " + String(q2c.style.cssText.indexOf("font:") < 0));
+const q3 = document.createElement("div");
+document.body.appendChild(q3);
+q3.style.borderBlockStart = "1px solid rgb(255, 0, 0)";
+q3.style.borderBlockEnd = "2px dashed rgb(0, 0, 255)";
+const q3b = roundTrip(q3);
+log("q3 " + JSON.stringify(q3.style.getPropertyValue("border-block")) + " " +
+  getComputedStyle(q3b).borderTopWidth + " " + getComputedStyle(q3b).borderBottomWidth + " " +
+  getComputedStyle(q3b).borderBottomStyle);
+const q3c = document.createElement("div");
+document.body.appendChild(q3c);
+q3c.style.borderBlock = "3px solid rgb(0, 0, 0)";
+log("q3 equal " + JSON.stringify(q3c.style.cssText));
+
+// --- A script write replacing a physical side moves after a later logical spelling of it, so it
+// wins the cascade, as CSSOM's set-a-declaration step has it.
+const q4 = document.createElement("div");
+document.body.appendChild(q4);
+q4.style.cssText = "margin: 1px; margin-block-start: 10px";
+q4.style.marginTop = "5px";
+log("q4 " + getComputedStyle(q4).marginTop + " " + JSON.stringify(q4.style.cssText));
+// The same holds for a write of the value the side already has.
+const q4b = document.createElement("div");
+document.body.appendChild(q4b);
+q4b.style.cssText = "margin: 1px; margin-block-start: 10px";
+q4b.style.marginTop = "1px";
+log("q4 same " + getComputedStyle(q4b).marginTop);
+
+// --- The view inherits Object.prototype's members, as a browser's declaration does.
+const q5 = document.createElement("div");
+log("q5 " + ["constructor", "hasOwnProperty", "valueOf", "isPrototypeOf"]
+  .map((name) => String(name in q5.style)).join(" ") + " " + String("notAProperty" in q5.style));
+const q5s: any = q5.style;
+log("q5 members " + typeof q5s.hasOwnProperty + " " + String(q5s.hasOwnProperty("color")) + " " +
+  String(q5s.hasOwnProperty("cssText")) + " " + typeof q5s.valueOf + " " + typeof q5s.constructor + " " +
+  typeof q5s.__lookupGetter__ + " " + typeof q5s.__defineSetter__);
+
+// --- font written with a CSS-wide keyword reads back as that keyword.
+const q6 = document.createElement("div");
+document.body.appendChild(q6);
+q6.style.font = "inherit";
+const q6a = q6.style.font;
+q6.style.font = "initial";
+log("q6 " + q6a + " " + q6.style.font + " " + JSON.stringify(q6.style.cssText));
+// font-stretch is one of the longhands font resets: a stretch written after the keyword leaves
+// the shorthand no single value, and the keyword written after a stretch resets it.
+q6.style.font = "inherit";
+q6.style.fontStretch = "expanded";
+const q6b = JSON.stringify(q6.style.font);
+const q6c = document.createElement("div");
+document.body.appendChild(q6c);
+q6c.style.fontStretch = "expanded";
+q6c.style.font = "inherit";
+log("q6 stretch " + q6b + " " + q6c.style.fontStretch + " " + q6c.style.font);
+
+// --- A family list reads back whole, in the longhand, the shorthand and cssText, and a
+// font-family written before the other font longhands still lets them group as font.
+const q7 = document.createElement("div");
+document.body.appendChild(q7);
+q7.style.font = "12px serif, monospace";
+const q7b = roundTrip(q7);
+log("q7 " + q7.style.fontFamily + " | " + q7.style.font + " | " + JSON.stringify(q7.style.cssText) + " | " +
+  q7b.style.fontFamily);
+const q7c = document.createElement("div");
+document.body.appendChild(q7c);
+q7c.style.fontFamily = "serif, monospace";
+q7c.style.fontStyle = "italic";
+q7c.style.fontWeight = "700";
+q7c.style.fontStretch = "normal";
+q7c.style.fontSize = "12px";
+q7c.style.lineHeight = "20px";
+log("q7 family first " + JSON.stringify(q7c.style.cssText));
+
+// --- A family keeps the quotes and case it was written with: a name with a slash or spaces, a
+// quoted keyword, an installed family and one the page never loaded, through the longhand, the
+// font shorthand and a copy of cssText.
+const q8 = document.createElement("div");
+document.body.appendChild(q8);
+q8.style.font = '12px / 20px "A / B", serif';
+const q8b = roundTrip(q8);
+log("q8 " + q8.style.fontFamily + " | " + q8.style.font + " | " + JSON.stringify(q8.style.cssText) + " | " +
+  q8b.style.fontFamily + " | " + getComputedStyle(q8b).lineHeight);
+const q8c = document.createElement("div");
+document.body.appendChild(q8c);
+q8c.style.fontFamily = "DejaVu Sans, 'serif', NoSuchFace, monospace";
+log("q8 list " + q8c.style.fontFamily + " | " + roundTrip(q8c).style.fontFamily);
 `;
 
 const EXPECTED_LOG = [
@@ -197,6 +318,21 @@ const EXPECTED_LOG = [
   "m 20px",
   "n ltr",
   "o 20px",
+  'q1 "flex-direction: column; flex-wrap: wrap;" column wrap',
+  'q2 italic 700 12px 20px serif "font: italic 700 12px / 20px serif;"',
+  "q2 longhands italic 700 12px 20px serif true",
+  'q3 "" 1px 2px dashed',
+  'q3 equal "border-block: 3px solid rgb(0, 0, 0);"',
+  'q4 5px "margin-right: 1px; margin-bottom: 1px; margin-left: 1px; margin-block-start: 10px; margin-top: 5px;"',
+  "q4 same 1px",
+  "q5 true true true true false",
+  "q5 members function true false function function function function",
+  'q6 inherit initial "font: initial;"',
+  'q6 stretch "" inherit inherit',
+  'q7 serif, monospace | 12px serif, monospace | "font: 12px serif, monospace;" | serif, monospace',
+  'q7 family first "font: italic 700 12px / 20px serif, monospace;"',
+  'q8 "A / B", serif | 12px / 20px "A / B", serif | "font: 12px / 20px \\"A / B\\", serif;" | "A / B", serif | 20px',
+  'q8 list "DejaVu Sans", "serif", NoSuchFace, monospace | "DejaVu Sans", "serif", NoSuchFace, monospace',
 ];
 
 let failed = 0;

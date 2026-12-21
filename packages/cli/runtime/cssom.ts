@@ -18,6 +18,7 @@ import { parseCounterStyle } from "../shared/css/counter-styles.ts";
 import { customPropertyName, hasVar, validDeclarationValue, wideKeyword } from "../shared/css/vars.ts";
 import { registerCustomProperty, registeredProperty } from "./registered.ts";
 import { GENERIC_FAMILIES } from "../shared/css/types.ts";
+import { familyListCss, familyNameCss, fontFamilyPart } from "../shared/css/fonts.ts";
 import type { Decl, FontContext } from "../shared/css/types.ts";
 import { dirty, invalidateStyle, invalidateStyleOf, noteStyleAttributeChange } from "./invalidation.ts";
 import { animationTick } from "./animation.ts";
@@ -30,7 +31,7 @@ import {
   variationSpec,
 } from "./style.ts";
 import { inlineImageId } from "./images.ts";
-import { backgroundAxisText, maskLonghandText, maskShorthandText, registerGradient, registerRow, rowOfElement, rowOfId } from "./background.ts";
+import { backgroundAxisText, backgroundRowText, maskLonghandText, maskShorthandText, registerGradient, registerRow, rowOfElement, rowOfId } from "./background.ts";
 import { borderImageLonghandText, borderImageRowOfElement, borderImageRowOfId, borderImageShorthandText, borderImageSourceText } from "./border-image.ts";
 import { clipText } from "../shared/css/clip.ts";
 import { positionText } from "../shared/css/position.ts";
@@ -67,6 +68,10 @@ export interface InlineDecl {
    */
   prop?: string;
   value?: string;
+  /** On a font-family declaration: the family list as it was written, serialized (quotes and
+   *  case kept), which the compiled ids — lowercased, an unknown family folded to the system
+   *  font — can't spell back. */
+  family?: string;
 }
 
 /**
@@ -488,8 +493,11 @@ function alignKeyword(names: string[], v: number, flexStart: number, flexEnd: nu
 
 function familyText(id: number): string {
   if (id >= P.FF_CUSTOM) {
+    // An @font-face family, then a family the system has installed, as the ids number them.
     const i = id - P.FF_CUSTOM;
-    if (i < tables.fontFamilies.length) return tables.fontFamilies[i];
+    if (i < tables.fontFamilies.length) return familyNameCss(tables.fontFamilies[i], false);
+    const installed = i - tables.fontFamilies.length;
+    if (installed < tables.fontInstalledFamilies.length) return familyNameCss(tables.fontInstalledFamilies[installed], false);
   }
   if (id === P.FF_MONO) return "monospace";
   if (id === P.FF_SERIF) return "serif";
@@ -498,6 +506,24 @@ function familyText(id: number): string {
   if (id === P.FF_UI_MONOSPACE) return "ui-monospace";
   if (id === P.FF_SANS) return "sans-serif";
   return "sans-serif";
+}
+
+/**
+ * A family declaration's whole list as CSS writes it: every family of the list row it registered
+ * (`listId`, stored + 1, 0 for a one-family list), or the one family `first` names.
+ */
+function familyListText(listId: number, first: number): string {
+  if (listId > 0) {
+    const row = tables.fontFamilyLists[listId - 1];
+    if (row !== undefined && row !== "") return row.split(",").map((id) => familyText(Number(id))).join(", ");
+  }
+  return familyText(first);
+}
+
+/** The runtime's own slots a family declaration writes beside font-family: the family list's row
+ *  and whether the list is a fixed-pitch one. They are no CSS property of their own. */
+function internalFontSlot(p: number): boolean {
+  return p === P.P_FONT_FAMILY_LIST || p === P.P_FIXED_FONT;
 }
 
 /**
@@ -973,7 +999,20 @@ export function valueText(p: number, v: number, u: number, currentColor: number,
                 : p === P.P_BACKGROUND_ORIGIN ? "padding-box"
                   : p === P.P_BACKGROUND_CLIP ? "border-box" : "scroll";
       }
+      // A layer list the painter's tables couldn't rebuild has no text here: its value is a row
+      // id, not a length.
+      if (u === P.U_LIST) return "";
       return lengthText(v, u);
+    // The mask longhands besides the image: a list's text comes from the painter's tables (see
+    // backgroundLonghandText); without one, each is its initial value.
+    case P.P_MASK_REPEAT:
+    case P.P_MASK_POSITION:
+    case P.P_MASK_SIZE:
+    case P.P_MASK_ORIGIN:
+    case P.P_MASK_CLIP:
+      if (u === P.U_LIST) return "";
+      return p === P.P_MASK_REPEAT ? "repeat" : p === P.P_MASK_POSITION ? "0% 0%"
+        : p === P.P_MASK_SIZE ? "auto" : "border-box";
     default:
       return u === P.U_EXPR ? exprText(v) : lengthText(v, u);
   }
@@ -1229,12 +1268,48 @@ function shorthandIds(name: string): number[] | null {
   return null;
 }
 
-/** Every shorthand by its longhand ids, widest first, for grouping a run of longhands in cssText. */
+/**
+ * The shorthands `shorthand()` spells in full from their longhands, so a run of numeric
+ * declarations may print as one of them in cssText. A shorthand missing here (`flex-flow`,
+ * `scroll-margin`, `overscroll-behavior`, `grid`, `background`, ...) has no serializer of its own:
+ * grouping it would keep only its first component, so its longhands serialize one by one.
+ */
+const SERIALIZED_SHORTHANDS: ReadonlySet<string> = new Set([
+  "margin", "padding", "inset", "gap",
+  "margin-block", "margin-inline", "padding-block", "padding-inline", "inset-block", "inset-inline",
+  "border", "border-width", "border-style", "border-color", "border-radius", "border-spacing",
+  "border-top", "border-right", "border-bottom", "border-left",
+  "border-block", "border-block-start", "border-block-end",
+  "border-block-width", "border-block-style", "border-block-color",
+  "border-inline", "border-inline-start", "border-inline-end",
+  "border-inline-width", "border-inline-style", "border-inline-color",
+  "overflow", "place-content", "place-items", "place-self", "grid-column", "grid-row", "grid-area",
+  "flex", "list-style", "outline", "text-decoration", "text-emphasis", "container", "text-wrap",
+  "font", "font-variant", "font-synthesis", "columns", "column-rule", "border-image", "mask",
+  "transition", "animation",
+]);
+
+/** Whether two id lists name the same set of longhands. */
+function sameIdSet(a: readonly number[], b: readonly number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (const id of a) if (b.indexOf(id) < 0) return false;
+  return true;
+}
+
+/**
+ * Every shorthand by its longhand ids, widest first, for grouping a run of longhands in cssText.
+ * The ids are in the order `shorthand()` reads them (shorthandIds), and a shorthand is kept only
+ * when that list is exactly the set its declaration resets (longhandIds), so a run of only some
+ * of a shorthand's longhands (five of font's six) serializes them one by one rather than as a
+ * shorthand that would reset the others when the text is parsed back.
+ */
 const NUMERIC_SHORTHANDS: { name: string; ids: number[]; own: number }[] = (() => {
   const out: { name: string; ids: number[]; own: number }[] = [];
   for (const name of SHORTHAND_NAMES) {
-    const ids = longhandIds(name);
-    if (ids === null || ids.length < 2) continue;
+    if (!SERIALIZED_SHORTHANDS.has(name)) continue;
+    const ids = shorthandIds(name);
+    const resets = longhandIds(name);
+    if (ids === null || resets === null || ids.length < 2 || !sameIdSet(ids, resets)) continue;
     out.push({ name, ids, own: P.propertyId(name) });
   }
   // A stable sort keeps `gap` before its `grid-gap` spelling when both cover the same pair.
@@ -1337,7 +1412,7 @@ export class StyleDeclaration {
       // A run of longhands that exactly spells a shorthand serializes as that shorthand, at the
       // place its first declaration has, as Chrome writes `margin: 1px 2px;`. The widest shorthand
       // the run covers wins, so twelve border longhands print as `border`, not four sides.
-      if (done.indexOf(d.p) < 0 && !isRadiusY(d.p) && d.p !== P.P_TEXT_DECORATION_INSET_END) {
+      if (done.indexOf(d.p) < 0 && !isRadiusY(d.p) && d.p !== P.P_TEXT_DECORATION_INSET_END && !internalFontSlot(d.p)) {
         const run = this.numericShorthandRun(i);
         if (run !== null) {
           for (const p of run.ids) if (done.indexOf(p) < 0) done.push(p);
@@ -1353,11 +1428,19 @@ export class StyleDeclaration {
       // A corner's vertical radius and a decoration inset's end value are written with their
       // partner, not as properties of their own.
       if (isRadiusY(d.p) || d.p === P.P_TEXT_DECORATION_INSET_END) continue;
+      // A family declaration also writes the runtime's family-list and fixed-font slots, which
+      // share the `font-family` name but hold internal ids: printed, they would read
+      // `font-family: 0` and replace the family when the text is parsed back.
+      if (internalFontSlot(d.p)) continue;
+      // background-position resets its two axis longhands to the unset sentinel, which is no value
+      // to write: the position itself carries both axes, and parsing it back resets them again.
+      if ((d.p === P.P_BACKGROUND_POSITION_X || d.p === P.P_BACKGROUND_POSITION_Y) && d.u !== P.U_LIST) continue;
       if (done.indexOf(d.p) >= 0) continue;
       if (s !== "") s += " ";
       const corner = cornerOf(d.p);
       const table = this.tableLonghandText(d.p, d.v, d.u);
-      let text = table ?? (d.p === P.P_BOX_SHADOW ? shadowText(this.el, d.v)
+      let text = table ?? (d.p === P.P_FONT_FAMILY ? this.declaredFamilyText(d.v)
+        : d.p === P.P_BOX_SHADOW ? shadowText(this.el, d.v)
         : d.p === P.P_TEXT_SHADOW ? textShadowText(this.el, d.v)
           : d.p === P.P_OVERFLOW_CLIP_MARGIN ? clipMarginCss(this.el, d.v, d.u, false)
             : d.p === P.P_FILTER || d.p === P.P_BACKDROP_FILTER ? filterText(this.el, d.v)
@@ -1419,6 +1502,9 @@ export class StyleDeclaration {
     for (let j = at; j < this.decls.length; j++) {
       const d = this.decls[j];
       if (d.prop !== undefined || d.important !== first.important) break;
+      // The family list and fixed-font slots ride along with font-family: they join the run
+      // without counting as longhands of their own.
+      if (internalFontSlot(d.p)) continue;
       if (covered.indexOf(d.p) < 0) covered.push(d.p);
       for (const group of NUMERIC_SHORTHANDS) {
         if (group.ids.length <= bestSize) break;
@@ -1562,6 +1648,11 @@ export class StyleDeclaration {
       if (u !== P.U_LIST) return null;
       const row = borderImageRowOfId(v);
       return row === null ? "" : borderImageLonghandText(p, row);
+    }
+    // A background longhand's layer list reads back from the row its declaration registered.
+    if (u === P.U_LIST) {
+      const background = backgroundRowText(p, v);
+      if (background !== null) return background;
     }
     const mask = p === P.P_MASK_IMAGE || p === P.P_MASK_REPEAT || p === P.P_MASK_POSITION ||
       p === P.P_MASK_SIZE || p === P.P_MASK_ORIGIN || p === P.P_MASK_CLIP;
@@ -1821,6 +1912,7 @@ export class StyleDeclaration {
         if (c.prop !== undefined) this.putExpanded(c.prop, c.value === undefined ? "" : c.value, d.important, true);
         else this.put(c.p, c.v, c.u, d.important, true);
       }
+      this.noteFamily(d.prop, d.value);
     }
     this.invalidated();
   }
@@ -1844,7 +1936,10 @@ export class StyleDeclaration {
     const ids = longhandIds(prop);
     const shorthand = ids !== null && ids.length > 1;
     const textCovered = ids !== null && ids.length === 1 && this.textCoversAfter(ids[0], -1);
-    if (!shorthand && !textCovered && !this.computed && this.present && this.getPropertyValue(prop) === value &&
+    // A side written again with the value it holds still has to move after a later declaration
+    // of the same side (`margin-top` after `margin-block-start`), so it takes no shortcut either.
+    const sideBehind = ids !== null && ids.length === 1 && this.sideBehindLater(ids[0]);
+    if (!shorthand && !textCovered && !sideBehind && !this.computed && this.present && this.getPropertyValue(prop) === value &&
       this.getPropertyPriority(prop) === (important ? "important" : "")) return;
     // A system colour's value depends on the element's color-scheme, so a value that names one is
     // held as text too, with the keyword spelled the way CSS serializes it — the computed value
@@ -1880,6 +1975,7 @@ export class StyleDeclaration {
       // against the parent and the initial value once it has the property's longhands in hand.
       this.putExpanded(d.prop, d.value === undefined ? "" : d.value, important);
     }
+    this.noteFamily(prop, value);
     if (out.length === 0) return;
     if (before !== null && before === this.declBlockText()) return;
     const compositesOnly = this.compositesOnly(out);
@@ -1986,7 +2082,10 @@ export class StyleDeclaration {
     // A write that lands before a shorthand covering it would be put back by the shorthand's
     // expansion, so it is written after that shorthand instead: "margin: var(--m)" then
     // "margin-top: 20px" keeps the 20px.
-    if (at >= 0 && (this.textCoversAfter(p, at) || this.allResetsAfter(p, at))) {
+    // The same holds for a later declaration that settles onto the same used side (a logical
+    // `margin-block-start` after `margin-top`): replacing in place would leave the write ahead of
+    // it, so it loses the cascade; CSSOM's "set a CSS declaration" moves it to the end instead.
+    if (at >= 0 && (this.textCoversAfter(p, at) || this.allResetsAfter(p, at) || this.sideWrittenAfter(p, at + 1))) {
       this.decls.splice(at, 1);
       at = -1;
     }
@@ -2022,6 +2121,14 @@ export class StyleDeclaration {
       const ids = longhandIds(d.prop);
       if (ids === null) continue;
       for (const id of ids) if (sideCompetes(p, id)) return true;
+    }
+    return false;
+  }
+
+  /** Whether `p`'s own declaration has a later declaration of the same used side after it. */
+  private sideBehindLater(p: number): boolean {
+    for (let i = 0; i < this.decls.length; i++) {
+      if (this.decls[i].prop === undefined && this.decls[i].p === p) return this.sideWrittenAfter(p, i + 1);
     }
     return false;
   }
@@ -2229,7 +2336,16 @@ export class StyleDeclaration {
       return borderImageShorthandText(this.lastValue(P.P_BORDER_IMAGE_SOURCE), (p) => this.borderImageRow(p),
         !this.computed, source);
     }
-    if (name === "mask") return maskShorthandText((p, kind) => this.maskRow(p, kind));
+    if (name === "mask") {
+      // An element that sets no mask longhand computes every one to its initial value, which the
+      // shorthand spells `none`, as border-image's initial value reads back.
+      if (this.computed) {
+        let any = false;
+        for (const p of ids) if (this.el.su[p] === P.U_LIST) { any = true; break; }
+        if (!any) return "none";
+      }
+      return maskShorthandText((p, kind) => this.maskRow(p, kind));
+    }
     // `transition` and `animation` write their lists layer by layer, cycling the shorter ones.
     if (name === "transition" || name === "animation") return this.listShorthand(ids);
     const texts: string[] = [];
@@ -2250,10 +2366,13 @@ export class StyleDeclaration {
       name === "border-inline-width" || name === "border-inline-style" || name === "border-inline-color") {
       return texts[0] === texts[1] ? texts[0] : texts[0] + " " + texts[1];
     }
+    // `border-block` and `border-inline` take one width, style and colour for both sides, so
+    // sides that differ have no value to spell: the shorthand reads back empty, as in a browser,
+    // and the sides serialize on their own rather than as one value that parses back onto both.
     if (name === "border-block" || name === "border-inline") {
       const start = texts[0] + " " + texts[1] + " " + texts[2];
       const end = texts[3] + " " + texts[4] + " " + texts[5];
-      return start === end ? start : start + " " + end;
+      return start === end ? start : "";
     }
     if (name === "border-top" || name === "border-right" || name === "border-bottom" || name === "border-left") {
       return texts[0] + " " + texts[1] + " " + texts[2];
@@ -2518,10 +2637,14 @@ export class StyleDeclaration {
     if ((p === P.P_BACKGROUND_POSITION_X || p === P.P_BACKGROUND_POSITION_Y) && this.computed) {
       const vertical = p === P.P_BACKGROUND_POSITION_Y;
       const own = this.el.sv[p];
-      if (this.el.su[p] === P.U_LIST && own >= 0) return backgroundAxisText(own, vertical);
+      if (this.el.su[p] === P.U_LIST && own >= 0) return backgroundAxisText(own, vertical, this.el);
       const pos = this.el.sv[P.P_BACKGROUND_POSITION];
-      if (this.el.su[P.P_BACKGROUND_POSITION] === P.U_LIST && pos >= 0) return backgroundAxisText(pos, vertical);
+      if (this.el.su[P.P_BACKGROUND_POSITION] === P.U_LIST && pos >= 0) return backgroundAxisText(pos, vertical, this.el);
       return "0%";
+    }
+    // A declared family list reads back whole (`serif, monospace`), not just its first family.
+    if (p === P.P_FONT_FAMILY && !this.computed) {
+      for (const d of this.decls) if (d.prop === undefined && d.p === p) return this.declaredFamilyText(d.v);
     }
     // content is a generated-content list, which needs the element attr() reads from.
     if (p === P.P_CONTENT) return contentValue(this.el, this.computed ? this.el.sv[p] : this.declValue(p));
@@ -2677,6 +2800,26 @@ export class StyleDeclaration {
   /** A border-image longhand's row, for serializing the shorthand. */
   private borderImageRow(p: number): readonly number[] | null {
     return this.declaredRow(p, borderImageRowOfId, () => borderImageRowOfElement(this.el, p));
+  }
+
+  /**
+   * Keeps the family list a font-family or font declaration was written with on the font-family
+   * declaration it compiled to, so the list reads back as written: `"A / B", serif`.
+   */
+  private noteFamily(prop: string, value: string): void {
+    const name = prop.toLowerCase();
+    if (name !== "font-family" && name !== "font") return;
+    const list = name === "font" ? fontFamilyPart(value) : value;
+    if (list === null || wideKeyword(list) !== "" || hasVar(list)) return;
+    for (const d of this.decls) if (d.prop === undefined && d.p === P.P_FONT_FAMILY) d.family = familyListCss(list);
+  }
+
+  /** The family list an inline font-family (or font) declaration wrote, first family `first`. */
+  private declaredFamilyText(first: number): string {
+    for (const d of this.decls) if (d.prop === undefined && d.p === P.P_FONT_FAMILY && d.family !== undefined) return d.family;
+    let list = 0;
+    for (const d of this.decls) if (d.prop === undefined && d.p === P.P_FONT_FAMILY_LIST) list = d.v;
+    return familyListText(list, first);
   }
 
   /** A value set inline: the last declaration for the property, or -1 when unset. */
@@ -3774,6 +3917,13 @@ function namedProperty(key: string): string | null {
   return name;
 }
 
+/** The methods every object inherits from Object.prototype, which `in` reports on a declaration
+ *  and which read back as functions (see viewMember). */
+const OBJECT_MEMBERS: ReadonlySet<string> = new Set([
+  "constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString",
+  "valueOf", "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__",
+]);
+
 /**
  * Whether the view answers `key`: a property name it knows, one of the declaration's own members,
  * or an index into its declarations. A custom property isn't an IDL member of the declaration, so
@@ -3786,8 +3936,17 @@ function viewHas(decl: StyleDeclaration, key: string): boolean {
   if (key === "cssText" || key === "length" || key === "item" ||
     key === "getPropertyValue" || key === "setProperty" || key === "removeProperty" ||
     key === "getPropertyPriority" || key === "toString") return true;
+  // A browser's declaration inherits from Object.prototype, so `in` finds its members too.
+  if (OBJECT_MEMBERS.has(key)) return true;
   const index = arrayIndex(key);
   return index >= 0 && index < decl.length;
+}
+
+/** Whether `key` is an own property of the view: a property name it knows, or an index into the
+ *  declarations. The declaration's members live on its prototype, so they are not. */
+function viewOwns(decl: StyleDeclaration, key: string): boolean {
+  const index = arrayIndex(key);
+  return namedProperty(key) !== null || (index >= 0 && index < decl.length);
 }
 
 /** The array index a key is, or -1 when it isn't one (`"0"`, but not `"00"` or `"1.5"`). */
@@ -3814,6 +3973,17 @@ function viewMember(decl: StyleDeclaration, key: string): any {
   if (key === "removeProperty") return (name: string) => decl.removeProperty(name);
   if (key === "getPropertyPriority") return (name: string) => decl.getPropertyPriority(name);
   if (key === "toString") return () => decl.cssText;
+  // The members a browser's declaration inherits from Object.prototype read as functions too,
+  // answering for the declaration's own keys (its property names and indices).
+  if (key === "hasOwnProperty" || key === "propertyIsEnumerable") return (name: any) => viewOwns(decl, String(name));
+  if (key === "isPrototypeOf") return (_other: any) => false;
+  if (key === "valueOf") return () => decl.view;
+  if (key === "toLocaleString") return () => decl.cssText;
+  if (key === "constructor") return Object;
+  // The view's properties are no accessors a script can look up or redefine: a lookup finds none,
+  // and a definition is ignored, as the proxy answers every property itself.
+  if (key === "__lookupGetter__" || key === "__lookupSetter__") return (_name: any) => undefined;
+  if (key === "__defineGetter__" || key === "__defineSetter__") return (_name: any, _fn: any) => undefined;
   if (typeof key !== "string") return undefined;
   const index = arrayIndex(key);
   if (index >= 0) return decl.item(index);
@@ -3912,9 +4082,7 @@ export function styleView(decl: StyleDeclaration): CSSStyleDeclaration {
       // (`cssText`, `length`, the methods) live on the interface's prototype, so they have no own
       // descriptor, even though `in` sees them.
       if (typeof key !== "string") return undefined;
-      const index = arrayIndex(key);
-      const own = namedProperty(key) !== null || (index >= 0 && index < decl.length);
-      if (!own) return undefined;
+      if (!viewOwns(decl, key)) return undefined;
       return { value: viewMember(decl, key), writable: true, enumerable: true, configurable: true };
     },
   });

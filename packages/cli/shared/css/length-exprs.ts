@@ -125,6 +125,84 @@ function rowText(row: readonly number[]): string {
 
 export const exprRows: RowTable = new RowTable();
 
+/** A leaf's place in CSS Values 4's sort of a sum's terms: numbers, then percentages, then
+ *  dimensions by their unit's name. */
+function termKey(u: number): string {
+  if (u === P.U_NONE) return "0";
+  if (u === P.U_PCT) return "1";
+  return "2" + (u < UNIT_TEXT.length ? UNIT_TEXT[u] : "px");
+}
+
+/** A sum's text with its terms in the order CSS serializes them (`calc(50% + 1em)` for
+ *  `calc(1em + 50%)`), when every term is a plain value; any other expression as written. */
+export function sortedExprText(id: number): string {
+  const row = exprRows.row(id);
+  if (row === null || row[0] !== EXPR_SUM) return exprText(id);
+  const terms: { v: number; u: number }[] = [];
+  for (let k = 0; k < row[1]; k++) {
+    const leaf = exprRows.row(row[2 + k]);
+    if (leaf === null || leaf[0] !== EXPR_LEAF) return exprText(id);
+    terms.push({ v: leaf[1], u: leaf[2] });
+  }
+  terms.sort((a, b) => (termKey(a.u) < termKey(b.u) ? -1 : termKey(a.u) > termKey(b.u) ? 1 : 0));
+  return "calc(" + sumText(terms) + ")";
+}
+
+function sumText(terms: { v: number; u: number }[]): string {
+  let s = "";
+  for (let k = 0; k < terms.length; k++) {
+    const t = terms[k];
+    const text = leafText(Math.abs(t.v), t.u);
+    if (k === 0) s = t.v < 0 ? "-" + text : text;
+    else s += t.v < 0 ? " - " + text : " + " + text;
+  }
+  return s;
+}
+
+/** An expression as a percentage plus px, or null when it isn't linear in its percentage. */
+function linearExpr(id: number, ctx: number[]): { pct: number; px: number } | null {
+  const row = exprRows.row(id);
+  if (row === null) return null;
+  if (row[0] === EXPR_LEAF) {
+    if (row[2] === P.U_PCT) return { pct: row[1], px: 0 };
+    const px = evalRow(row, NaN, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], ctx[6]);
+    return Number.isFinite(px) ? { pct: 0, px } : null;
+  }
+  if (row[0] === EXPR_SUM) {
+    const out = { pct: 0, px: 0 };
+    for (let k = 0; k < row[1]; k++) {
+      const t = linearExpr(row[2 + k], ctx);
+      if (t === null) return null;
+      out.pct += t.pct;
+      out.px += t.px;
+    }
+    return out;
+  }
+  if (row[0] === EXPR_SCALE) {
+    const t = linearExpr(row[1], ctx);
+    return t === null ? null : { pct: t.pct * row[2], px: t.px * row[2] };
+  }
+  if (exprHasPercent(id)) return null;
+  const px = evalRow(row, NaN, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], ctx[6]);
+  return Number.isFinite(px) ? { pct: 0, px } : null;
+}
+
+/**
+ * An expression's computed value: its lengths resolved to px against the element (viewport,
+ * font size, query container, root font size, line height), with a percentage kept, as
+ * `calc(50% + 1em)` computes to `calc(50% + 16px)`. An expression that isn't linear in its
+ * percentage (min() of one) keeps its text.
+ */
+export function computedExprText(id: number, vw: number, vh: number, fontSize: number, cqw: number,
+  cqh: number, rem: number, lh: number): string {
+  const lin = linearExpr(id, [vw, vh, fontSize, cqw, cqh, rem, lh]);
+  if (lin === null) return sortedExprText(id);
+  const px = Math.round(lin.px * 1000) / 1000;
+  if (lin.pct === 0) return numberText(px) + "px";
+  if (px === 0) return numberText(lin.pct) + "%";
+  return "calc(" + sumText([{ v: lin.pct, u: P.U_PCT }, { v: px, u: P.U_PX }]) + ")";
+}
+
 /** Does the expression use a percentage anywhere in it? A property that takes lengths but no
  *  percentages (a shadow offset) has to refuse an expression that does. */
 export function exprHasPercent(id: number): boolean {

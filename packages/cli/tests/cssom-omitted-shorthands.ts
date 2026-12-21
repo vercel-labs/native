@@ -218,6 +218,85 @@ log("crF " + JSON.stringify(crF.columnRuleWidth) + " " + JSON.stringify(crF.cssT
 const crG = el();
 crG.columnRule = "none";
 log("crG " + JSON.stringify(crG.columnRule) + " " + JSON.stringify(crG.cssText));
+
+// A mask shorthand that leaves out the position sets mask-position's initial 0% 0%, not
+// background's centre, and still leaves it out of the shorthand's text.
+const mp = el();
+mp.mask = "url(pic.png)";
+log("mp " + JSON.stringify(mp.maskPosition) + " " + JSON.stringify(mp.mask));
+
+// The computed mask of an element with none reads back as none, as border-image's does, and a
+// computed background-size resolves its relative lengths to px.
+const plain = document.createElement("div");
+document.body.appendChild(plain);
+const sized = document.createElement("div");
+sized.style.fontSize = "16px";
+sized.style.backgroundSize = "1em 2em";
+document.body.appendChild(sized);
+// A calc() size resolves to px when it needs no percentage base, and keeps its expression when it
+// does; computed mask longhands read their layer lists rather than the row ids behind them.
+const calcSized = document.createElement("div");
+calcSized.style.fontSize = "16px";
+calcSized.style.backgroundSize = "calc(10px + 1em) calc(50% + 10px)";
+document.body.appendChild(calcSized);
+const masked = document.createElement("div");
+masked.style.mask = "url(pic.png)";
+document.body.appendChild(masked);
+const mcs = getComputedStyle(masked);
+// A specified background layer list reads back from its row: a keyword, and a calc() with its
+// terms in CSS's order; the computed calc() resolves its lengths and keeps the percentage.
+const bgs = document.createElement("div");
+bgs.style.fontSize = "16px";
+document.body.appendChild(bgs);
+bgs.style.backgroundSize = "cover";
+const bgsCover = bgs.style.backgroundSize + " " + JSON.stringify(bgs.style.cssText);
+bgs.style.backgroundSize = "calc(1em + 50%)";
+log("bg rows " + bgsCover + " " + bgs.style.backgroundSize + " " + JSON.stringify(getComputedStyle(bgs).backgroundSize));
+// A background position keeps a unit other than px and % (1em stays 1em, not 1%), writes no
+// empty axis longhands beside it, and computes its lengths to px.
+const bgp = document.createElement("div");
+bgp.style.fontSize = "16px";
+document.body.appendChild(bgp);
+bgp.style.backgroundPosition = "1em 2em";
+const bgpEm = bgp.style.backgroundPosition + " " + JSON.stringify(bgp.style.cssText) + " " +
+  JSON.stringify(getComputedStyle(bgp).backgroundPosition);
+bgp.style.backgroundPosition = "center";
+log("bg position " + bgpEm + " " + JSON.stringify(bgp.style.cssText));
+
+// The axis longhands keep their units too, specified and in cssText, and compute to px; an offset
+// from the far edge keeps its keywords, on both axes.
+const bga = document.createElement("div");
+bga.style.fontSize = "16px";
+document.body.appendChild(bga);
+bga.style.backgroundPositionX = "1em";
+bga.style.backgroundPositionY = "2em";
+const bgaCs = getComputedStyle(bga);
+log("bg axes " + bga.style.backgroundPositionX + " " + bga.style.backgroundPositionY + " " +
+  JSON.stringify(bga.style.cssText) + " " + bgaCs.backgroundPositionX + " " + bgaCs.backgroundPositionY);
+const bge = document.createElement("div");
+document.body.appendChild(bge);
+bge.style.backgroundPosition = "left 1em bottom 2em";
+log("bg edges " + bge.style.backgroundPosition + " | " + JSON.stringify(bge.style.cssText));
+
+// A computed calc() size that resolves below zero clamps to 0, and a container unit resolves
+// against the query container rather than the viewport.
+const cq = document.createElement("div");
+cq.style.containerType = "inline-size";
+cq.style.width = "200px";
+document.body.appendChild(cq);
+const cqChild = document.createElement("div");
+cqChild.style.fontSize = "16px";
+cq.appendChild(cqChild);
+cqChild.style.backgroundSize = "calc(10px - 1em)";
+const negative = getComputedStyle(cqChild).backgroundSize;
+cqChild.style.backgroundSize = "calc(10cqw + 1px) 10cqw";
+log("bg calc " + JSON.stringify(negative) + " " + JSON.stringify(getComputedStyle(cqChild).backgroundSize));
+log("computed lists " + JSON.stringify(getComputedStyle(calcSized).backgroundSize) + " " +
+  JSON.stringify(mcs.maskPosition) + " " + JSON.stringify(mcs.maskSize) + " " + JSON.stringify(mcs.maskRepeat) + " " +
+  JSON.stringify(getComputedStyle(plain).maskPosition));
+log("computed " + JSON.stringify(getComputedStyle(plain).mask) + " " +
+  JSON.stringify(getComputedStyle(plain).borderImage) + " " +
+  JSON.stringify(getComputedStyle(sized).backgroundSize));
 `;
 
 const EXPECTED_LOG = [
@@ -252,7 +331,7 @@ const EXPECTED_LOG = [
     'border-image-repeat: repeat;"',
   'y "url(\\"y.png\\") center center / 1em 2em" "1em 2em" ' +
     '"mask: url(\\"y.png\\") center center / 1em 2em;"',
-  'z "" "mask-image: url(\\"x.png\\"), url(\\"y.png\\"); mask-repeat: no-repeat; mask-position: center center, center center; mask-size: auto, auto; mask-origin: border-box, border-box; mask-clip: border-box, border-box;"',
+  'z "" "mask-image: url(\\"x.png\\"), url(\\"y.png\\"); mask-repeat: no-repeat; mask-position: 0% 0%, 0% 0%; mask-size: auto, auto; mask-origin: border-box, border-box; mask-clip: border-box, border-box;"',
   'aa "100px 2 / 20px" "wrap" "column-wrap: wrap; column-width: 100px; column-count: 2; ' +
     'column-height: 20px;"',
   'ab "100px 2 / 20px" "column-width: 100px; column-wrap: wrap; column-count: 2; ' +
@@ -272,6 +351,14 @@ const EXPECTED_LOG = [
   'crE "medium" "column-rule-width: medium;"',
   'crF "thin" "column-rule-width: thin;"',
   'crG "medium" "column-rule: medium;"',
+  'mp "0% 0%" "url(\\"pic.png\\")"',
+  'bg rows cover "font-size: 16px; background-size: cover;" calc(50% + 1em) auto "calc(50% + 16px) auto"',
+  'bg position 1em 2em "font-size: 16px; background-position: 1em 2em;" "16px 32px" "font-size: 16px; background-position: center center;"',
+  'bg axes 1em 2em "font-size: 16px; background-position-x: 1em; background-position-y: 2em;" 16px 32px',
+  'bg edges left 1em bottom 2em | "background-position: left 1em bottom 2em;"',
+  'bg calc "0px auto" "21px 20px"',
+  'computed lists "26px calc(50% + 10px)" "0% 0%" "auto" "repeat" "0% 0%"',
+  'computed "none" "none" "16px 32px"',
 ];
 
 let failed = 0;
