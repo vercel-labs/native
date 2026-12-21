@@ -407,14 +407,15 @@ export function placeFileChecked(from: string, to: string, root: string,
 /** Moves a runtime data file into place without following any link: a fresh temporary directory
  *  beside the destination holds the copy (so a filename planted there cannot redirect it), the
  *  destination may not be a symbolic link or a directory, and the destination's directory must
- *  resolve inside the output root. */
-export function installRuntimeDataFile(from: string, to: string, root: string): void {
+ *  resolve inside the output root. `mode`, when given, is the mode the installed file gets: a file
+ *  a build keeps in `.native` is 0600, while one beside an executable is left to the umask. */
+export function installRuntimeDataFile(from: string, to: string, root: string, mode?: number): void {
   const existing = lstatIfPresent(to);
   if (existing !== null) {
     if (existing.isSymbolicLink()) throw new Error(`native: refusing to replace ${to}: it is a symbolic link`);
     if (!existing.isFile()) throw new Error(`native: refusing to replace ${to}: it is not a regular file`);
   }
-  placeFileChecked(from, to, root, { replaceExisting: true });
+  placeFileChecked(from, to, root, { replaceExisting: true, mode });
   rmSync(from, { force: true });
 }
 

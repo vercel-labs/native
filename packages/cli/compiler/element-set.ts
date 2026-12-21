@@ -647,7 +647,8 @@ export function writeElementSet(buildDir: string, set: ElementSet): void {
   const tempDir = mkdtempSync(join(tmpdir(), "native-element-set-"));
   try {
     const temp = join(tempDir, ELEMENT_SET_FILE);
-    writeFileSync(temp, JSON.stringify(set) + "\n");
+    // 0600, the mode every file a build puts in `.native` gets: the rename below carries it there.
+    writeFileSync(temp, JSON.stringify(set) + "\n", { mode: 0o600 });
     placeFileChecked(temp, file, dirname(buildDir));
   } finally {
     rmSync(tempDir, { recursive: true, force: true });

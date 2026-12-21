@@ -16,6 +16,7 @@ import { ensureBuildSubdir, prepareBuildDir, removeBuildPath, writeBuildFile } f
 import { FEATURES_FILE } from "./features.ts";
 import type { AppBuild, SourceLine } from "./build.ts";
 import { appNamesDomLib, classicScriptsTypeChecked, declarationsLoadDomLib, domGlobalsFor, findScriptc, jsxSettings, prepareAnalysisProject, writeBuildTsconfigFor, writeClassicScripts } from "./build.ts";
+import { scriptcCommand } from "./scriptc.ts";
 import { importPath } from "./scripts.ts";
 
 import { ROOT } from "./root.ts";
@@ -169,8 +170,15 @@ export async function runCoverage(appDir: string, entry: string, env: NodeJS.Pro
       answer(report);
     };
     let child;
+    // The compiler twice over: its own path, and on Windows the program its npm shim names, since
+    // a batch file is not a program a process can start.
+    const compiler = scriptcCommand(findScriptc());
+    if (compiler === null) {
+      answer(null);
+      return;
+    }
     try {
-      child = spawn(findScriptc(), ["coverage", entry, "--print=diagnostics"], {
+      child = spawn(compiler.command, [...compiler.args, "coverage", entry, "--print=diagnostics"], {
         cwd: appDir,
         env,
         stdio: ["ignore", "pipe", "pipe"],

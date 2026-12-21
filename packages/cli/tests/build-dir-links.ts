@@ -93,6 +93,40 @@ writeFileSync(join(existing, ".native", "keep.txt"), "kept");
 prepareBuildDir(existing);
 ok("an existing build directory is kept", readFileSync(join(existing, ".native", "keep.txt"), "utf8") === "kept");
 
+// What a build makes is owner-only: the build directory and every directory below it it makes are
+// 0700, and every file it writes there is 0600. A directory that is already there keeps the mode
+// it has, which is the mode the project's own directory was made with.
+const POSIX = process.platform !== "win32";
+/** The permission bits of `path`, as `chmod` spells them. */
+function modeOf(path: string): number {
+  return statSync(path).mode & 0o777;
+}
+if (POSIX) {
+  const owned = appDir("modes");
+  const ownedRoot = prepareBuildDir(owned);
+  ok("a new build directory is owner-only", modeOf(ownedRoot) === 0o700, modeOf(ownedRoot).toString(8));
+  const inspected = ensureBuildSubdir(ownedRoot, ".inspect");
+  ok("the .inspect directory is owner-only", modeOf(inspected) === 0o700, modeOf(inspected).toString(8));
+  const nested = ensureBuildSubdir(ownedRoot, "src/deps");
+  ok("a directory made below it is owner-only", modeOf(nested) === 0o700, modeOf(nested).toString(8));
+  writeBuildFile(ownedRoot, join(ownedRoot, "dev.json"), "{}");
+  ok("a file it writes is owner-only", modeOf(join(ownedRoot, "dev.json")) === 0o600, modeOf(join(ownedRoot, "dev.json")).toString(8));
+  writeBuildFile(ownedRoot, join(inspected, "req-1.json"), "{}");
+  ok("a file in .inspect is owner-only", modeOf(join(inspected, "req-1.json")) === 0o600,
+    modeOf(join(inspected, "req-1.json")).toString(8));
+  const copiedFrom = join(work, "mode-source.ts");
+  writeFileSync(copiedFrom, "export const a = 1;\n");
+  copyIntoBuildDir(ownedRoot, copiedFrom, join(nested, "copy.ts"));
+  ok("a copied file is owner-only", modeOf(join(nested, "copy.ts")) === 0o600, modeOf(join(nested, "copy.ts")).toString(8));
+
+  const keptMode = appDir("modes-kept");
+  mkdirSync(join(keptMode, ".native"), { recursive: true });
+  chmodSync(join(keptMode, ".native"), 0o755);
+  prepareBuildDir(keptMode);
+  ok("an existing build directory keeps its mode", modeOf(join(keptMode, ".native")) === 0o755,
+    modeOf(join(keptMode, ".native")).toString(8));
+}
+
 // A link at `.native` is refused before any write, whether it points outside the app, at another
 // directory inside it, or nowhere at all; so is a regular file at that name.
 const linkedOutsideTarget = join(work, "linked-outside-target");

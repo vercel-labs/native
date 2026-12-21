@@ -23,7 +23,7 @@ import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
 import { BuildCache, cacheEnabled, fastKey, hashText, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
 import { FEATURES_FILE, FEATURES_SPECIFIER, below, featuresSource, scanFeatures, sourceUsesFileFeatures, transparentRenderer, type FeatureScan, type Source as FeatureSource } from "./features.ts";
-import { findScriptc } from "./scriptc.ts";
+import { findScriptc, scriptcCommand } from "./scriptc.ts";
 export { findScriptc } from "./scriptc.ts";
 import { PAGE_TABLES_DIR, PAGE_TABLES_FILE } from "../shared/page-tables.ts";
 import { writeUpdateConfig } from "./updates.ts";
@@ -60,19 +60,6 @@ function scriptcEnv(): NodeJS.ProcessEnv {
   if (options !== undefined && /--max-old-space-size/.test(options)) return process.env;
   const heap = `--max-old-space-size=${scriptcHeapMb()}`;
   return { ...process.env, NODE_OPTIONS: options === undefined || options.trim() === "" ? heap : `${options} ${heap}` };
-}
-
-/** Whether a resolved compiler is a batch shim, which only a shell can start. */
-function isBatchShim(path: string): boolean {
-  const lower = path.toLowerCase();
-  return lower.endsWith(".cmd") || lower.endsWith(".bat");
-}
-
-/** One argument as a batch file's command line wants it: quoted, with quotes it carries escaped
- *  the way the C runtime parses them back. */
-function batchQuote(arg: string): string {
-  if (arg !== "" && !/[ "'\t]/.test(arg)) return arg;
-  return '"' + arg.replace(/(\\*)"/g, '$1$1\\"') + '"';
 }
 
 /** A module specifier, either `from "x"`, `import "x"` or `import("x")`. */
@@ -3324,17 +3311,16 @@ export interface ScriptcResult {
  *  is written instead of collecting it: that is what lets the build follow its phases while the
  *  compiler works. A timing line is only taken out of the output when a reader takes it. */
 function runStreaming(command: string, args: string[], env: NodeJS.ProcessEnv | undefined,
-  onTiming?: (event: TimingEvent) => void, batch = false): Promise<ScriptcResult> {
+  onTiming?: (event: TimingEvent) => void): Promise<ScriptcResult> {
   return new Promise((resolve) => {
     let child;
     try {
       // The options are a literal here: the CLI is compiled by scriptc, which reads the call's
-      // shape at compile time (SC2020). `batch` is set only for a Windows batch shim, whose
-      // command line cmd must see verbatim.
+      // shape at compile time (SC2020). No shell is involved: the program is started by its own
+      // path and every argument is handed over as one element of an array.
       child = spawn(command, args, {
         stdio: ["ignore", "pipe", "pipe"],
         env: env === undefined ? process.env : { ...process.env, ...env },
-        windowsVerbatimArguments: batch,
       });
     } catch (error) {
       resolve({ status: null, stdout: "", stderr: "", error: error as Error });
@@ -3370,9 +3356,10 @@ function runStreaming(command: string, args: string[], env: NodeJS.ProcessEnv | 
 }
 
 /**
- * Runs the scriptc command with `args`, as the build does: the compiler from findScriptc(), with
- * the batch shim a shell needs on Windows. `env` adds to the environment for this run. When
- * `onTiming` is given, scriptc's SCRIPTC_TIMING lines are passed to it rather than collected.
+ * Runs the scriptc command with `args`, as the build does: the compiler from findScriptc(), which
+ * is the program itself or, for an npm batch shim on Windows, the program the shim names (see
+ * scriptcCommand). `env` adds to the environment for this run. When `onTiming` is given, scriptc's
+ * SCRIPTC_TIMING lines are passed to it rather than collected.
  */
 export async function runScriptc(args: string[], env?: NodeJS.ProcessEnv,
   onTiming?: (event: TimingEvent) => void): Promise<ScriptcResult> {
@@ -3380,14 +3367,12 @@ export async function runScriptc(args: string[], env?: NodeJS.ProcessEnv,
   // The compiler's warnings for a large program (the whole SDK runtime) run past a megabyte. A
   // spawnSync had to be given a maxBuffer well above its 1 MB default to keep them; this reader
   // streams and keeps every line, so nothing is truncated at any size.
-  if (isBatchShim(scriptcPath)) {
-    // cmd strips the first and last quote of a /c line that starts with one, so the line carries a
-    // wrapping pair of its own: without it the trailing arguments are cut off and the compiler
-    // sees no command at all.
-    const command = '"' + [batchQuote(scriptcPath), ...args.map(batchQuote)].join(" ") + '"';
-    return runStreaming(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", command], env, onTiming, true);
+  const scriptc = scriptcCommand(scriptcPath);
+  if (scriptc === null) {
+    return { status: null, stdout: "", stderr: "",
+      error: new Error(`native: cannot start the compiler at ${scriptcPath}: its batch file names no program`) };
   }
-  return runStreaming(scriptcPath, args, env, onTiming);
+  return runStreaming(scriptc.command, [...scriptc.args, ...args], env, onTiming);
 }
 
 /** Links scriptc's contract types into a build directory, so generated code resolves them from
@@ -3592,8 +3577,9 @@ function writeCanvasFeatures(buildDir: string, text: string): void {
   const scratch = mkdtempSync(join(tmpdir(), "native-canvas-features-"));
   try {
     const temp = join(scratch, "canvas-features.ts");
-    writeFileSync(temp, text);
-    installRuntimeDataFile(temp, join(buildDir, "canvas-features.ts"), buildDir);
+    // 0600, the mode every file a build keeps in `.native` gets; the copy into place carries it.
+    writeFileSync(temp, text, { mode: 0o600 });
+    installRuntimeDataFile(temp, join(buildDir, "canvas-features.ts"), buildDir, 0o600);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
