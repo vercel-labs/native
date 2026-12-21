@@ -638,6 +638,26 @@ export function now(): number {
   return clock;
 }
 
+/**
+ * The document's timeline: the clock every CSS animation, CSS transition and script animation
+ * runs on. A page reads `document.timeline.currentTime` to see the time of the last frame and to
+ * tell one frame from the next, as WPT's animation helpers do.
+ */
+export class DocumentTimeline {
+  get [Symbol.toStringTag](): string { return "DocumentTimeline"; }
+  /** The time of the frame being applied, in ms since the document's clock started at zero. */
+  get currentTime(): number {
+    return clock;
+  }
+  /** A document timeline runs for as long as its document does, so it has no duration. */
+  get duration(): number | null {
+    return null;
+  }
+}
+
+/** The timeline a document's animations share: every read of `document.timeline` answers it. */
+export const documentTimeline: DocumentTimeline = new DocumentTimeline();
+
 // ---------------------------------------------------------------------------
 // Keyframes
 
@@ -1049,19 +1069,62 @@ function copyBase(el: Element, st: AnimState): void {
 }
 
 /**
- * Whether the element's own values can move between style passes: a declared transition or
- * animation list, or one running (a script animation included). A pass that would otherwise leave
- * the element's style alone has to compute it when this holds, since only a compute compares the
- * values a transition or animation starts from.
+ * Whether one of the values `mask` names can start or feed something this element transitions,
+ * animates or has a script animation for. A pass that leaves the element's own cascade alone — the
+ * inherited-only fast path, a descendant of a line whose font moved — only has to compute the
+ * element when a value it moved is one the element transitions or animates; the rest are copied
+ * to it as inherited values, as a browser's inherited-only recalc does. (The state is made by the
+ * element's first style pass, so a box without one has never had a style to compare against: its
+ * first style starts its transitions and animations from scratch.) Note that every element's
+ * animation-name list has one entry, `none`, so only a run that exists moves anything.
  */
-export function elementMoves(el: Element): boolean {
-  // The state is made by the element's first style pass, so a box without one has never had a
-  // style to compare against: its first style starts its transitions and animations from scratch.
-  // (The compiled style array can be pre-sized, so its length says nothing about that.)
+export function elementMovesFor(el: Element, mask: Uint32Array): boolean {
   const st = states.get(el);
-  if (st === undefined) return false;
-  if (st.trans.length > 0 || st.anims.length > 0 || st.script.length > 0) return true;
-  return el.sv[P.P_TRANSITION_PROPERTY] !== -1 || el.sv[P.P_ANIMATION_NAME] !== -1;
+  if (st !== undefined) {
+    for (const t of st.trans) if (t !== null && hasBit(mask, t.p)) return true;
+    for (const a of st.anims) if (a !== null && runMovesMask(a, mask)) return true;
+    for (const a of st.script) if (a !== null && runMovesMask(a, mask)) return true;
+  }
+  // A declaration that would start moving a value the pass changed: a transition that names it
+  // (or `all`) with a duration, or an animation, whose keyframes this can't read from here — one
+  // is a list whose keyframes may name any property.
+  if (el.sv[P.P_ANIMATION_NAME] !== -1) return true;
+  if (el.sv[P.P_TRANSITION_PROPERTY] !== -1) {
+    const props = items(el, P.P_TRANSITION_PROPERTY);
+    const durs = items(el, P.P_TRANSITION_DURATION);
+    for (let p = 0; p < P.PROP_COUNT; p++) {
+      if (!hasBit(mask, p)) continue;
+      const i = transitionIndex(props, p);
+      if (i >= 0 && cycle(durs, i) > 0) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The inherited-only fast path copied new inherited values to the element without computing it.
+ * A transition compares the value it moves with the cascade's last one (st.base), so the copy is
+ * that new baseline: a later compute must not start a transition for a move the fast path already
+ * made. A mask property this element transitions never reaches here (elementMovesFor says so).
+ */
+export function noteCopiedInherited(el: Element, copied: readonly number[]): void {
+  const st = states.get(el);
+  if (st === undefined) return;
+  for (const p of copied) {
+    st.base[p] = el.sv[p];
+    st.baseU[p] = el.su[p];
+  }
+}
+
+/** Whether one of these properties is set in a bitset. */
+function hasBit(bits: Uint32Array, p: number): boolean {
+  return (bits[p >>> 5] & (1 << (p & 31))) !== 0;
+}
+
+/** Whether a keyframe run moves one of the properties a bitset names. */
+function runMovesMask(run: KeyframeRun, mask: Uint32Array): boolean {
+  for (const p of run.props) if (hasBit(mask, p)) return true;
+  return false;
 }
 
 /**
@@ -1386,32 +1449,36 @@ const outV: number[] = [];
 const outU: number[] = [];
 const outIndex = new Int32Array(P.PROP_COUNT);
 const outSeen = new Int32Array(P.PROP_COUNT);
-let outStamp = 0;
-let outCount = 0;
+// The frame's stamp and count live in one const object, not in module-level let bindings: this
+// module is part of an import cycle with dom.ts and style.ts, and the runtime's compiler refuses
+// a module-level let that such a cycle can reach before its declaration runs (SC1016). A const
+// object is initialized with the module's other consts, so the cycle has nothing to be unsure of.
+const outState = { stamp: 0, count: 0 };
 
 function outBegin(): void {
-  outStamp++;
-  if (outStamp === 0x7fffffff) {
+  outState.stamp++;
+  if (outState.stamp === 0x7fffffff) {
     outSeen.fill(0);
-    outStamp = 1;
+    outState.stamp = 1;
   }
-  outCount = 0;
+  outState.count = 0;
 }
 
 /** Files a value: a later one for the same property replaces the earlier, as the cascade of runs does. */
 function addValue(p: number, v: number, u: number): void {
-  if (outSeen[p] === outStamp) {
+  if (outSeen[p] === outState.stamp) {
     const i = outIndex[p];
     outV[i] = v;
     outU[i] = u;
     return;
   }
-  outSeen[p] = outStamp;
-  outIndex[p] = outCount;
-  outP[outCount] = p;
-  outV[outCount] = v;
-  outU[outCount] = u;
-  outCount++;
+  const i = outState.count;
+  outSeen[p] = outState.stamp;
+  outIndex[p] = i;
+  outP[i] = p;
+  outV[i] = v;
+  outU[i] = u;
+  outState.count = i + 1;
 }
 
 /** The direction-adjusted progress of one iteration. */
@@ -1880,12 +1947,14 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
     }
     if (P.INHERITED.indexOf(p) >= 0) inherited = true;
   };
-  for (let i = 0; i < outCount; i++) {
+  const count = outState.count;
+  const stamp = outState.stamp;
+  for (let i = 0; i < count; i++) {
     const p = outP[i];
     if (el.sv[p] !== outV[i] || el.su[p] !== outU[i]) moved(p);
   }
   for (const p of st.props) {
-    if (outSeen[p] === outStamp) continue;
+    if (outSeen[p] === stamp) continue;
     if (el.sv[p] !== st.base[p] || el.su[p] !== st.baseU[p]) {
       el.sv[p] = st.base[p];
       el.su[p] = st.baseU[p];
@@ -1895,7 +1964,7 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
   st.props.length = 0;
   // An animated value can be a font setting, so the node's remembered run goes with it.
   el.featValid = false;
-  for (let i = 0; i < outCount; i++) {
+  for (let i = 0; i < count; i++) {
     const p = outP[i];
     el.sv[p] = outV[i];
     el.su[p] = outU[i];
