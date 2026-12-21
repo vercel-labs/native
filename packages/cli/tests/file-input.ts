@@ -279,15 +279,19 @@ check("a download mark leaves out an address too long to repeat",
   downloadMark("https://example.com/" + "a".repeat(3000)).indexOf("HostUrl=") < 0);
 check("only Windows records a download's zone",
   marksDownloads("win32") && !marksDownloads("darwin") && !marksDownloads("linux"));
-const marked = join(fixtures, "marked.txt");
+// The files sit beside the run's own directory: the fixtures folder is made further down, and a
+// mark is about the file, not about where it is.
+const marked = join(dir, "marked.txt");
 writeFileSync(marked, "bytes");
 await markDownloadedFile(marked, "https://example.com/marked.txt", "win32");
 same("a marked download carries the zone in its Zone.Identifier stream",
   readFileSync(marked + ":Zone.Identifier", "utf8"), "[ZoneTransfer]\nZoneId=3\nHostUrl=https://example.com/marked.txt\n");
-const unmarked = join(fixtures, "unmarked.txt");
+const unmarked = join(dir, "unmarked.txt");
 writeFileSync(unmarked, "bytes");
-await markDownloadedFile(unmarked, "https://example.com/unmarked.txt", process.platform);
-check("this platform writes no zone stream beside the saved file", !existsSync(unmarked + ":Zone.Identifier"));
+// A platform without the mark is named rather than taken from the host, so this holds on Windows
+// too, where the same call would write the stream.
+await markDownloadedFile(unmarked, "https://example.com/unmarked.txt", "darwin");
+check("a platform without the mark writes no zone stream beside the saved file", !existsSync(unmarked + ":Zone.Identifier"));
 
 mkdirSync(fixtures, { recursive: true });
 const alpha = join(fixtures, "alpha.txt");
