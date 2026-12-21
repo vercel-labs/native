@@ -108,17 +108,22 @@ export function isPlatformSource(source: string, hostDir: string, platform: Node
 }
 
 /** Every source a build compiles into the host, the platform's own first. A build links the file
- *  dialogs only when the app can open a picker (`withPickers`); everything else is shared. */
+ *  dialogs only when the app can open a picker (`withPickers`), and the File System Access API's
+ *  folder handles only when the app can hold one (`withFsa`); everything else is shared. */
 
 export function hostSources(hostDir: string, platform: NodeJS.Platform = process.platform,
-                             target = buildTarget(), withPickers: boolean = true): string[] {
+                             target = buildTarget(), withPickers: boolean = true,
+                             withFsa: boolean = withPickers): string[] {
   const sources = [hostSource(hostDir, platform, target)];
-  if (withPickers) {
+  if (withPickers || withFsa) {
     sources.push(pickerSource(hostDir, platform, target));
     // The folder walk is only reachable from the file features; an app without them links none
     // of it, just as it links none of the picker.
     sources.push(join(hostDir, "file-walk.c"));
   }
+  // A folder handle is the File System Access API's own code: an app that can open a picker but
+  // never holds a handle links none of it, just as it links none of a feature it never calls.
+  if (withFsa) sources.push(join(hostDir, "fsa-dir.c"));
   sources.push(...HOST_COMMON_SOURCES.map((name) => join(hostDir, name)));
   if (buildingWindows(platform, target)) {
     for (const name of WINDOWS_COMPOSITOR_SOURCES) sources.push(join(hostDir, name));

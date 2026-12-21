@@ -3453,8 +3453,9 @@ interface HostObjectsPlan {
   note: string;
 }
 
-function hostObjectsPlan(buildDir: string, withPickers: boolean = true): HostObjectsPlan {
-  const sources = hostSources(HOST, process.platform, buildTarget(), withPickers);
+function hostObjectsPlan(buildDir: string, withPickers: boolean = true,
+                         withFsa: boolean = withPickers): HostObjectsPlan {
+  const sources = hostSources(HOST, process.platform, buildTarget(), withPickers, withFsa);
   // The macOS host includes the compositor's shaders as a header this prepares: the metallib
   // the app carries, or the source it compiles when the build had no Metal toolchain.
   const shaders = buildingWindows() ? null : prepareMetalShaders(HOST, buildDir);
@@ -3486,8 +3487,9 @@ export function hostBuildKey(buildDir: string): string {
 /** Compiles the host objects into `buildDir` when the keyed ones aren't there, and writes the
  *  host's ffi.json beside them. `extraLibrary` is another object the link takes (the Windows app
  *  icon's resource). Answers the objects. */
-export function buildHostObjects(buildDir: string, extraLibrary: string | null = null, withPickers: boolean = true): string[] {
-  const { sources, objects, builds, key, note } = hostObjectsPlan(buildDir, withPickers);
+export function buildHostObjects(buildDir: string, extraLibrary: string | null = null,
+                                 withPickers: boolean = true, withFsa: boolean = withPickers): string[] {
+  const { sources, objects, builds, key, note } = hostObjectsPlan(buildDir, withPickers, withFsa);
   if (note !== "") {
     process.stderr.write(`native: ${note}; the app will compile the shaders when it starts\n`);
   }
@@ -3518,9 +3520,14 @@ export function buildHostObjects(buildDir: string, extraLibrary: string | null =
   }
   const manifest = JSON.parse(readFileSync(join(HOST, "ffi.json"), "utf8"));
   // A build that can't open a picker doesn't name the dialog functions in its manifest: their
-  // host code isn't linked, and nothing in the program calls them.
+  // host code isn't linked, and nothing in the program calls them. A build that can't hold a
+  // folder handle names none of its calls for the same reason.
   if (!withPickers) {
-    manifest.functions = manifest.functions.filter((f: { name: string }) => !/^hostPick(Open|Save|Dir)$/.test(f.name) && f.name !== "hostDirWalk");
+    manifest.functions = manifest.functions.filter((f: { name: string }) =>
+      !/^hostPick(Open|Save|Dir)$/.test(f.name) && f.name !== "hostDirWalk");
+  }
+  if (!withFsa) {
+    manifest.functions = manifest.functions.filter((f: { name: string }) => !/^hostFsa/.test(f.name));
   }
   manifest.libraries = objects;
   if (extraLibrary !== null) manifest.libraries.push(extraLibrary);
@@ -3865,7 +3872,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   progress?.phase("host");
   const iconObject = buildingWindows() && info !== null && info.icon !== null && info.icon.type === "image/png"
     ? windowsIconObject(buildDir, info.icon.source) : null;
-  buildHostObjects(buildDir, iconObject, needsPickers || needsFsa);
+  buildHostObjects(buildDir, iconObject, needsPickers || needsFsa, needsFsa);
 
   // The program is written; only the page's tables are missing from it, since a release build
   // carries them as data. A build whose program is byte for byte the one the executable at this

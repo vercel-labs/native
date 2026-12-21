@@ -21,7 +21,7 @@ function same(name: string, got: unknown, want: unknown): void {
 }
 
 const PAGE = `<!doctype html>
-<html><head><meta charset="utf-8"><meta name="native-window" content="width=400, height=300"><style>
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=400, height=460"><style>
 body { margin: 0; }
 button { position: absolute; left: 10px; width: 100px; height: 24px; }
 #open { top: 10px; } #save { top: 44px; } #dir { top: 78px; }
@@ -30,6 +30,7 @@ button { position: absolute; left: 10px; width: 100px; height: 24px; }
 #order { top: 180px; left: 220px; } #fail { top: 214px; left: 220px; }
 #keep { top: 248px; left: 220px; }
 #create { top: 282px; } #dirswap { top: 282px; left: 220px; }
+#stale { top: 316px; } #stale-write { top: 316px; left: 220px; }
 #drop { position: absolute; left: 10px; top: 130px; width: 200px; height: 60px; background: #eeeeee; }
 </style></head><body>
 <button id="open">open</button>
@@ -45,6 +46,8 @@ button { position: absolute; left: 10px; width: 100px; height: 24px; }
 <button id="keep">keep</button>
 <button id="create">create</button>
 <button id="dirswap">dirswap</button>
+<button id="stale">stale</button>
+<button id="stale-write">stale-write</button>
 <div id="drop">drop here</div>
 <script src="app.ts"></script>
 </body></html>`;
@@ -203,6 +206,33 @@ document.getElementById("dirswap")!.addEventListener("click", () => {
     return new Promise<void>((resolve) => setTimeout(resolve, 300)).then(() => dir.keys().next());
   }).then((r: any) => log("dirswap listed " + r.value))
     .catch((e: Error) => log("dirswap err " + e.message.split(":")[0]));
+});
+
+// A file handle taken before its folder was replaced answers for the folder it was made in: once
+// the folder (or an ancestor of it) is a link to a folder nobody chose, the read is refused
+// instead of handing over what the link names.
+document.getElementById("stale")!.addEventListener("click", () => {
+  showDirectoryPicker().then((dir: any) => {
+    return dir.getFileHandle("doc.txt").then((f: any) => {
+      log("stale got");
+      return new Promise<void>((resolve) => setTimeout(resolve, 300)).then(() => f.getFile());
+    }).then((file: any) => file.text())
+      .then((text: any) => log("stale text " + text))
+      .catch((e: Error) => log("stale err " + e.message.split(":")[0]));
+  }).catch((e: any) => fail("stale top", e));
+});
+
+// The same, for a write: the entry the link names keeps its bytes, and the write is refused.
+document.getElementById("stale-write")!.addEventListener("click", () => {
+  showDirectoryPicker().then((dir: any) => {
+    return dir.getFileHandle("doc.txt").then((f: any) => {
+      log("stale write got");
+      return new Promise<void>((resolve) => setTimeout(resolve, 300))
+        .then(() => f.createWritable())
+        .then((w: any) => w.write("HIJACKED").then(() => w.close()));
+    }).then(() => log("stale wrote"))
+      .catch((e: Error) => log("stale write err " + e.message.split(":")[0]));
+  }).catch((e: any) => fail("stale write top", e));
 });
 
 document.getElementById("drop")!.addEventListener("dragover", (event: any) => {
@@ -448,6 +478,51 @@ if (linkMade) {
   const dirSwapText = dirSwap.lines.join("\n");
   check("a folder replaced after the pick is refused",
     dirSwapText.indexOf("dirswap err NotFoundError") >= 0, dirSwapText);
+}
+
+// A handle whose folder is replaced by a link answers for the folder it was made in: a read is
+// refused instead of handing over what the link names, and a write leaves that file's bytes alone.
+// The replacement goes through the folder itself in one run and through an ancestor in the other,
+// which is the form a check of the last name alone misses.
+for (const through of ["the folder", "an ancestor"]) {
+  for (const action of ["#stale", "#stale-write"]) {
+    const root = join(fixtures, `${through === "the folder" ? "stale-folder" : "stale-ancestor"}-${action.slice(1)}`);
+    const share = join(root, "share");
+    const picked = through === "the folder" ? share : join(share, "picked");
+    const privateDir = join(root, "private");
+    // What the page never chose: the same file name, holding other bytes.
+    const privateDoc = through === "the folder" ? join(privateDir, "doc.txt") : join(privateDir, "picked", "doc.txt");
+    mkdirSync(picked, { recursive: true });
+    mkdirSync(through === "the folder" ? privateDir : join(privateDir, "picked"), { recursive: true });
+    writeFileSync(join(picked, "doc.txt"), "mine");
+    writeFileSync(privateDoc, "PRIVATE");
+    // The picked folder's path (or the folder above it) is renamed aside and a link to a folder the
+    // page never chose takes its name.
+    let swapped = false;
+    const swap = (): void => {
+      try { renameSync(share, join(root, "share-aside")); } catch {}
+      try { symlinkSync(privateDir, share); swapped = true; } catch {}
+    };
+    const what = action === "#stale" ? "a read" : "a write";
+    const marker = action === "#stale" ? "stale got" : "stale write got";
+    const run1 = await runWithSwap(exe, { NATIVE_PICKER_FILES: picked }, marker, swap, 8000,
+      `click ${action} | wait 1500`);
+    for (const line of run1.lines) console.log(`     got ${line}`);
+    const text = run1.lines.join("\n");
+    if (!swapped) {
+      check(`${what} after ${through} became a link is refused (no links here)`, true);
+      continue;
+    }
+    if (action === "#stale") {
+      check(`a read after ${through} became a link is refused`,
+        text.indexOf("stale err NotFoundError") >= 0 && text.indexOf("PRIVATE") < 0, text);
+    } else {
+      check(`a write after ${through} became a link is refused`,
+        text.indexOf("stale write err") >= 0 && text.indexOf("stale wrote") < 0, text);
+      check(`and the file the link names keeps its bytes (${through})`,
+        readFileSync(privateDoc, "utf8") === "PRIVATE", JSON.stringify(readFileSync(privateDoc, "utf8")));
+    }
+  }
 }
 
 const orderOut = join(fixtures, "order.txt");
