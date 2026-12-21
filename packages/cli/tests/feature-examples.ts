@@ -11,6 +11,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { exampleNames } from "../scripts/example-selection.ts";
 import { openApp, vendorSources } from "../compiler/build.ts";
 import { scanFeatures, transparentRenderer, type Source } from "../compiler/features.ts";
 
@@ -74,7 +75,7 @@ function scanExample(appDir: string): { fileInput: boolean; dropFiles: boolean; 
 
 const names = process.argv.slice(2).length > 0
   ? process.argv.slice(2)
-  : readdirSync(EXAMPLES, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
+  : exampleNames(join(EXAMPLES, ".."));
 
 /** The examples that keep the file-input feature: the page's own innerHTML snapshots, three.js
  *  returning a parsed document (its nodes can still be adopted by its caller), and the UI SDK
