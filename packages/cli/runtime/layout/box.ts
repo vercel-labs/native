@@ -1,7 +1,7 @@
 // layoutBox: sizes one box and dispatches to block, inline or flex layout for its contents.
 
 import * as P from "../../shared/props.ts";
-import { Node, Element, HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement, hasLineFragment, controlKind, CONTROL_CHECKBOX, CONTROL_RADIO, CONTROL_RANGE, boxKids } from "../dom.ts";
+import { Node, Element, HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement, hasLineFragment, controlKind, CONTROL_CHECKBOX, CONTROL_RADIO, CONTROL_RANGE, CONTROL_FILE, boxKids } from "../dom.ts";
 import { isFlexContainer, isGridContainer, isLanesContainer, isRowDirection, isRtl, isVerticalText, lineHeightPx, usedWritingMode } from "../style.ts";
 import { layoutBlock } from "./block.ts";
 import { aspectH, aspectRatio, aspectW, blockStartBorder, borderLeft, borderTop, boundedRatioH, clampH, clampOrthoWidth, clampW, clipsX, clipsY, containsBlock, display, hasNaturalSize, hasOwnText, inlineStartBorder, intrinsicBoxW, intrinsicSize, isBfcRoot, isScroller, isFloat, isIntrinsicSize, isOutOfFlow, isReplaced, len, marginH, marginV, padH, padV, place, propagatesBodyOverflow, relativeOffset, sizeUnit, specH, specW, stretchFill, viewport, zeroIfNaN } from "./box-model.ts";
@@ -10,6 +10,8 @@ import { gridIntrinsicWidth, gridLanesShrinkWidth, gridShrinkWidth, layoutGrid, 
 import { isMulticol, layoutMulticol } from "./multicol.ts";
 import { FloatCtx, Flow } from "./floats.ts";
 import { elideOverflowText, hasInlineContent, layoutOwnText } from "./inline.ts";
+import { fileInputHooks } from "../feature-hooks.ts";
+import { FEATURE_FILE_INPUT } from "@native/features";
 import { clampScroll, clampScrollOf } from "./geometry.ts";
 import { placeNestedOutOfFlow, placeOutOfFlow, growTransformedOverflow } from "./positioned.ts";
 import { isQuirks } from "../quirk.ts";
@@ -542,7 +544,8 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
       // is. A text field is one line tall.
       const kind = controlKind(el.type);
       h = kind === CONTROL_CHECKBOX || kind === CONTROL_RADIO ? 13
-        : kind === CONTROL_RANGE ? 16 : lineHeightPx(el);
+        : kind === CONTROL_RANGE ? 16
+        : FEATURE_FILE_INPUT && kind === CONTROL_FILE ? (fileInputHooks()?.height(el) ?? lineHeightPx(el)) : lineHeightPx(el);
     } else if (el instanceof HTMLTextAreaElement) {
       // The field's text wraps inside its box, and the rows attribute gives the box a height of its
       // own: the text scrolls once it is longer than that.
