@@ -342,7 +342,8 @@ export function parseHtml(src: string, file: string, diags: Diagnostics, kind: "
         if (src.startsWith("/>", j)) { selfClosing = true; j += 2; break; }
         let k = j;
         while (k < src.length && /[^\s=/>]/.test(src[k])) k++;
-        const name = src.slice(j, k).toLowerCase();
+        // HTML attribute names fold ASCII case only: a non-ASCII letter keeps its case.
+        const name = src.slice(j, k).replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
         j = k;
         while (/\s/.test(src[j])) j++;
         let value = "";

@@ -3,7 +3,7 @@
 // element's custom properties are known). Custom property names are case-sensitive.
 
 /** Index just past the string starting at `i` (a quote); unterminated strings end the input. */
-function skipString(s: string, i: number): number {
+export function skipString(s: string, i: number): number {
   const q = s[i];
   for (let j = i + 1; j < s.length; j++) {
     if (s[j] === "\\") j++;
@@ -44,7 +44,7 @@ export function setEnvironmentVariable(name: string, value: string): void {
 }
 
 /** The index of the ")" matching the "(" at `open`, or -1. Strings and nested parentheses count. */
-function closeOf(s: string, open: number): number {
+export function closeOf(s: string, open: number): number {
   let depth = 0;
   for (let i = open; i < s.length; i++) {
     const ch = s[i];
@@ -66,7 +66,7 @@ function closeOf(s: string, open: number): number {
 }
 
 /** The index of the first top-level "," in `s`, or -1. */
-function commaOf(s: string): number {
+export function commaOf(s: string): number {
   let depth = 0;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
@@ -86,7 +86,7 @@ function commaOf(s: string): number {
 }
 
 /** Is `ch` a name character in a CSS identifier (ASCII letter, digit, dash, underscore, non-ASCII)? */
-function nameChar(ch: string): boolean {
+export function nameChar(ch: string): boolean {
   return /[A-Za-z0-9_\-]/.test(ch) || ch.charCodeAt(0) >= 0x80;
 }
 
