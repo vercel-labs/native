@@ -1,0 +1,17 @@
+{
+  "name": "@native/features",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The runtime feature constants for a program that is not built as an app: every optional feature is on. An app build maps this module to its generated features module instead.",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts"
+  ]
+}
