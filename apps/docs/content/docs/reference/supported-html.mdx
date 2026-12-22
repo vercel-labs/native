@@ -8,7 +8,11 @@ description: "The HTML, selectors, generated content, lists and document modes t
 Native SDK supports block, inline and inline-block elements, mixed text and inline content (`<b>`, `<em>`, `<a>`,
 `<code>`, `<mark>`, `<s>`, `<u>`, `<br>`, …), `<input>` (text and password, with `checkbox`, `radio` and `range`
 drawn as widgets: a ticked box, a chosen radio dot and a slider whose thumb a click, a drag or the arrow keys
-move, `appearance: none` handing the box to the author, and `hidden` taking no space), `<img src>` (decoded with ImageIO,
+move, `appearance: none` handing the box to the author, and `hidden` taking no space; `file` drawn as Chrome
+draws it — a Choose File button (`Choose Files` for `multiple` and `webkitdirectory`) in the style a
+`::file-selector-button` rule gives it, and beside it "No file chosen", the chosen file's name or the number
+of files — whose click opens the system's open dialog filtered by `accept`, taking what it returns as a real
+`FileList` with `input` and `change` on a choice and `cancel` on a dismissed dialog), `<img src>` (decoded with ImageIO,
 so PNG, JPEG, GIF and the other formats it reads, with the EXIF orientation applied unless `image-orientation: none` says otherwise;
 the file is resolved at build time, next to the page or against the site root for a URL starting with `/`,
 and copied into the app's bundle at the place the page names it), `<link rel=stylesheet>` (a sheet is read from a local file at build time;
@@ -32,7 +36,7 @@ and specificity follows the spec (`:is()`/`:not()`/`:has()` use their most speci
 unless a script restructures the tree. The rest are matched right to left at runtime, and attribute changes restyle. A rule's subject may end in `::before`,
 `::after`, `::marker` (or the legacy `:before`/`:after`) or `::placeholder`, which styles the element's generated box
 (`::placeholder` styles the text a text field draws while it is empty);
-pseudo-elements count for one extra unit of specificity and aren't allowed anywhere else in a selector. `::file-selector-button` is valid and styles nothing (there is no file input to draw one). `:host` in a document's sheet is valid too, and matches nothing: only a shadow tree's own sheet has a host to style.
+pseudo-elements count for one extra unit of specificity and aren't allowed anywhere else in a selector. `::file-selector-button` styles the button a file input draws (its background, border, padding, radius, font and colour), and a rule on any other element matches nothing. `:host` in a document's sheet is valid too, and matches nothing: only a shadow tree's own sheet has a host to style.
 `::first-line` and `::first-letter` paint the block's own first formatted line and its first glyph in
 their own `color` and `background-color` (the line's background fills the line box). A `::first-line`
 that changes the line's metrics — font, letter-spacing, word-spacing, line-height — lays the first
