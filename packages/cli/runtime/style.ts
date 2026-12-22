@@ -26,7 +26,7 @@ import { fitsSyntax } from "../shared/css/syntax.ts";
 import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
 import { textRunDependence } from "./text-runs.ts";
 import { animatedCustoms, animatedFontSize, animatedLineHeight, elementMovesFor, forgetAnimationState, noteComputed, noteCopiedInherited } from "./animation.ts";
-import { computeTrackListLh } from "./grid.ts";
+import { computeTrackListLh, trackListHasLh } from "./grid.ts";
 import { rootFontSize } from "./root-size.ts";
 import { INITIAL_V, INITIAL_U, INHERITS } from "./initial-values.ts";
 import { incremental, invalidateStyle, invalidateStyleOf, noteLayoutInputs, noteQueriedContainer, queriedContainers, textVersion, setRestyleRootFor, setSubtreeRestyleCheck, startUnsupportedCount, takeIdentityChange } from "./invalidation.ts";
@@ -1419,6 +1419,24 @@ function noteDeclared(el: Element, p: number): void {
 function noteDependency(el: Element, p: number): void {
   if (el.inhDepends === null) el.inhDepends = new Uint32Array(PROP_WORDS);
   setPropBit(el.inhDepends, p);
+}
+
+/**
+ * Notes that a length of the element's own was computed from its line height, which is what an lh
+ * unit is: the inherited-only fast path can copy a moved line height to the element, but only a
+ * compute turns the value into the length again. The length also rests on the font size and face
+ * that decide a number or a `normal` line height, and every one of those inherits.
+ */
+function noteLineHeightDependency(el: Element): void {
+  noteDependency(el, P.P_LINE_HEIGHT);
+  noteDependency(el, P.P_FONT_SIZE);
+  noteDependency(el, P.P_FONT_FAMILY);
+  noteDependency(el, P.P_FONT_FAMILY_LIST);
+  noteDependency(el, P.P_FONT_WEIGHT);
+  noteDependency(el, P.P_FONT_STYLE);
+  noteDependency(el, P.P_FONT_STRETCH);
+  noteDependency(el, P.P_FONT_SYNTHESIS_WEIGHT);
+  noteDependency(el, P.P_FONT_SYNTHESIS_STYLE);
 }
 
 /** A declaration of `p` that takes its value from the parent rather than naming one. */
@@ -3077,38 +3095,21 @@ function computeStyleCoreInner(el: Node, parent: Node | null): PrepassNode | nul
     // The used line height is the parent's, which an inherited size, family, weight, style or
     // stretch moves when it is a number or `normal`: every one of them picks the face whose
     // metrics decide the line, so each is a dependency of the length.
-    if (el instanceof Element) {
-      noteDependency(el, P.P_LINE_HEIGHT);
-      noteDependency(el, P.P_FONT_SIZE);
-      noteDependency(el, P.P_FONT_FAMILY);
-      noteDependency(el, P.P_FONT_FAMILY_LIST);
-      noteDependency(el, P.P_FONT_WEIGHT);
-      noteDependency(el, P.P_FONT_STYLE);
-      noteDependency(el, P.P_FONT_STRETCH);
-      noteDependency(el, P.P_FONT_SYNTHESIS_WEIGHT);
-      noteDependency(el, P.P_FONT_SYNTHESIS_STYLE);
-    }
+    if (el instanceof Element) noteLineHeightDependency(el);
   }
   const lhPx = usedLineHeightPx(el, size);
   for (let p = 0; p < P.PROP_COUNT; p++) {
     if (su[p] === P.U_LH) {
       sv[p] = sv[p] * lhPx;
       su[p] = P.U_PX;
-      if (el instanceof Element) {
-        noteDependency(el, P.P_LINE_HEIGHT);
-        noteDependency(el, P.P_FONT_SIZE);
-        noteDependency(el, P.P_FONT_FAMILY);
-        noteDependency(el, P.P_FONT_FAMILY_LIST);
-        noteDependency(el, P.P_FONT_WEIGHT);
-        noteDependency(el, P.P_FONT_STYLE);
-        noteDependency(el, P.P_FONT_STRETCH);
-        noteDependency(el, P.P_FONT_SYNTHESIS_WEIGHT);
-        noteDependency(el, P.P_FONT_SYNTHESIS_STYLE);
-      }
+      if (el instanceof Element) noteLineHeightDependency(el);
     }
   }
   for (let p = P.P_GRID_TEMPLATE_COLUMNS; p <= P.P_GRID_AUTO_ROWS; p++) {
-    if (su[p] === P.U_LIST && sv[p] >= 0) sv[p] = computeTrackListLh(sv[p], lhPx);
+    if (su[p] !== P.U_LIST || !trackListHasLh(sv[p])) continue;
+    // A track size in lh is a px length now, like any other lh length this pass resolved.
+    if (el instanceof Element) noteLineHeightDependency(el);
+    sv[p] = computeTrackListLh(sv[p], lhPx);
   }
   // A border with no style, or a hidden one, has no used width: it isn't drawn and takes no
   // room. The declared width is kept in the cascade, so setting a style later brings it back.

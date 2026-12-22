@@ -213,22 +213,33 @@ export function trackList(id: number): Track[] | null {
   return out.length === 0 ? null : out;
 }
 
+/** The row a track list id names, or undefined for none. */
+function trackRow(id: number): number[] | undefined {
+  if (id < 0) return undefined;
+  return id >= RUNTIME_BASE ? gridTracks.extras.get(id) : gridTracks.rows[id];
+}
+
+/** The slot of the block after the one at `i`: a names block holds the blocks its names fill, and
+ *  an auto-fill/auto-fit marker holds the list it repeats. */
+function nextBlock(row: number[], i: number): number {
+  const stride = P.GRID_TRACK_STRIDE;
+  if (row[i] === P.GT_NAMES) return i + (Math.ceil(row[i + 1] / P.GT_NAMES_PER_BLOCK) + 1) * stride;
+  return i + stride;
+}
+
 /** CSS Grid 1 §§7.2, 7.6: store the computed lh lengths before the track list can be inherited.
  *  Percentages in the same calculation are still relative to the grid's content box. */
 export function computeTrackListLh(id: number, lh: number): number {
-  if (id < 0) return id;
-  const row = id >= RUNTIME_BASE ? gridTracks.extras.get(id) : gridTracks.rows[id];
+  const row = trackRow(id);
   if (row === undefined) return id;
   const stride = P.GRID_TRACK_STRIDE;
   let computed: number[] | null = null;
-  for (let i = 0; i + stride <= row.length; i += stride) {
+  for (let i = 0; i + stride <= row.length; i = nextBlock(row, i)) {
     const kind = row[i];
-    if (kind === P.GT_NAMES) {
-      i += Math.ceil(row[i + 1] / P.GT_NAMES_PER_BLOCK) * stride;
-      continue;
-    }
-    // Skip the marker itself, not the track blocks it repeats.
-    if (kind === P.GT_AUTO_FILL || kind === P.GT_AUTO_FIT) continue;
+    // A names block names lines; a marker's own block sizes nothing: it repeats the ones after it,
+    // which the walk reaches on its own.
+    if (kind === P.GT_NAMES || kind === P.GT_AUTO_FILL || kind === P.GT_AUTO_FIT) continue;
+    // The min and the max of the track, whose values sit at the start of each side.
     for (let slot = i + 1; slot <= i + 8; slot += 7) {
       const unit = row[slot + 1];
       const value = row[slot];
@@ -240,6 +251,26 @@ export function computeTrackListLh(id: number, lh: number): number {
     }
   }
   return computed === null ? id : registerTrackList(computed);
+}
+
+/**
+ * Whether a track size in this list takes its length from the element's line height: a size in lh,
+ * or a calculation with an lh leaf. Style computation turns those into px, so the element has to be
+ * computed again when the line height they resolved against moves.
+ */
+export function trackListHasLh(id: number): boolean {
+  const row = trackRow(id);
+  if (row === undefined) return false;
+  const stride = P.GRID_TRACK_STRIDE;
+  for (let i = 0; i + stride <= row.length; i = nextBlock(row, i)) {
+    const kind = row[i];
+    if (kind === P.GT_NAMES || kind === P.GT_AUTO_FILL || kind === P.GT_AUTO_FIT) continue;
+    for (let slot = i + 1; slot <= i + 8; slot += 7) {
+      const unit = row[slot + 1];
+      if (unit === P.U_LH || (unit === P.U_EXPR && exprHasLh(row[slot]))) return true;
+    }
+  }
+  return false;
 }
 
 // A keyframe can supply a track list after the cascade's lengths were computed.
