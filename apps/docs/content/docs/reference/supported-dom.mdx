@@ -144,6 +144,13 @@ over the target's highlight.
 
 `value`, `placeholder`, `type`, `select()`, `setSelectionRange`, and the usual macOS editing keys (⌥ moves by word, ⌘ by line, ⇧ extends the selection, ⌘A selects all, ⌘C copies the field's selection, ⌘V pastes), plus click and drag to select, Tab focus cycling, a blinking caret, Enter submitting the form the field is in, and Enter or Space on a focused button clicking it.
 
+## File System Access
+
+`showOpenFilePicker`, `showSaveFilePicker` and `showDirectoryPicker` open the system dialogs inside a user gesture (SecurityError without one) and answer Chrome's handles: `FileSystemFileHandle` with `getFile()` and `createWritable()`, `FileSystemDirectoryHandle` with `getFileHandle`/`getDirectoryHandle` (and `create`), `removeEntry`, `resolve`, `keys`/`values`/`entries` and async iteration; `isSameEntry`, `queryPermission` and `requestPermission` answer for the picked entry. `FileSystemWritableFileStream` takes `write` (text, Blob, buffers and the `{type: "write"|"seek"|"truncate"}` parameters), `seek`, `truncate`, `close` and `abort`, and writes the file atomically: the bytes go to a sibling file renamed over it on `close()`, so an abort leaves the old file. A dragged or picked file's `DataTransferItem.getAsFileSystemHandle()` answers a handle when it has a path on disk.
+
+Every entry name is one path segment, so a page can't walk out of the folder it holds, and `resolve()` only answers for descendants.
+
+
 ## Selects
 
 A closed `<select>` draws its chosen option's label and opens the UA's own picker on a click the user makes, Enter, Space, Alt+↓ or an arrow key — a panel over the page with the options under their `optgroup` labels, the chosen one highlighted, and a list taller than the window scrolled to it. The arrows and Home/End move the highlight and type-ahead reaches an option by the letters it starts with, both moving the field to the option as Chrome's menulist does and sending `input` then `change`; a disabled option is passed over and painted grey; a click picks the row under the pointer; a wheel scrolls the rows; and Escape, Tab, Enter or Space closes the panel. A list box (`multiple`, or a `size` over one) keeps its rows in the page, chosen by a click or the arrows and extended with Shift.

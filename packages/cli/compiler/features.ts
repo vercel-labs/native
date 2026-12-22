@@ -1442,11 +1442,18 @@ export function scanFeatures(input: ScanInput): FeatureScan {
   return { fileInput, dropFiles, download, tags: [...tags].sort(), complete };
 }
 
+/** The runtime's own picker helpers: a source that imports one of them opens a dialog without
+ *  naming a web API, so the facts above see nothing. The token scan the build ran before it
+ *  walked the module graph named them for the same reason. */
+const PICKER_HELPERS = /(pickFiles|pickSave|pickDirectory)/;
+
 /** Whether one source uses a file feature, for the build deciding whether a reachable dependency
- *  needs the installer. Reads the same facts as the full scan. */
+ *  needs the installer. Reads the same facts as the full scan, and the runtime's picker helpers,
+ *  which a page reaches by importing them rather than by naming the web API. */
 export function sourceUsesFileFeatures(text: string): boolean {
   const facts = scanSource(text);
-  return facts.fileInput || facts.fileApi || facts.dropHandler || facts.dropApi || facts.downloadApi;
+  return facts.fileInput || facts.fileApi || facts.dropHandler || facts.dropApi || facts.downloadApi ||
+    PICKER_HELPERS.test(text);
 }
 
 /** Whether a path is below a directory, from the paths' text alone. */

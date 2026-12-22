@@ -138,6 +138,7 @@
     "example-coverage.ts": 0,
     "file-input.ts": 280,
     "file-picker.ts": 260,
+    "file-system-access.ts": 370,
     "filter-list-adjacent.ts": 127,
     "filters.ts": 130,
     "first-letter-float.ts": 140,

@@ -66,6 +66,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "feature-examples.ts",
   "features.ts",
   "example-selection.ts",
+  "fsa-dir.ts",
   "host-compiler.ts",
   "html-parse.ts",
   "individual-transform-calc.ts",
