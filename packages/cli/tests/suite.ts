@@ -77,6 +77,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "metallib-target.ts",
   "package-imports.ts",
   "package-linux.ts",
+  "picker-sources.ts",
   "png-decode.ts",
   "props.ts",
   "refresh-schedule.ts",
