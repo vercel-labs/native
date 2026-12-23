@@ -1487,6 +1487,12 @@ typedef struct {
 } Image;
 static Image *g_images = NULL;
 static int g_image_count = 0, g_image_cap = 0;
+// Entries host_image_release emptied, which the next decode takes before the table grows.
+static int32_t *g_image_free = NULL;
+static int g_image_free_count = 0, g_image_free_cap = 0;
+// How many times an entry was taken by a new image: part of every cached tile's key, so a tile
+// drawn from an entry's old image is never found for the new one.
+static uint64_t g_image_reuses = 0;
 
 /** The orientation tag of a TIFF header and its first IFD, or 1. */
 static int tiff_orientation(const uint8_t *t, size_t avail) {
@@ -1552,12 +1558,28 @@ static int image_orientation(const uint8_t *d, size_t n) {
 //
 // Each decoder hands back straight RGBA, top row first, which host_image_load premultiplies once
 // into the layout the Cairo surface uses.
+//
+// A header names its picture's size in a few bytes and a decoder allocates what it names, so each
+// decoder checks the size before it allocates anything for the pixels: a picture past the limits
+// is not decoded at all, whatever file it came from.
+
+#define IMAGE_MAX_SIDE 16384
+#define IMAGE_MAX_PIXELS (64.0 * 1024.0 * 1024.0)
+
+/** Whether a picture w × h may be decoded: both sides positive and within the limits. */
+static int image_size_ok(double w, double h) {
+  return w > 0 && h > 0 && w <= IMAGE_MAX_SIDE && h <= IMAGE_MAX_SIDE && w * h <= IMAGE_MAX_PIXELS;
+}
 
 static int decode_png(const uint8_t *d, size_t n, unsigned char **out, int *ow, int *oh) {
   png_image img;
   memset(&img, 0, sizeof(img));
   img.version = PNG_IMAGE_VERSION;
   if (!png_image_begin_read_from_memory(&img, d, n)) return 0;
+  if (!image_size_ok(img.width, img.height)) {
+    png_image_free(&img);
+    return 0;
+  }
   img.format = PNG_FORMAT_RGBA;
   size_t size = PNG_IMAGE_SIZE(img);
   unsigned char *buf = (unsigned char *)malloc(size ? size : 1);
@@ -1586,22 +1608,32 @@ static void jpeg_fail(j_common_ptr info) {
 static int decode_jpeg(const uint8_t *d, size_t n, unsigned char **out, int *ow, int *oh) {
   struct jpeg_decompress_struct info;
   JpegError err;
+  // A fatal libjpeg error longjmps here from inside the decode, so what the decode allocates is
+  // held where the jump can still see it: volatile locals set before the jump, freed on every exit.
+  unsigned char *volatile buf = NULL;
+  unsigned char *volatile row = NULL;
   memset(&info, 0, sizeof(info));
   memset(&err, 0, sizeof(err));
   info.err = jpeg_std_error(&err.pub);
   err.pub.error_exit = jpeg_fail;
   if (setjmp(err.jump)) {
+    free(buf);
+    free(row);
     jpeg_destroy_decompress(&info);
     return 0;
   }
   jpeg_create_decompress(&info);
   jpeg_mem_src(&info, d, (unsigned long)n);
   jpeg_read_header(&info, TRUE);
+  if (!image_size_ok(info.image_width, info.image_height)) {
+    jpeg_destroy_decompress(&info);
+    return 0;
+  }
   info.out_color_space = JCS_RGB;
   jpeg_start_decompress(&info);
   int w = (int)info.output_width, h = (int)info.output_height;
-  unsigned char *buf = (unsigned char *)malloc((size_t)w * (size_t)h * 4);
-  unsigned char *row = (unsigned char *)malloc((size_t)w * 3);
+  buf = (unsigned char *)malloc((size_t)w * (size_t)h * 4);
+  row = (unsigned char *)malloc((size_t)w * 3);
   if (!buf || !row) {
     free(buf);
     free(row);
@@ -1611,6 +1643,11 @@ static int decode_jpeg(const uint8_t *d, size_t n, unsigned char **out, int *ow,
   while (info.output_scanline < info.output_height) {
     JSAMPROW rp = row;
     jpeg_read_scanlines(&info, &rp, 1);
+#ifdef NATIVE_IMAGE_TEST
+    // The image harness's seam: a fatal error partway through the scanlines, as a decode that
+    // fails there raises it (tests/linux-image-limits.c).
+    if (getenv("NATIVE_TEST_JPEG_FATAL") != NULL) (*info.err->error_exit)((j_common_ptr)&info);
+#endif
     unsigned char *o = buf + (size_t)(info.output_scanline - 1) * (size_t)w * 4;
     for (int x = 0; x < w; x++) {
       o[x * 4] = row[x * 3];
@@ -1642,55 +1679,109 @@ static int gif_read(GifFileType *g, GifByteType *buf, int count) {
   return (int)k;
 }
 
+/**
+ * Decodes a GIF's first frame onto its logical screen. The stream is read record by record rather
+ * than slurped whole: a slurp allocates every frame's raster before anything can look at a size,
+ * so a short file of frame descriptors could ask for gigabytes. Here the screen and the first
+ * frame are checked before either is allocated, and nothing after the first frame is read.
+ */
 static int decode_gif(const uint8_t *d, size_t n, unsigned char **out, int *ow, int *oh) {
   GifMemory mem = {d, n, 0};
   int error = 0;
   GifFileType *g = DGifOpen(&mem, gif_read, &error);
   if (!g) return 0;
-  if (DGifSlurp(g) != GIF_OK) {
-    DGifCloseFile(g, &error);
-    return 0;
-  }
   int w = g->SWidth, h = g->SHeight;
-  if (w <= 0 || h <= 0) {
+  if (!image_size_ok(w, h)) {
     DGifCloseFile(g, &error);
     return 0;
   }
-  unsigned char *buf = (unsigned char *)calloc((size_t)w * (size_t)h * 4, 1);
-  if (!buf) {
-    DGifCloseFile(g, &error);
-    return 0;
-  }
-  for (int f = 0; f < g->ImageCount; f++) {
-    SavedImage *im = &g->SavedImages[f];
-    if (!im->RasterBits) continue;
-    ColorMapObject *map = im->ImageDesc.ColorMap ? im->ImageDesc.ColorMap : g->SColorMap;
-    if (!map) continue;
-    GraphicsControlBlock gcb;
-    int transparent = -1;
-    if (DGifSavedExtensionToGCB(g, f, &gcb) == GIF_OK && gcb.TransparentColor != NO_TRANSPARENT_COLOR) {
-      transparent = gcb.TransparentColor;
-    }
-    int left = im->ImageDesc.Left, top = im->ImageDesc.Top;
-    for (int y = 0; y < im->ImageDesc.Height; y++) {
-      int ty = top + y;
-      if (ty < 0 || ty >= h) continue;
-      for (int x = 0; x < im->ImageDesc.Width; x++) {
-        int tx = left + x;
-        if (tx < 0 || tx >= w) continue;
-        int idx = im->RasterBits[(size_t)y * (size_t)im->ImageDesc.Width + (size_t)x];
-        if (idx == transparent || idx < 0 || idx >= map->ColorCount) continue;
-        GifColorType c = map->Colors[idx];
-        unsigned char *o = buf + ((size_t)ty * (size_t)w + (size_t)tx) * 4;
-        o[0] = c.Red;
-        o[1] = c.Green;
-        o[2] = c.Blue;
-        o[3] = 255;
+  int transparent = NO_TRANSPARENT_COLOR;
+  unsigned char *buf = NULL;
+  int done = 0, failed = 0;
+  while (!done && !failed) {
+    GifRecordType type;
+    if (DGifGetRecordType(g, &type) == GIF_ERROR) {
+      failed = 1;
+    } else if (type == EXTENSION_RECORD_TYPE) {
+      int code = 0;
+      GifByteType *ext = NULL;
+      if (DGifGetExtension(g, &code, &ext) == GIF_ERROR) {
+        failed = 1;
+        break;
       }
+      if (code == GRAPHICS_EXT_FUNC_CODE && ext != NULL) {
+        GraphicsControlBlock gcb;
+        if (DGifExtensionToGCB(ext[0], ext + 1, &gcb) == GIF_OK) transparent = gcb.TransparentColor;
+      }
+      while (ext != NULL) {
+        if (DGifGetExtensionNext(g, &ext) == GIF_ERROR) {
+          failed = 1;
+          break;
+        }
+      }
+    } else if (type == IMAGE_DESC_RECORD_TYPE) {
+      if (DGifGetImageDesc(g) == GIF_ERROR) {
+        failed = 1;
+        break;
+      }
+      int fw = g->Image.Width, fh = g->Image.Height;
+      if (!image_size_ok(fw, fh)) {
+        failed = 1;
+        break;
+      }
+      GifPixelType *raster = (GifPixelType *)malloc((size_t)fw * (size_t)fh);
+      if (!raster) {
+        failed = 1;
+        break;
+      }
+      // An interlaced frame comes in four passes of rows; a plain one top to bottom.
+      static const int pass_start[4] = {0, 4, 2, 1}, pass_step[4] = {8, 8, 4, 2};
+      int passes = g->Image.Interlace ? 4 : 1;
+      for (int p = 0; p < passes && !failed; p++) {
+        int start = g->Image.Interlace ? pass_start[p] : 0, step = g->Image.Interlace ? pass_step[p] : 1;
+        for (int y = start; y < fh; y += step) {
+          if (DGifGetLine(g, raster + (size_t)y * (size_t)fw, fw) == GIF_ERROR) {
+            failed = 1;
+            break;
+          }
+        }
+      }
+      ColorMapObject *map = g->Image.ColorMap ? g->Image.ColorMap : g->SColorMap;
+      if (!failed) buf = (unsigned char *)calloc((size_t)w * (size_t)h * 4, 1);
+      if (buf && map) {
+        int left = g->Image.Left, top = g->Image.Top;
+        for (int y = 0; y < fh; y++) {
+          int ty = top + y;
+          if (ty < 0 || ty >= h) continue;
+          for (int x = 0; x < fw; x++) {
+            int tx = left + x;
+            if (tx < 0 || tx >= w) continue;
+            int idx = raster[(size_t)y * (size_t)fw + (size_t)x];
+            if (idx == transparent || idx < 0 || idx >= map->ColorCount) continue;
+            GifColorType c = map->Colors[idx];
+            unsigned char *o = buf + ((size_t)ty * (size_t)w + (size_t)tx) * 4;
+            o[0] = c.Red;
+            o[1] = c.Green;
+            o[2] = c.Blue;
+            o[3] = 255;
+          }
+        }
+      }
+      free(raster);
+      if (!buf) failed = 1;
+      done = 1; // the first frame is the image
+    } else if (type == TERMINATE_RECORD_TYPE) {
+      // No frame at all: the screen is the picture, and it is empty.
+      buf = (unsigned char *)calloc((size_t)w * (size_t)h * 4, 1);
+      if (!buf) failed = 1;
+      done = 1;
     }
-    break; // the first frame is the image
   }
   DGifCloseFile(g, &error);
+  if (failed || !buf) {
+    free(buf);
+    return 0;
+  }
   *out = buf;
   *ow = w;
   *oh = h;
@@ -1707,7 +1798,7 @@ static int decode_bmp(const uint8_t *d, size_t n, unsigned char **out, int *ow, 
   if (bpp != 24 && bpp != 32) return 0;
   int top_down = hraw < 0;
   int h = top_down ? -hraw : hraw;
-  if (w <= 0 || h <= 0 || off >= n) return 0;
+  if (!image_size_ok(w, h) || off >= n) return 0;
   size_t bytes = (size_t)bpp / 8;
   size_t stride = (size_t)(((size_t)w * bytes + 3) & ~(size_t)3);
   if (off + stride * (size_t)h > n) return 0;
@@ -1767,7 +1858,7 @@ int32_t host_image_load(const uint8_t *path, size_t path_len, int32_t oriented) 
   memcpy(name, path, path_len);
   name[path_len] = '\0';
   for (int i = 0; i < g_image_count; i++) {
-    if (g_images[i].oriented == oriented && strcmp(g_images[i].path, name) == 0) return i;
+    if (g_images[i].path && g_images[i].oriented == oriented && strcmp(g_images[i].path, name) == 0) return i;
   }
   size_t len = 0;
   uint8_t *data = read_file(path, path_len, &len);
@@ -1796,13 +1887,20 @@ int32_t host_image_load(const uint8_t *path, size_t path_len, int32_t oriented) 
     px[i * 4 + 1] = (unsigned char)((px[i * 4 + 1] * a + 127) / 255);
     px[i * 4 + 2] = (unsigned char)((px[i * 4 + 2] * a + 127) / 255);
   }
-  if (g_image_count == g_image_cap) {
-    g_image_cap = g_image_cap ? g_image_cap * 2 : 16;
-    g_images = (Image *)realloc(g_images, (size_t)g_image_cap * sizeof(Image));
-    // A new entry starts empty, so the first draw makes its surface.
-    memset(g_images + g_image_count, 0, (size_t)(g_image_cap - g_image_count) * sizeof(Image));
+  int32_t id;
+  if (g_image_free_count > 0) {
+    id = g_image_free[--g_image_free_count];
+    g_image_reuses++;
+  } else {
+    if (g_image_count == g_image_cap) {
+      g_image_cap = g_image_cap ? g_image_cap * 2 : 16;
+      g_images = (Image *)realloc(g_images, (size_t)g_image_cap * sizeof(Image));
+      // A new entry starts empty, so the first draw makes its surface.
+      memset(g_images + g_image_count, 0, (size_t)(g_image_cap - g_image_count) * sizeof(Image));
+    }
+    id = g_image_count++;
   }
-  Image *img = &g_images[g_image_count];
+  Image *img = &g_images[id];
   img->path = dup_str(name);
   img->oriented = oriented;
   img->w = w;
@@ -1810,7 +1908,31 @@ int32_t host_image_load(const uint8_t *path, size_t path_len, int32_t oriented) 
   img->px = px;
   img->stride = (size_t)w * 4;
   img->loaded = 1;
-  return g_image_count++;
+  return id;
+}
+
+/**
+ * Frees a decoded image the runtime no longer uses: its pixels, the surface drawn from them and
+ * its path, so loading the path again decodes it afresh. The entry is empty from here on (it draws
+ * nothing and reports no size) and the next decode takes it. The runtime releases an image only
+ * once no element, pending decode or table it keeps names the id.
+ */
+void host_image_release(int32_t id) {
+  if (id < 0 || id >= g_image_count) return;
+  Image *img = &g_images[id];
+  if (!img->path) return; // already released
+  free(img->path);
+  if (img->surface) cairo_surface_destroy(img->surface); // its user data frees the swapped pixels
+  free(img->px);
+  memset(img, 0, sizeof(*img));
+  if (g_image_free_count == g_image_free_cap) {
+    int cap = g_image_free_cap ? g_image_free_cap * 2 : 16;
+    int32_t *grown = (int32_t *)realloc(g_image_free, (size_t)cap * sizeof(int32_t));
+    if (!grown) return; // the entry stays empty rather than reused
+    g_image_free = grown;
+    g_image_free_cap = cap;
+  }
+  g_image_free[g_image_free_count++] = id;
 }
 
 double host_image_width(int32_t id) { return id >= 0 && id < g_image_count ? g_images[id].w : 0; }
@@ -9695,6 +9817,7 @@ static uint64_t gpu_key_double(uint64_t h, double d) {
 static uint64_t gpu_key_cmd(uint64_t h, const Cmd *c) {
   h = gpu_key_mix(h, (uint64_t)(uint32_t)c->kind | ((uint64_t)(uint32_t)c->pkind << 32));
   h = gpu_key_mix(h, (uint64_t)(uint32_t)c->layer | ((uint64_t)(uint32_t)c->image << 32));
+  h = gpu_key_mix(h, g_image_reuses);
   const double d[] = {c->x, c->y, c->w, c->h, c->radius, c->line_width, c->line_height, c->size,
                       c->weight, c->sx, c->sy, c->sw, c->sh, c->p0, c->p1, c->p2, c->p3,
                       c->dx, c->dy, c->blur, c->letter, c->word, c->alpha};

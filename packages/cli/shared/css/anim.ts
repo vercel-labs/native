@@ -7,7 +7,7 @@
 // property named them.
 
 import * as P from "../props.ts";
-import { RowTable } from "./rows.ts";
+import { RowTable, registerInternTable, type InternTable } from "./rows.ts";
 import {
   TK_MATRIX, TK_MATRIX_3D, TK_ROTATE, TK_ROTATE_3D, TK_SCALE, TK_SCALE_3D, TK_SCALE_X,
   TK_SCALE_Y, TK_SCALE_Z, transformRows,
@@ -28,10 +28,27 @@ export const animKeyframes: RowTable = new RowTable();
  * style sheets name and the runtime reads them back; a name a script invents is added after
  * those, so it can still be round-tripped through getComputedStyle (it just has no keyframes).
  */
-export class AnimNames {
+export class AnimNames implements InternTable {
   private byId: Map<number, string> = new Map();
   private ids: Map<string, number> = new Map();
   private next: number = 0;
+
+  constructor() {
+    registerInternTable(this);
+  }
+
+  size(): number {
+    return this.next;
+  }
+
+  truncate(size: number): void {
+    for (let id = size; id < this.next; id++) {
+      const name = this.byId.get(id);
+      if (name !== undefined) this.ids.delete(name);
+      this.byId.delete(id);
+    }
+    if (size < this.next) this.next = size;
+  }
 
   register(name: string): number {
     const hit = this.ids.get(name);

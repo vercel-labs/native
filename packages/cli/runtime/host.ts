@@ -471,6 +471,10 @@ export declare function hostImageReady(id: number): number;
 export declare function hostImageFailed(id: number): number;
 /** Waits for every image decode in flight: a headless run paints only the settled page. */
 export declare function hostImagesSettled(): void;
+/** Frees a decoded image nothing uses any more (its pixels, textures and the path it was loaded
+ *  by); its id names nothing afterwards, and a later load may be given it. Never called while the
+ *  image is still decoding. */
+export declare function hostImageRelease(id: number): void;
 export declare function hostImageDraw(id: number, x: number, y: number, w: number, h: number, alpha: number, smooth: number): void;
 // Draws only the part of an image within a source rect, in image pixels: the cut a border image's
 // slices are made of. Cropping before the scale keeps a slice from sampling its neighbours.

@@ -10,9 +10,9 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { decodeDataImageUrl, isSvgDocument } from "../compiler/data-url-image.ts";
+import { decodeDataImageUrl, decodeDataUrlPayload, isSvgDocument } from "../compiler/data-url-image.ts";
 import { writePrivateBytes } from "../compiler/compile.ts";
-import { WRITTEN_LIMIT, dataImagePath, decodeDataImageUrl as runtimeDecodeDataImageUrl, forgetDataImagePath, isReplaceableRenameError } from "../runtime/data-image-url.ts";
+import { WRITTEN_LIMIT, dataImagePath, decodeDataImageUrl as runtimeDecodeDataImageUrl, decodeDataUrlPayload as runtimeDecodeDataUrlPayload, forgetDataImagePath, isReplaceableRenameError } from "../runtime/data-image-url.ts";
 import { RUNTIME_DATA_LIMIT, RuntimeDataCache, type RuntimeDataFile } from "../runtime/data-image-cache.ts";
 import { isAbsolutePath } from "../runtime/assets.ts";
 import { decodePng, encodePng } from "./png.ts";
@@ -47,10 +47,21 @@ const svgUtf8 = (fill: string): string => `data:image/svg+xml;utf8,${svg(fill)}`
   check("unpadded base64 decodes", padded !== null && Buffer.from(padded.bytes).equals(png));
   const upper = decodeDataImageUrl(`DATA:IMAGE/PNG;BASE64,${b64(png)}`);
   check("media type and base64 are case-insensitive", upper !== null && upper.mime === "image/png");
-  for (const mime of ["image/jpeg", "image/gif", "image/webp", "image/bmp", "image/x-icon"]) {
-    const url = `data:${mime};base64,${b64(Buffer.from([1, 2, 3, 4]))}`;
-    check(`${mime} is an image`, decodeDataImageUrl(url)?.mime === mime);
+  // The smallest file of each raster format, each declaring a 1 by 1 picture: a raster has to be a
+  // format whose size can be read, so a few arbitrary bytes are no image.
+  const le32 = (n: number): number[] => [n & 255, (n >>> 8) & 255, (n >>> 16) & 255, (n >>> 24) & 255];
+  const rasters: [string, Buffer][] = [
+    ["image/jpeg", Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0, 17, 8, 0, 1, 0, 1, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1, 0xff, 0xd9])],
+    ["image/gif", Buffer.from([...Buffer.from("GIF89a"), 1, 0, 1, 0, 0, 0, 0, 0x3b])],
+    ["image/webp", Buffer.from([...Buffer.from("RIFF"), ...le32(22), ...Buffer.from("WEBPVP8X"), ...le32(10), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])],
+    ["image/bmp", Buffer.from([...Buffer.from("BM"), ...le32(58), 0, 0, 0, 0, ...le32(54), ...le32(40), ...le32(1), ...le32(1), 1, 0, 24, 0, ...new Array(28).fill(0)])],
+    ["image/x-icon", Buffer.from([0, 0, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 32, 0, ...le32(solid([1, 2, 3]).length), ...le32(22), ...solid([1, 2, 3])])],
+  ];
+  for (const [mime, bytes] of rasters) {
+    check(`${mime} is an image`, decodeDataImageUrl(`data:${mime};base64,${b64(bytes)}`)?.mime === mime);
   }
+  check("a raster media type with bytes that are no image is refused",
+    decodeDataImageUrl(`data:image/jpeg;base64,${b64(Buffer.from([1, 2, 3, 4]))}`) === null);
   check("a non-image media type is refused", decodeDataImageUrl("data:text/plain;base64,aGk=") === null);
   check("malformed base64 is refused", decodeDataImageUrl("data:image/png;base64,!!not base64!!") === null);
   check("base64 padding in the middle is refused", decodeDataImageUrl("data:image/png;base64,QQ==QQ==") === null);
@@ -170,18 +181,22 @@ const svgUtf8 = (fill: string): string => `data:image/svg+xml;utf8,${svg(fill)}`
     ["tab, LF and CR in text", "data:image/svg+xml,<svg>%09%0A%0D</svg>", true],
   ];
   for (const [name, url, accepted] of corpus) {
-    const built = decodeDataImageUrl(url);
-    const run = runtimeDecodeDataImageUrl(url);
+    // The raster entries are about the encoding (their bytes are no image), so the payload layer
+    // under the image check is what both have to agree on; an SVG entry is about the document.
+    const svg = /^data:image\/svg\+xml/i.test(url);
+    const built = svg ? decodeDataImageUrl(url) : decodeDataUrlPayload(url);
+    const run = svg ? runtimeDecodeDataImageUrl(url) : runtimeDecodeDataUrlPayload(url);
     const same = (built === null) === (run === null) &&
       (built === null || (built.mime === run!.mime && built.ext === run!.ext && Buffer.from(built.bytes).equals(Buffer.from(run!.bytes))));
     check(`parity: ${name} is ${accepted ? "accepted" : "refused"} by both`, same && (built !== null) === accepted,
       `build ${built === null ? "refused" : "accepted"}, runtime ${run === null ? "refused" : "accepted"}`);
-    // The runtime writer goes through the same decoder: a refused URL writes nothing.
-    check(`parity: ${name} ${accepted ? "writes" : "writes no"} runtime file`, (dataImagePath(url) !== "") === accepted);
+    // The runtime writer goes through the same decoder: a URL that isn't an image writes nothing.
+    const image = decodeDataImageUrl(url) !== null && (svg || accepted);
+    check(`parity: ${name} ${image ? "writes" : "writes no"} runtime file`, (dataImagePath(url) !== "") === image);
   }
-  const short = decodeDataImageUrl("data:image/png;base64,AAA=");
+  const short = decodeDataUrlPayload("data:image/png;base64,AAA=");
   check("one padding character decodes to two bytes", short !== null && short.bytes.length === 2);
-  const wrappedBytes = decodeDataImageUrl("data:image/png;base64,/w\n==");
+  const wrappedBytes = decodeDataUrlPayload("data:image/png;base64,/w\n==");
   check("whitespace before padding decodes", wrappedBytes !== null && wrappedBytes.bytes.length === 1 && wrappedBytes.bytes[0] === 0xff);
   check("an SVG check alone refuses a stray <svg", !isSvgDocument(new TextEncoder().encode("<p><svg/></p>")));
   check("an SVG check alone refuses a NUL", !isSvgDocument(new TextEncoder().encode("<svg>\0</svg>")));
@@ -197,17 +212,17 @@ const svgUtf8 = (fill: string): string => `data:image/svg+xml;utf8,${svg(fill)}`
   const limit = 64;
   const digits = (n: number): string => "A".repeat(n);
   // 21 whole quanta are 63 bytes; two more digits are the 64th.
-  check("base64 exactly at the limit decodes", decodeDataImageUrl(`data:image/png;base64,${digits(86)}`, limit)?.bytes.length === limit);
+  check("base64 exactly at the limit decodes", decodeDataUrlPayload(`data:image/png;base64,${digits(86)}`, limit)?.bytes.length === limit);
   check("base64 one quantum over the limit is refused",
-    decodeDataImageUrl(`data:image/png;base64,${digits(Math.ceil(limit / 3) * 4 + 4)}`, limit) === null);
+    decodeDataUrlPayload(`data:image/png;base64,${digits(Math.ceil(limit / 3) * 4 + 4)}`, limit) === null);
   check("whitespace doesn't count toward the limit",
-    decodeDataImageUrl(`data:image/png;base64,AAAA${" \n".repeat(10_000)}AAAA`, limit)?.bytes.length === 6);
+    decodeDataUrlPayload(`data:image/png;base64,AAAA${" \n".repeat(10_000)}AAAA`, limit)?.bytes.length === 6);
   check("percent-encoded bytes over the limit are refused",
-    decodeDataImageUrl(`data:image/gif,${"%41".repeat(limit + 1)}`, limit) === null);
+    decodeDataUrlPayload(`data:image/gif,${"%41".repeat(limit + 1)}`, limit) === null);
   check("percent-encoded bytes at the limit decode",
-    decodeDataImageUrl(`data:image/gif,${"%41".repeat(limit)}`, limit)?.bytes.length === limit);
+    decodeDataUrlPayload(`data:image/gif,${"%41".repeat(limit)}`, limit)?.bytes.length === limit);
   check("literal characters count their UTF-8 bytes toward the limit",
-    decodeDataImageUrl(`data:image/gif,${"\u00e9".repeat(limit / 2 + 1)}`, limit) === null);
+    decodeDataUrlPayload(`data:image/gif,${"\u00e9".repeat(limit / 2 + 1)}`, limit) === null);
   // 40 bytes of ISO-8859-1 that become 40 + 30 = 70 bytes of UTF-8.
   const latin = `<svg>${"%E9".repeat(30)}</svg>`;
   check("a transcoded SVG within the limit decodes", decodeDataImageUrl(`data:image/svg+xml;charset=iso-8859-1,${latin}`, 80)?.bytes.length === 71);
@@ -227,7 +242,7 @@ const svgUtf8 = (fill: string): string => `data:image/svg+xml;utf8,${svg(fill)}`
   check("a multi-byte character across a transcoding chunk decodes whole",
     sjisOut !== null && Buffer.from(sjisOut.bytes).toString("utf8") === `<svg>${"a".repeat(sjisPad)}\u3042</svg>`);
   check("the default limit refuses a payload over 16 MiB",
-    decodeDataImageUrl(`data:image/png;base64,${digits(Math.ceil((16 * 1024 * 1024 + 1) / 3) * 4)}`) === null);
+    decodeDataUrlPayload(`data:image/png;base64,${digits(Math.ceil((16 * 1024 * 1024 + 1) / 3) * 4)}`) === null);
 }
 
 // Staging: the runtime removes a staging file only when it made it, and the build never removes
@@ -383,7 +398,7 @@ const svgUtf8 = (fill: string): string => `data:image/svg+xml;utf8,${svg(fill)}`
 // the bound is decoded and written again (its file reappears), one used since is still remembered.
 {
   const fill = (n: number, tag: string): void => {
-    for (let k = 0; k < n; k++) dataImagePath(`data:image/png;base64,${b64(Buffer.from(`${tag}-${k}`))}`);
+    for (let k = 0; k < n; k++) dataImagePath(`data:image/png;base64,${b64(Buffer.concat([solid([1, 1, 1]), Buffer.from(`${tag}-${k}`)]))}`);
   };
   const evicted = pngUrl([21, 22, 23]);
   const evictedPath = dataImagePath(evicted);
@@ -412,13 +427,14 @@ const svgUtf8 = (fill: string): string => `data:image/svg+xml;utf8,${svg(fill)}`
     !isReplaceableRenameError(new Error("x")) && !isReplaceableRenameError(null) && !isReplaceableRenameError("EEXIST"));
 }
 
-// Absolute paths the runtime reads as they are, rather than under the bundle: POSIX, a Windows
-// drive, and a Windows UNC share.
+// Absolute paths the runtime reads as they are, rather than under the bundle: POSIX and a Windows
+// drive. A Windows UNC share or device path names another machine, and is never read at all (see
+// tests/data-image-limits.ts).
 {
   check("a POSIX path is absolute", isAbsolutePath("/tmp/a.png"));
   check("a Windows drive path is absolute", isAbsolutePath("C:\\Temp\\a.png") && isAbsolutePath("c:/Temp/a.png"));
-  check("a Windows UNC path is absolute", isAbsolutePath("\\\\server\\share\\a.png"));
-  check("a Windows device path is absolute", isAbsolutePath("\\\\?\\C:\\Temp\\a.png"));
+  check("a Windows UNC path is not read as absolute", !isAbsolutePath("\\\\server\\share\\a.png"));
+  check("a Windows device path is not read as absolute", !isAbsolutePath("\\\\?\\C:\\Temp\\a.png"));
   check("a bundle path is relative", !isAbsolutePath("_data/a.png") && !isAbsolutePath("img\\a.png") && !isAbsolutePath("C:a.png"));
 }
 

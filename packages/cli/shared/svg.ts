@@ -405,24 +405,48 @@ export function shapePath(name: string, get: AttrGet, vw: number, vh: number): n
   }
 }
 
-/** The operations of a path `d` attribute, in user space. */
+/** How many numbers each path command takes per segment. */
+const PATH_ARGS: Readonly<Record<string, number>> = { M: 2, L: 2, H: 1, V: 1, C: 6, S: 4, Q: 4, T: 2, A: 7, Z: 0 };
+
+/**
+ * The operations of a path `d` attribute, in user space. A path is drawn up to its first error
+ * (SVG 2 §9.5.4, "error handling in path data"): an unknown command, a number that isn't one, a
+ * missing argument, an arc flag other than 0 or 1, two commas in a row or a comma before a
+ * command's first argument ends the path there, and the segment in error is dropped whole. A
+ * path that doesn't start with a moveto draws nothing. Every segment the loop reads consumes at
+ * least one character, so the parse always ends.
+ */
 export function pathData(d: string): number[] {
   const ops: number[] = [];
   let i = 0;
   // The numbers are read one at a time: a flag in an arc is a single digit and may butt up
   // against the next number ("a1 1 0 011 1"), so splitting on separators isn't enough.
-  const skip = (): void => {
-    while (i < d.length && (d[i] === "," || /\s/.test(d[i]))) i++;
+  const skipSpace = (): void => {
+    while (i < d.length && /\s/.test(d[i])) i++;
   };
-  const readNumber = (): number => {
-    skip();
+  // The separator before an argument: white space with at most one comma in it, and none before a
+  // command's first argument (`comma` false). False when the comma isn't allowed there.
+  const separator = (comma: boolean): boolean => {
+    skipSpace();
+    if (d[i] === ",") {
+      if (!comma) return false;
+      i++;
+      skipSpace();
+    }
+    return true;
+  };
+  // NaN when no number starts here: the caller stops the path rather than reading it as 0.
+  const readNumber = (comma: boolean): number => {
+    if (!separator(comma)) return NaN;
     let j = i;
     if (d[j] === "+" || d[j] === "-") j++;
-    while (j < d.length && d[j] >= "0" && d[j] <= "9") j++;
+    let digits = 0;
+    while (j < d.length && d[j] >= "0" && d[j] <= "9") { j++; digits++; }
     if (d[j] === ".") {
       j++;
-      while (j < d.length && d[j] >= "0" && d[j] <= "9") j++;
+      while (j < d.length && d[j] >= "0" && d[j] <= "9") { j++; digits++; }
     }
+    if (digits === 0) return NaN;
     if (d[j] === "e" || d[j] === "E") {
       let k = j + 1;
       if (d[k] === "+" || d[k] === "-") k++;
@@ -436,123 +460,123 @@ export function pathData(d: string): number[] {
     const n = parseFloat(raw);
     return Number.isFinite(n) ? n : 0;
   };
-  const readFlag = (): number => {
-    skip();
+  // An arc flag is exactly one `0` or `1`; anything else is an error (NaN).
+  const readFlag = (comma: boolean): number => {
+    if (!separator(comma)) return NaN;
     const c = d[i];
+    if (c !== "0" && c !== "1") return NaN;
     i++;
     return c === "1" ? 1 : 0;
   };
 
-  let cmd = "";
   let cx = 0, cy = 0; // the current point
   let sx = 0, sy = 0; // the subpath's start
   let lastCx = 0, lastCy = 0; // the last cubic's second control point, for S
   let lastQx = 0, lastQy = 0; // the last quadratic's control point, for T
   let lastWasCubic = false, lastWasQuad = false;
+  const a: number[] = [0, 0, 0, 0, 0, 0, 0];
 
-  // Applies one command's worth of arguments, reading them from the stream.
-  const apply = (name: string): void => {
-    const rel = name === name.toLowerCase() && name !== "z" && name !== "Z";
+  // Applies one segment of a command, reading its arguments from the stream first: false when
+  // they aren't all there, which ends the path before anything of the segment is drawn.
+  const apply = (name: string, fresh: boolean): boolean => {
     const up = name.toUpperCase();
+    const rel = name !== up;
+    const count = PATH_ARGS[up];
+    for (let k = 0; k < count; k++) {
+      // A comma may separate arguments, and a repeated segment from the one before it, but may not
+      // follow the command letter itself.
+      const comma = k > 0 || !fresh;
+      a[k] = up === "A" && (k === 3 || k === 4) ? readFlag(comma) : readNumber(comma);
+      if (Number.isNaN(a[k])) return false;
+    }
+    const ox = rel ? cx : 0, oy = rel ? cy : 0;
     if (up === "M") {
-      cx = rel ? cx + readNumber() : readNumber();
-      cy = rel ? cy + readNumber() : readNumber();
+      cx = ox + a[0];
+      cy = oy + a[1];
       sx = cx;
       sy = cy;
       moveTo(ops, cx, cy);
     } else if (up === "L") {
-      cx = rel ? cx + readNumber() : readNumber();
-      cy = rel ? cy + readNumber() : readNumber();
+      cx = ox + a[0];
+      cy = oy + a[1];
       lineTo(ops, cx, cy);
     } else if (up === "H") {
-      cx = rel ? cx + readNumber() : readNumber();
+      cx = ox + a[0];
       lineTo(ops, cx, cy);
     } else if (up === "V") {
-      cy = rel ? cy + readNumber() : readNumber();
+      cy = oy + a[0];
       lineTo(ops, cx, cy);
     } else if (up === "C") {
-      const x1 = rel ? cx + readNumber() : readNumber();
-      const y1 = rel ? cy + readNumber() : readNumber();
-      const x2 = rel ? cx + readNumber() : readNumber();
-      const y2 = rel ? cy + readNumber() : readNumber();
-      cx = rel ? cx + readNumber() : readNumber();
-      cy = rel ? cy + readNumber() : readNumber();
-      curveTo(ops, x1, y1, x2, y2, cx, cy);
+      const x2 = ox + a[2], y2 = oy + a[3];
+      curveTo(ops, ox + a[0], oy + a[1], x2, y2, ox + a[4], oy + a[5]);
+      cx = ox + a[4];
+      cy = oy + a[5];
       lastCx = x2;
       lastCy = y2;
-      lastWasCubic = true;
-      lastWasQuad = false;
     } else if (up === "S") {
       const x1 = lastWasCubic ? 2 * cx - lastCx : cx;
       const y1 = lastWasCubic ? 2 * cy - lastCy : cy;
-      const x2 = rel ? cx + readNumber() : readNumber();
-      const y2 = rel ? cy + readNumber() : readNumber();
-      cx = rel ? cx + readNumber() : readNumber();
-      cy = rel ? cy + readNumber() : readNumber();
+      const x2 = ox + a[0], y2 = oy + a[1];
+      cx = ox + a[2];
+      cy = oy + a[3];
       curveTo(ops, x1, y1, x2, y2, cx, cy);
       lastCx = x2;
       lastCy = y2;
-      lastWasCubic = true;
-      lastWasQuad = false;
     } else if (up === "Q") {
-      const qx = rel ? cx + readNumber() : readNumber();
-      const qy = rel ? cy + readNumber() : readNumber();
-      cx = rel ? cx + readNumber() : readNumber();
-      cy = rel ? cy + readNumber() : readNumber();
+      const qx = ox + a[0], qy = oy + a[1];
+      cx = ox + a[2];
+      cy = oy + a[3];
       ops.push(3, qx, qy, cx, cy);
       lastQx = qx;
       lastQy = qy;
-      lastWasQuad = true;
-      lastWasCubic = false;
     } else if (up === "T") {
       const qx = lastWasQuad ? 2 * cx - lastQx : cx;
       const qy = lastWasQuad ? 2 * cy - lastQy : cy;
-      cx = rel ? cx + readNumber() : readNumber();
-      cy = rel ? cy + readNumber() : readNumber();
+      cx = ox + a[0];
+      cy = oy + a[1];
       ops.push(3, qx, qy, cx, cy);
       lastQx = qx;
       lastQy = qy;
-      lastWasQuad = true;
-      lastWasCubic = false;
     } else if (up === "A") {
-      const rx = Math.abs(readNumber());
-      const ry = Math.abs(readNumber());
-      const rotation = readNumber();
-      const large = readFlag();
-      const sweep = readFlag();
-      const x = rel ? cx + readNumber() : readNumber();
-      const y = rel ? cy + readNumber() : readNumber();
-      arcTo(ops, cx, cy, rx, ry, rotation, large, sweep, x, y);
+      const x = ox + a[5], y = oy + a[6];
+      arcTo(ops, cx, cy, Math.abs(a[0]), Math.abs(a[1]), a[2], a[3], a[4], x, y);
       cx = x;
       cy = y;
-      lastWasCubic = false;
-      lastWasQuad = false;
-    } else if (up === "Z") {
+    } else {
       closePath(ops);
       cx = sx;
       cy = sy;
-      lastWasCubic = false;
-      lastWasQuad = false;
     }
+    lastWasCubic = up === "C" || up === "S";
+    lastWasQuad = up === "Q" || up === "T";
+    return true;
   };
 
+  let cmd = "";
+  let started = false;
   while (i < d.length) {
-    skip();
+    skipSpace();
     if (i >= d.length) break;
     const c = d[i];
+    let fresh = false;
     if (/[a-zA-Z]/.test(c)) {
+      // A letter that isn't a path command is an error: the path ends before it. So is any
+      // command but a moveto first.
+      if (PATH_ARGS[c.toUpperCase()] === undefined) break;
+      if (!started && c !== "M" && c !== "m") break;
+      started = true;
       cmd = c;
+      fresh = true;
       i++;
     } else if (cmd === "") {
       break; // numbers with no command: the path stops there
     }
     const up = cmd.toUpperCase();
+    if (!apply(cmd, fresh)) break;
     if (up === "Z") {
-      apply(cmd);
       cmd = "";
       continue;
     }
-    apply(cmd);
     // A moveto's further pairs are linetos; any other command repeats until the next letter.
     if (up === "M") cmd = cmd === "m" ? "l" : "L";
   }

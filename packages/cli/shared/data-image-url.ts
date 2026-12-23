@@ -17,6 +17,15 @@
  *  larger than any icon or photo a page should inline. */
 export const MAX_DATA_IMAGE_BYTES = 16 * 1024 * 1024;
 
+/** The widest or tallest picture a data: image may declare, in pixels. */
+export const MAX_DATA_IMAGE_SIDE = 16384;
+
+/** The most pixels a data: image may declare, all its frames together: 32 Mi pixels, 128 MiB once
+ *  decoded to RGBA. A raster header names its size in a few bytes, and a decoder allocates the
+ *  canvas it names before it reads any pixels, so a payload of a few dozen bytes could otherwise
+ *  ask for gigabytes. */
+export const MAX_DATA_IMAGE_PIXELS = 8192 * 4096;
+
 /** The most characters the media type and its parameters (everything between `data:` and the
  *  comma) may take. Real ones are a few dozen; a longer header refuses the URL. */
 const MAX_HEADER_CHARS = 256;
@@ -55,6 +64,9 @@ export interface DataImage {
   ext: string;
   /** The decoded bytes; never empty, never over the limit. */
   bytes: Uint8Array;
+  /** The most pixels the picture declares (a raster's header; 0 for an SVG, whose size is the
+   *  box it is drawn in): what a decode of it holds, at four bytes a pixel. */
+  pixels: number;
 }
 
 /** Whether a code unit is ASCII whitespace as base64 and XML read it (tab, LF, FF, CR, space). */
@@ -441,6 +453,13 @@ function sameName(bytes: Uint8Array, a: number, b: number, length: number): bool
   return true;
 }
 
+/** The bytes `from..to` as a string of one code unit per byte: a key two equal names share. */
+function byteKey(bytes: Uint8Array, from: number, to: number): string {
+  let key = "";
+  for (let k = from; k < to; k++) key += String.fromCharCode(bytes[k]!);
+  return key;
+}
+
 /**
  * Reads the tag that starts with the name at `i` (just past its `<`): its attributes, each a
  * name, `=` and a single- or double-quoted value with no `<` in it, separated from the name and
@@ -452,8 +471,9 @@ function sameName(bytes: Uint8Array, a: number, b: number, length: number): bool
 function readStartTag(bytes: Uint8Array, i: number): number {
   let j = nameEnd(bytes, i);
   if (j < 0) return 0;
-  // The attribute names read so far, as [name start, name end] pairs.
-  const names: number[] = [];
+  // The attribute names read so far, so a repeated one is found in one lookup rather than by
+  // comparing it with every name before it.
+  const names: Set<string> = new Set();
   for (;;) {
     const spaced = j < bytes.length && isXmlSpace(bytes[j]!);
     while (j < bytes.length && isXmlSpace(bytes[j]!)) j++;
@@ -465,11 +485,9 @@ function readStartTag(bytes: Uint8Array, i: number): number {
     const nameAt = j;
     j = nameEnd(bytes, j);
     if (j < 0) return 0;
-    for (let k = 0; k < names.length; k += 2) {
-      const length = names[k + 1]! - names[k]!;
-      if (length === j - nameAt && sameName(bytes, names[k]!, nameAt, length)) return 0;
-    }
-    names.push(nameAt, j);
+    const name = byteKey(bytes, nameAt, j);
+    if (names.has(name)) return 0;
+    names.add(name);
     while (j < bytes.length && isXmlSpace(bytes[j]!)) j++;
     if (bytes[j] !== 0x3d) return 0;
     j++;
@@ -570,13 +588,200 @@ export function isSvgDocument(bytes: Uint8Array): boolean {
   }
 }
 
+/** Whether a picture `w` × `h` is within the side and pixel limits; a picture with no size of its
+ *  own (a zero side) isn't. */
+function sizeWithin(w: number, h: number): boolean {
+  const ok = w > 0 && h > 0 && w <= MAX_DATA_IMAGE_SIDE && h <= MAX_DATA_IMAGE_SIDE && w * h <= MAX_DATA_IMAGE_PIXELS;
+  if (ok && w * h > declaredPixels) declaredPixels = w * h;
+  return ok;
+}
+
+/** The largest picture the raster check below has read a size for: what a decode of the payload
+ *  holds. Reset at the start of each check. */
+let declaredPixels = 0;
+
+const u16le = (b: Uint8Array, at: number): number => b[at]! | (b[at + 1]! << 8);
+const u16be = (b: Uint8Array, at: number): number => (b[at]! << 8) | b[at + 1]!;
+const u24le = (b: Uint8Array, at: number): number => b[at]! | (b[at + 1]! << 8) | (b[at + 2]! << 16);
+const u32le = (b: Uint8Array, at: number): number => (b[at]! | (b[at + 1]! << 8) | (b[at + 2]! << 16) | (b[at + 3]! << 24)) >>> 0;
+const u32be = (b: Uint8Array, at: number): number => ((b[at]! << 24) | (b[at + 1]! << 16) | (b[at + 2]! << 8) | b[at + 3]!) >>> 0;
+const i32le = (b: Uint8Array, at: number): number => b[at]! | (b[at + 1]! << 8) | (b[at + 2]! << 16) | (b[at + 3]! << 24);
+
+/** Where the data sub-blocks that start at `i` end (past their zero-length terminator), or -1
+ *  when they run past the end. */
+function skipSubBlocks(bytes: Uint8Array, i: number): number {
+  while (i < bytes.length) {
+    const n = bytes[i]!;
+    i++;
+    if (n === 0) return i;
+    i += n;
+  }
+  return -1;
+}
+
 /**
- * Decodes a `data:` URL that carries an image, or answers null for anything else: a URL that isn't
- * a data: URL, a header past its bound, a media type that isn't an image this table names, a
- * malformed, empty or oversized payload, or an SVG that isn't a document. `maxBytes` is the payload
- * bound; a caller that reads a URL from an untrusted page can lower it.
+ * Whether a GIF is within the limits: its logical screen is the canvas a decoder allocates, and
+ * every frame's raster is allocated at the size its descriptor names, so the frames are held to
+ * the pixel limit together. The blocks are walked as a decoder walks them; a stream cut short or
+ * the trailer ends the walk, and a block no decoder knows refuses the payload.
  */
-export function decodeDataImageUrl(url: string, maxBytes: number = MAX_DATA_IMAGE_BYTES): DataImage | null {
+function gifWithinLimits(bytes: Uint8Array): boolean {
+  if (bytes.length < 13 || !sizeWithin(u16le(bytes, 6), u16le(bytes, 8))) return false;
+  let i = 13;
+  if (bytes[10]! & 0x80) i += 3 << ((bytes[10]! & 7) + 1);
+  let pixels = 0;
+  while (i < bytes.length) {
+    const block = bytes[i]!;
+    if (block === 0x2c) {
+      // An image descriptor: left, top, width, height, then its flags.
+      if (i + 10 > bytes.length) return true;
+      const w = u16le(bytes, i + 5);
+      const h = u16le(bytes, i + 7);
+      pixels += w * h;
+      if (!sizeWithin(w, h) || pixels > MAX_DATA_IMAGE_PIXELS) return false;
+      const flags = bytes[i + 9]!;
+      i += 10;
+      if (flags & 0x80) i += 3 << ((flags & 7) + 1);
+      // The LZW minimum code size, then the image data.
+      i = skipSubBlocks(bytes, i + 1);
+    } else if (block === 0x21) {
+      // An extension: its label, then its data.
+      i = skipSubBlocks(bytes, i + 2);
+    } else {
+      return block === 0x3b;
+    }
+    if (i < 0) return true;
+  }
+  return true;
+}
+
+/** Whether a PNG's IHDR (the first chunk, as the format requires) names a size within the limits. */
+function pngWithinLimits(bytes: Uint8Array): boolean {
+  return bytes.length >= 24 && hasAt(bytes, 12, "IHDR") && sizeWithin(u32be(bytes, 16), u32be(bytes, 20));
+}
+
+/**
+ * Whether a JPEG's frame is within the limits. The segments are walked by their lengths up to the
+ * first scan, so a thumbnail inside an APP segment is passed over, and every start-of-frame marker
+ * before it is read (SOF0–SOF15 except DHT, JPG and DAC). A stream with no frame header, a frame
+ * whose height is left to a later DNL marker, or segments that run past the end are refused.
+ */
+function jpegWithinLimits(bytes: Uint8Array): boolean {
+  let i = 2;
+  let frames = 0;
+  while (i + 4 <= bytes.length) {
+    if (bytes[i] !== 0xff) return false;
+    // Fill bytes before a marker.
+    while (i + 1 < bytes.length && bytes[i + 1] === 0xff) i++;
+    const marker = bytes[i + 1]!;
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      i += 2;
+      continue;
+    }
+    if (marker === 0xd9 || marker === 0xda) break;
+    if (i + 4 > bytes.length) return false;
+    const length = u16be(bytes, i + 2);
+    if (length < 2) return false;
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      if (length < 7 || i + 9 > bytes.length) return false;
+      if (!sizeWithin(u16be(bytes, i + 7), u16be(bytes, i + 5))) return false;
+      frames++;
+    }
+    i += 2 + length;
+  }
+  return frames > 0;
+}
+
+/** Whether a BMP's header names a size within the limits: an OS/2 core header's 16-bit size, or a
+ *  Windows header's 32-bit one (a negative height is a top-down image of that height). */
+function bmpWithinLimits(bytes: Uint8Array): boolean {
+  if (bytes.length < 26) return false;
+  const header = u32le(bytes, 14);
+  if (header === 12) return sizeWithin(u16le(bytes, 18), u16le(bytes, 20));
+  if (header < 40) return false;
+  return sizeWithin(i32le(bytes, 18), Math.abs(i32le(bytes, 22)));
+}
+
+/** Whether a WebP's size is within the limits: the canvas of an extended file (which every frame
+ *  of an animation lies within), or the frame of a simple lossy or lossless one. */
+function webpWithinLimits(bytes: Uint8Array): boolean {
+  if (bytes.length < 30) return false;
+  if (hasAt(bytes, 12, "VP8X")) return sizeWithin(u24le(bytes, 24) + 1, u24le(bytes, 27) + 1);
+  if (hasAt(bytes, 12, "VP8L")) {
+    if (bytes[20] !== 0x2f) return false;
+    const bits = u32le(bytes, 21);
+    return sizeWithin((bits & 0x3fff) + 1, ((bits >>> 14) & 0x3fff) + 1);
+  }
+  if (hasAt(bytes, 12, "VP8 ")) {
+    if (bytes[23] !== 0x9d || bytes[24] !== 0x01 || bytes[25] !== 0x2a) return false;
+    return sizeWithin(u16le(bytes, 26) & 0x3fff, u16le(bytes, 28) & 0x3fff);
+  }
+  return false;
+}
+
+/** Whether every image an ICO or CUR directory lists is within the limits: an embedded PNG by its
+ *  own header, a BMP by its DIB header (whose height counts the mask too, so it is halved). */
+function icoWithinLimits(bytes: Uint8Array): boolean {
+  const count = u16le(bytes, 4);
+  if (count === 0 || 6 + count * 16 > bytes.length) return false;
+  for (let k = 0; k < count; k++) {
+    const entry = 6 + k * 16;
+    const size = u32le(bytes, entry + 8);
+    const at = u32le(bytes, entry + 12);
+    if (size === 0 || at + size > bytes.length) return false;
+    const image = bytes.subarray(at, at + size);
+    if (hasAt(image, 0, "\x89PNG\r\n\x1a\n")) {
+      if (!pngWithinLimits(image)) return false;
+    } else if (image.length < 12 || u32le(image, 0) < 40 || !sizeWithin(i32le(image, 4), Math.abs(i32le(image, 8)) / 2)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Whether an AVIF's image spatial extents (every `ispe` property; a grid's output size is one of
+ *  them) are within the limits. A file that names no size is refused. */
+function avifWithinLimits(bytes: Uint8Array): boolean {
+  let found = 0;
+  for (let i = indexAt(bytes, "ispe", 8); i >= 4; i = indexAt(bytes, "ispe", i + 4)) {
+    if (i + 16 > bytes.length) return false;
+    if (!sizeWithin(u32be(bytes, i + 8), u32be(bytes, i + 12))) return false;
+    found++;
+  }
+  return found > 0;
+}
+
+/**
+ * Whether a raster payload is one of the formats a data: image may carry and declares a picture
+ * within the limits. The format is recognized by its own signature, never by the media type the URL
+ * names, since a decoder recognizes it the same way: a GIF behind `image/png` is decoded as a GIF.
+ * The signatures are the ones the decoders check (giflib takes any `GIF` stream, libjpeg any
+ * that starts with SOI), and they don't overlap, so a payload is read as one format at most. A
+ * payload that is none of them, or whose header gives no size, is refused: nothing can say how
+ * large its picture is before a decoder allocates it.
+ */
+function rasterWithinLimits(bytes: Uint8Array): boolean {
+  declaredPixels = 0;
+  if (hasAt(bytes, 0, "\x89PNG\r\n\x1a\n")) return pngWithinLimits(bytes);
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return jpegWithinLimits(bytes);
+  if (hasAt(bytes, 0, "GIF")) return gifWithinLimits(bytes);
+  if (hasAt(bytes, 0, "BM")) return bmpWithinLimits(bytes);
+  if (hasAt(bytes, 0, "RIFF") && hasAt(bytes, 8, "WEBP")) return webpWithinLimits(bytes);
+  if (bytes.length >= 6 && bytes[0] === 0 && bytes[1] === 0 && (bytes[2] === 1 || bytes[2] === 2) && bytes[3] === 0) {
+    return icoWithinLimits(bytes);
+  }
+  if (hasAt(bytes, 4, "ftyp")) return avifWithinLimits(bytes);
+  return false;
+}
+
+/**
+ * The bytes a `data:` URL with an image media type carries, decoded but not yet looked at: null for
+ * a URL that isn't a data: URL, a header past its bound, a media type that isn't an image this table
+ * names, or a malformed, empty or oversized payload. An SVG in a legacy charset is transcoded to
+ * UTF-8 here. Whether the bytes are an image is decodeDataImageUrl's question; this is the encoding
+ * layer under it, the one the base64 and percent-encoding rules are about.
+ */
+export function decodeDataUrlPayload(url: string, maxBytes: number = MAX_DATA_IMAGE_BYTES): DataImage | null {
   if (url.length < 5 || url.slice(0, 5).toLowerCase() !== "data:") return null;
   let comma = -1;
   const scanEnd = Math.min(url.length, 5 + MAX_HEADER_CHARS + 1);
@@ -604,13 +809,29 @@ export function decodeDataImageUrl(url: string, maxBytes: number = MAX_DATA_IMAG
   }
   let bytes = base64 ? base64Bytes(url, comma + 1, maxBytes) : percentBytes(url, comma + 1, maxBytes);
   if (bytes === null) return null;
-  if (mime === "image/svg+xml") {
-    if (charset !== "" && charset !== "utf-8" && charset !== "us-ascii") {
-      // Percent escapes name bytes in the declared charset; the file written out is UTF-8.
-      bytes = toUtf8(bytes, charset, maxBytes);
-      if (bytes === null) return null;
-    }
-    if (!isSvgDocument(bytes)) return null;
+  if (mime === "image/svg+xml" && charset !== "" && charset !== "utf-8" && charset !== "us-ascii") {
+    // Percent escapes name bytes in the declared charset; the file written out is UTF-8.
+    bytes = toUtf8(bytes, charset, maxBytes);
+    if (bytes === null) return null;
   }
-  return { mime, ext, bytes };
+  return { mime, ext, bytes, pixels: 0 };
+}
+
+/**
+ * Decodes a `data:` URL that carries an image, or answers null for anything else: a URL whose
+ * payload doesn't decode (see decodeDataUrlPayload), a raster that isn't a format this module can
+ * read the size of or that declares a picture past the side or pixel limits, or an SVG that isn't a
+ * document. `maxBytes` is the payload bound; a caller that reads a URL from an untrusted page can
+ * lower it.
+ */
+export function decodeDataImageUrl(url: string, maxBytes: number = MAX_DATA_IMAGE_BYTES): DataImage | null {
+  const image = decodeDataUrlPayload(url, maxBytes);
+  if (image === null) return null;
+  if (image.mime === "image/svg+xml") {
+    if (!isSvgDocument(image.bytes)) return null;
+  } else {
+    if (!rasterWithinLimits(image.bytes)) return null;
+    image.pixels = declaredPixels;
+  }
+  return image;
 }

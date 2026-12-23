@@ -10,4 +10,4 @@
 // path: the file name a payload is written under is a hash of its URL and an extension from that
 // module's fixed table, so a URL cannot steer the write.
 
-export { MAX_DATA_IMAGE_BYTES, decodeDataImageUrl, isReplaceableRenameError, isSvgDocument, type DataImage } from "../shared/data-image-url.ts";
+export { MAX_DATA_IMAGE_BYTES, decodeDataImageUrl, decodeDataUrlPayload, isReplaceableRenameError, isSvgDocument, type DataImage } from "../shared/data-image-url.ts";

@@ -3025,11 +3025,25 @@ typedef struct {
   int w, h;
   /** The D3D12 texture made from `px` for the GPU scene, or -1 until the first GPU frame. */
   int gpu_tex;
+  /** 1 once host_image_release emptied the entry: it draws nothing, on either path. */
+  int released;
 } Image;
 
 #define MAX_IMAGES 512
 static Image g_images[MAX_IMAGES];
 static int g_image_count = 0;
+// Entries host_image_release emptied, which the next load takes before the table grows: the table
+// is fixed, so a page that keeps setting new pictures must hand old ones back.
+static int g_image_free[MAX_IMAGES];
+static int g_image_free_count = 0;
+// How many times an entry was taken by a new image: part of every cached tile's key, so a tile
+// drawn from an entry's old image is never found for the new one.
+static uint64_t g_image_reuses = 0;
+
+// A header names its picture's size and a decode allocates what it names, so a picture past
+// these is not decoded at all, whatever file it came from.
+#define IMAGE_MAX_SIDE 16384
+#define IMAGE_MAX_PIXELS (64.0 * 1024.0 * 1024.0)
 
 static IWICImagingFactory *wic_factory(void) {
   static IWICImagingFactory *factory = NULL;
@@ -3204,6 +3218,15 @@ int32_t host_image_load(const uint8_t *path, size_t path_len, int32_t oriented) 
   if (FAILED(hr) || !decoder) return -1;
   int orientation = 1;
   hr = decoder->GetFrame(0, &frame);
+  if (SUCCEEDED(hr)) {
+    UINT fw = 0, fh = 0;
+    if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0 || fw > IMAGE_MAX_SIDE ||
+        fh > IMAGE_MAX_SIDE || (double)fw * (double)fh > IMAGE_MAX_PIXELS) {
+      frame->Release();
+      decoder->Release();
+      return -1;
+    }
+  }
   if (SUCCEEDED(hr) && oriented) {
     orientation = exif_orientation(name);
     if (orientation <= 1) orientation = wic_orientation(frame);
@@ -3229,12 +3252,18 @@ int32_t host_image_load(const uint8_t *path, size_t path_len, int32_t oriented) 
     free(px);
     return -1;
   }
-  if (g_image_count >= MAX_IMAGES) {
+  int id;
+  if (g_image_free_count > 0) {
+    id = g_image_free[--g_image_free_count];
+    g_image_reuses++;
+  } else if (g_image_count < MAX_IMAGES) {
+    id = g_image_count++;
+  } else {
     bitmap->Release();
     free(px);
     return -1;
   }
-  int id = g_image_count++;
+  g_images[id].released = 0;
   g_images[id].bitmap = bitmap;
   g_images[id].px = px;
   g_images[id].stride = stride;
@@ -3258,6 +3287,28 @@ double host_image_width(int32_t id) {
 
 double host_image_height(int32_t id) {
   return id >= 0 && id < g_image_count ? g_images[id].h : 0;
+}
+
+/**
+ * Frees a decoded image the runtime no longer uses: its bitmap, its pixels and the GPU texture
+ * made from them. The entry draws nothing from here on and the next load takes it. The runtime
+ * releases an image only once nothing it keeps names the id.
+ */
+void host_image_release(int32_t id) {
+  if (id < 0 || id >= g_image_count) return;
+  Image *img = &g_images[id];
+  if (!img->bitmap && !img->px) return; // already released
+  if (img->bitmap) img->bitmap->Release();
+  free(img->px);
+  if (img->gpu_tex >= 0) gpu_d3d12_texture_destroy(img->gpu_tex); // waits for frames using it
+  img->bitmap = NULL;
+  img->px = NULL;
+  img->stride = 0;
+  img->w = 0;
+  img->h = 0;
+  img->gpu_tex = -1;
+  img->released = 1;
+  if (g_image_free_count < MAX_IMAGES) g_image_free[g_image_free_count++] = id;
 }
 
 // WIC decodes on the thread that asks, so a load is over when host_image_load answers: there is
@@ -3983,6 +4034,7 @@ static void paint_inset_shadow(const Cmd *c) { paint_shadow(c, 1); }
 static void paint_image(const Cmd *c) {
   if (c->image < 0 || c->image >= g_image_count) return;
   Image *img = &g_images[c->image];
+  if (!img->bitmap) return; // released: nothing to draw
   D2D1_RECT_F dest = D2D1::RectF((FLOAT)c->x, (FLOAT)c->y, (FLOAT)(c->x + c->w), (FLOAT)(c->y + c->h));
   D2D1_RECT_F src;
   int has_src = c->sw > 0 && c->sh > 0;
@@ -5260,6 +5312,7 @@ static int win_gpu_image_texture(void *ctx, int image_id, int *w, int *h) {
   (void)ctx;
   if (image_id < 0 || image_id >= g_image_count) return -1; // no such image: nothing paints
   Image *img = &g_images[image_id];
+  if (img->released) return -1; // emptied: nothing paints, and the frame needn't fall back
   if (img->px == NULL || img->w <= 0 || img->h <= 0 || img->stride < img->w * 4) {
     // The image is decoded (it has a host bitmap) but its pixels were not kept, so only the
     // host's raster can draw it. The scene answers -1 and would skip it; decline the frame.
@@ -5393,6 +5446,7 @@ static uint64_t comp_hash_cmd(uint64_t h, const Cmd *c) {
   // `handle` is the command's index within the frame, so it changes with every command before
   // it, and says nothing about the pixels.
   h = comp_mix(h, (uint64_t)(uint32_t)c->kind | ((uint64_t)(uint32_t)c->image << 32));
+  h = comp_mix(h, g_image_reuses);
   const double d[] = {c->x, c->y, c->w, c->h, c->radius, c->line_width, c->line_height, c->size,
                       c->weight, c->sx, c->sy, c->sw, c->sh, c->p0, c->p1, c->p2, c->p3, c->dx,
                       c->dy, c->blur, c->letter, c->word, c->alpha};

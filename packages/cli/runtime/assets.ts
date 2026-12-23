@@ -19,17 +19,27 @@ export function assetRoot(): string {
   return root;
 }
 
-/** Whether a path is absolute rather than relative to the bundle: a POSIX path, a Windows drive
- *  path (`C:\…`, `C:/…`), which starts with its drive letter rather than a slash, or a Windows
- *  UNC path (`\\server\share\…`, and the `\\?\` form), which starts with two backslashes. */
+/** Whether a path names another machine rather than this one: a Windows UNC path
+ *  (`\\server\share\…`), its `\\?\` and `\\.\` device forms, or the same with forward
+ *  slashes (`//server/share`), which Windows reads the same way. Opening one makes the system
+ *  connect to that server, so no image, font or other file the runtime reads may be one. */
+export function isRemotePath(path: string): boolean {
+  return path.length >= 2 && (path[0] === "\\" || path[0] === "/") && (path[1] === "\\" || path[1] === "/");
+}
+
+/** Whether a path is absolute rather than relative to the bundle: a POSIX path or a Windows drive
+ *  path (`C:\…`, `C:/…`), which starts with its drive letter rather than a slash. A remote path
+ *  (see isRemotePath) is neither: assetPath refuses it. */
 export function isAbsolutePath(path: string): boolean {
-  return path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\");
+  return (path.startsWith("/") && !isRemotePath(path)) || /^[A-Za-z]:[\\/]/.test(path);
 }
 
 /** The place on disk a path the build wrote names: the bundle's copy of a relative path, or the
  *  absolute path itself (a dev build's, one a script built from a directory, or one the data:
- *  decoder wrote into the temporary directory). */
+ *  decoder wrote into the temporary directory). "" for a remote path, which names no file of the
+ *  app's and is never opened. */
 export function assetPath(path: string): string {
+  if (isRemotePath(path)) return "";
   if (path === "" || isAbsolutePath(path) || root === "") return path;
   return root + "/" + path;
 }

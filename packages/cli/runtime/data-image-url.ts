@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { decodeDataImageUrl, isReplaceableRenameError } from "../shared/data-image-url.ts";
 
-export { MAX_DATA_IMAGE_BYTES, decodeDataImageUrl, isReplaceableRenameError, type DataImage } from "../shared/data-image-url.ts";
+export { MAX_DATA_IMAGE_BYTES, decodeDataImageUrl, decodeDataUrlPayload, isReplaceableRenameError, type DataImage } from "../shared/data-image-url.ts";
 
 /** The private directory these payloads are written into: one per user under the system temp
  *  directory, mode 0700 and owned by this process's user, like the compiler's. "" when the path
@@ -53,9 +53,23 @@ function rememberWritten(key: string, path: string): void {
   written.delete(key);
   if (written.size >= WRITTEN_LIMIT) {
     const oldest = written.keys().next();
-    if (oldest.done !== true) written.delete(oldest.value);
+    if (oldest.done !== true) {
+      const oldPath = written.get(oldest.value);
+      if (oldPath !== undefined) weights.delete(oldPath);
+      written.delete(oldest.value);
+    }
   }
   written.set(key, path);
+}
+
+/** What a decode of each written file holds, in bytes, by path (see dataImageWeight). */
+const weights: Map<string, number> = new Map();
+
+/** How many bytes one host decode of a file dataImagePath wrote holds: four a pixel, as its header
+ *  declares the picture. 0 for an SVG, which the host doesn't decode (its bitmap is reserved at the
+ *  size it is rasterized at), and for a path it didn't write. */
+export function dataImageWeight(path: string): number {
+  return weights.get(path) ?? 0;
 }
 
 /** The keys of URLs that failed to decode or write, so a broken image a page restyles every
@@ -134,6 +148,7 @@ function stageAndRename(dir: string, target: string, ext: string, bytes: Uint8Ar
 export function forgetDataImagePath(url: string): void {
   const key = urlKey(url);
   const path = written.get(key);
+  if (path !== undefined) weights.delete(path);
   written.delete(key);
   failed.delete(key);
   if (path === undefined) return;
@@ -172,5 +187,6 @@ export function dataImagePath(url: string): string {
     return "";
   }
   rememberWritten(key, target);
+  weights.set(target, image.mime === "image/svg+xml" ? 0 : image.pixels * 4);
   return target;
 }

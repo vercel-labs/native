@@ -53,9 +53,14 @@ export interface GradientLookup {
   kind(id: string): number | null;
   /** The attributes of the element with this id, or null. */
   attrs(id: string): AttrGet | null;
-  /** The <stop> children of the element with this id. */
-  stops(id: string): AttrGet[];
+  /** The <stop> children of the element with this id: at most `limit` of them, the first ones, so
+   *  a gradient with a huge number of stops is never read whole. */
+  stops(id: string, limit: number): AttrGet[];
 }
+
+/** The most stops a gradient is read with; any after them are left out. A host gradient takes 256
+ *  stops at most, and every shape the gradient paints hands its stops to the host again. */
+export const MAX_GRADIENT_STOPS = 256;
 
 /** One attribute of a style="" attribute's declarations, or null. */
 function styleProp(get: AttrGet, name: string): string | null {
@@ -132,7 +137,7 @@ export function parseGradient(kind: number, id: string, lookup: GradientLookup,
   // The first element in the chain with stops gives the gradient its stops.
   let stopEls: AttrGet[] = [];
   for (const at of chain) {
-    const list = lookup.stops(at);
+    const list = lookup.stops(at, MAX_GRADIENT_STOPS);
     if (list.length > 0) { stopEls = list; break; }
   }
   const stops: number[] = [];

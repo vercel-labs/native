@@ -248,6 +248,7 @@
     { "name": "hostImageReady", "symbol": "host_image_ready", "params": ["i32"], "returns": "i32" },
     { "name": "hostImageFailed", "symbol": "host_image_failed", "params": ["i32"], "returns": "i32" },
     { "name": "hostImagesSettled", "symbol": "host_images_settled", "params": [], "returns": "void" },
+    { "name": "hostImageRelease", "symbol": "host_image_release", "params": ["i32"], "returns": "void" },
 
     { "name": "hostVideoOpen", "symbol": "host_video_open", "params": ["string"], "returns": "i32" },
     { "name": "hostVideoClose", "symbol": "host_video_close", "params": ["i32"], "returns": "void" },

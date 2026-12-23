@@ -2409,18 +2409,30 @@ void host_shadow_inset(double x, double y, double w, double h,
 // repaint with it. `NATIVE_IMAGE_WORKERS=0` decodes at load on the calling thread instead.
 
 typedef struct {
-  int state;       // 0 pending, 1 decoded, -1 failed
-  CGImageRef img;  // the pixels once state is 1; kept for the life of the process
+  int state;       // 0 pending, 1 decoded, -1 failed, 2 released, 3 released while decoding
+  CGImageRef img;  // the pixels once state is 1; kept until the runtime releases the image
   int w, h;        // the size it paints at, with its EXIF orientation applied
   int gpu_tex;     // the GPU rasterizer's texture over the pixels, -1 until it draws one
   // The pixels as plain premultiplied RGBA, top row first, for the canvas draw's vImage path:
   // made on first use and kept for the life of the process.
   uint8_t *cpu;
   int cpu_stride;
+  // How many images the slot has held before this one: part of the key a cached tile of the image
+  // is found by, so a slot taken by a new image never answers with the old one's tiles.
+  uint32_t reuse;
 } ImageSlot;
 
 static ImageSlot *g_image_slots = NULL;
 static int g_image_count = 0, g_image_cap = 0;
+// Slots host_image_release emptied, which the next load takes before the table grows.
+static int32_t *g_image_free = NULL;
+static int g_image_free_count = 0, g_image_free_cap = 0;
+static void image_texture_destroy(int tex);
+
+// A header names its picture's size and a decode allocates what it names, so a picture past
+// these is not decoded at all, whatever file it came from.
+#define IMAGE_MAX_SIDE 16384
+#define IMAGE_MAX_PIXELS (64.0 * 1024.0 * 1024.0)
 static NSMutableDictionary<NSString *, NSNumber *> *g_image_ids = nil;
 
 /** Guards the slot table and the decode queue; a worker publishes a slot's pixels under it. */
@@ -2495,20 +2507,52 @@ static CGImageRef decode_image(CGImageSourceRef src, int orientation) {
   return img;
 }
 
-/** Keeps a decode's pixels in its slot and tells the poll there is news. */
+/** Puts an emptied slot on the free list for the next load to take; the caller holds the lock.
+ *  A free list that can't grow leaves the slot empty rather than reused. */
+static void image_slot_free_locked(int32_t id) {
+  ImageSlot *slot = &g_image_slots[id];
+  slot->state = 2;
+  slot->img = NULL;
+  slot->cpu = NULL;
+  slot->cpu_stride = 0;
+  slot->gpu_tex = -1;
+  slot->w = 0;
+  slot->h = 0;
+  if (g_image_free_count == g_image_free_cap) {
+    int cap = g_image_free_cap ? g_image_free_cap * 2 : 16;
+    int32_t *grown = (int32_t *)realloc(g_image_free, (size_t)cap * sizeof(int32_t));
+    if (!grown) return;
+    g_image_free = grown;
+    g_image_free_cap = cap;
+  }
+  g_image_free[g_image_free_count++] = id;
+}
+
+/** Counts a decode as over, whatever came of it; the caller holds the lock. */
+static void image_decode_over_locked(void) {
+  g_image_pending--;
+  g_image_events++;
+  if (g_image_pending == 0) pthread_cond_broadcast(&g_image_idle);
+}
+
+/** Keeps a decode's pixels in its slot and tells the poll there is news. A decode whose image was
+ *  released while it ran (state 3) has nobody to keep its pixels for: they go, and so does the slot. */
 static void publish_image(int32_t id, CGImageRef img) {
   pthread_mutex_lock(&g_image_lock);
   ImageSlot *slot = &g_image_slots[id];
-  if (img != NULL) {
-    slot->img = img; // the slot owns it for the life of the process
+  CGImageRef drop = NULL;
+  if (slot->state == 3) {
+    drop = img;
+    image_slot_free_locked(id);
+  } else if (img != NULL) {
+    slot->img = img; // the slot owns it until host_image_release
     slot->state = 1;
   } else {
     slot->state = -1;
   }
-  g_image_pending--;
-  g_image_events++;
-  if (g_image_pending == 0) pthread_cond_broadcast(&g_image_idle);
+  image_decode_over_locked();
   pthread_mutex_unlock(&g_image_lock);
+  if (drop != NULL) CGImageRelease(drop);
 }
 
 static void *image_worker(void *unused) {
@@ -2517,6 +2561,9 @@ static void *image_worker(void *unused) {
     pthread_mutex_lock(&g_image_lock);
     while (g_image_queue_next >= g_image_queue_count) pthread_cond_wait(&g_image_wake, &g_image_lock);
     ImageJob job = g_image_queue[g_image_queue_next++];
+    // A queue that has been worked through starts again from its front, so it never holds more
+    // than the decodes still waiting.
+    if (g_image_queue_next == g_image_queue_count) g_image_queue_next = g_image_queue_count = 0;
     pthread_mutex_unlock(&g_image_lock);
     CGImageRef img = NULL;
     @autoreleasepool {
@@ -2548,6 +2595,13 @@ static void start_image_pool(void) {
 /** Queues a decode; the caller has already counted it in g_image_pending. */
 static void queue_image(int32_t id, CGImageSourceRef src, int orientation) {
   pthread_mutex_lock(&g_image_lock);
+  // The jobs already taken are dropped from the front before the queue grows.
+  if (g_image_queue_count == g_image_queue_cap && g_image_queue_next > 0) {
+    memmove(g_image_queue, g_image_queue + g_image_queue_next,
+            (size_t)(g_image_queue_count - g_image_queue_next) * sizeof(*g_image_queue));
+    g_image_queue_count -= g_image_queue_next;
+    g_image_queue_next = 0;
+  }
   if (g_image_queue_count == g_image_queue_cap) {
     int cap = g_image_queue_cap ? g_image_queue_cap * 2 : 16;
     ImageJob *grown = (ImageJob *)realloc(g_image_queue, (size_t)cap * sizeof(*grown));
@@ -2579,6 +2633,19 @@ static void queue_image(int32_t id, CGImageSourceRef src, int orientation) {
 /** Reserves a slot for a file whose header has been read; the pixels come later. */
 static int32_t image_slot_new(int w, int h) {
   pthread_mutex_lock(&g_image_lock);
+  if (g_image_free_count > 0) {
+    int32_t reused = g_image_free[--g_image_free_count];
+    g_image_slots[reused].reuse++;
+    g_image_slots[reused].state = 0;
+    g_image_slots[reused].img = NULL;
+    g_image_slots[reused].w = w;
+    g_image_slots[reused].h = h;
+    g_image_slots[reused].gpu_tex = -1;
+    g_image_slots[reused].cpu = NULL;
+    g_image_slots[reused].cpu_stride = 0;
+    pthread_mutex_unlock(&g_image_lock);
+    return reused;
+  }
   if (g_image_count == g_image_cap) {
     int cap = g_image_cap ? g_image_cap * 2 : 32;
     ImageSlot *grown = (ImageSlot *)realloc(g_image_slots, (size_t)cap * sizeof(*grown));
@@ -2590,6 +2657,7 @@ static int32_t image_slot_new(int w, int h) {
     g_image_cap = cap;
   }
   int32_t id = (int32_t)g_image_count++;
+  g_image_slots[id].reuse = 0;
   g_image_slots[id].state = 0;
   g_image_slots[id].img = NULL;
   g_image_slots[id].w = w;
@@ -2632,6 +2700,12 @@ int32_t host_image_load(const uint8_t *path, size_t path_len, int32_t oriented) 
       }
     }
     if (src == NULL) return -1; // no file to read: nothing to decode or report
+    if (!(pw > 0 && ph > 0 && pw <= IMAGE_MAX_SIDE && ph <= IMAGE_MAX_SIDE &&
+          (double)pw * (double)ph <= IMAGE_MAX_PIXELS)) {
+      // No size, or one past the limits: the decode would allocate whatever the header names.
+      CFRelease(src);
+      return -1;
+    }
     // Orientations 5-8 turn the image a quarter, so the size it paints at is the swapped one.
     int w = o >= 5 ? ph : pw, h = o >= 5 ? pw : ph;
     int32_t id = image_slot_new(w > 0 ? w : 0, h > 0 ? h : 0);
@@ -2656,6 +2730,54 @@ int32_t host_image_load(const uint8_t *path, size_t path_len, int32_t oriented) 
     queue_image(id, src, oriented ? o : 0);
     return id;
   }
+}
+
+/**
+ * Frees a decoded image the runtime no longer uses: its pixels, the RGBA copy and GPU texture made
+ * from them, and the path it was loaded by, so loading the path again decodes it afresh. The slot
+ * draws nothing from here on and the next load takes it. A decode still running keeps its slot:
+ * the runtime releases an image only once its decode is over and nothing it keeps names the id.
+ */
+void host_image_release(int32_t id) {
+  if (id < 0 || id >= g_image_count) return;
+  @autoreleasepool {
+    for (NSString *key in [g_image_ids allKeysForObject:@(id)]) [g_image_ids removeObjectForKey:key];
+  }
+  pthread_mutex_lock(&g_image_lock);
+  ImageSlot *slot = &g_image_slots[id];
+  if (slot->state == 2 || slot->state == 3) {
+    pthread_mutex_unlock(&g_image_lock);
+    return;
+  }
+  if (slot->state == 0) {
+    // Still decoding: a decode still in the queue is cancelled here and never runs; one a worker
+    // has started is marked, and publish_image drops what it makes.
+    CGImageSourceRef cancelled = NULL;
+    for (int i = g_image_queue_next; i < g_image_queue_count; i++) {
+      if (g_image_queue[i].id != id) continue;
+      cancelled = g_image_queue[i].src;
+      memmove(g_image_queue + i, g_image_queue + i + 1, (size_t)(g_image_queue_count - i - 1) * sizeof(*g_image_queue));
+      g_image_queue_count--;
+      break;
+    }
+    if (cancelled != NULL) {
+      image_slot_free_locked(id);
+      image_decode_over_locked();
+    } else {
+      slot->state = 3;
+    }
+    pthread_mutex_unlock(&g_image_lock);
+    if (cancelled != NULL) CFRelease(cancelled);
+    return;
+  }
+  CGImageRef img = slot->img;
+  uint8_t *cpu = slot->cpu;
+  int tex = slot->gpu_tex;
+  image_slot_free_locked(id);
+  pthread_mutex_unlock(&g_image_lock);
+  if (img) CGImageRelease(img);
+  free(cpu);
+  if (tex >= 0) image_texture_destroy(tex);
 }
 
 static CGImageRef image_at(int32_t id) {
@@ -3277,6 +3399,8 @@ int32_t host_canvas_create(double w, double h) {
   return id;
 }
 
+static void canvas_drop_textures(Canvas *c);
+
 void host_canvas_resize(int32_t id, double w, double h) {
   Canvas *c = canvas_at(id);
   if (!c) return;
@@ -3284,6 +3408,10 @@ void host_canvas_resize(int32_t id, double w, double h) {
   if (h < 1 || h > 16384) h = h < 1 ? 1 : 16384;
   c->w = floor(w);
   c->h = floor(h);
+  // The textures made for the old size go now rather than at the next composite: a canvas the
+  // runtime shrinks to hand back (an SVG image's bitmap, see releaseSvgProgram) may never be
+  // composited again, and would otherwise keep GPU memory of its old size for good.
+  canvas_drop_textures(c);
   canvas_reset(c);
   gl_resize_canvas(id, c->w, c->h);
 }
@@ -13817,13 +13945,15 @@ static inline uint64_t key_double(uint64_t h, double d) {
   return key_mix(h, v);
 }
 
-/** A number that changes when an image's pixels land: 1 pending, 2 decoded, 3 failed. */
+/** A number that changes when an image's pixels land (1 pending, 2 decoded, 3 failed, 4 released)
+ *  and when its slot is taken by another image. */
 static uint64_t image_generation(int32_t id) {
   if (id < 0 || id >= g_image_count) return 0;
   pthread_mutex_lock(&g_image_lock);
   int state = g_image_slots[id].state;
+  uint32_t reuse = g_image_slots[id].reuse;
   pthread_mutex_unlock(&g_image_lock);
-  return (uint64_t)(state + 2);
+  return (uint64_t)(state + 2) | ((uint64_t)reuse << 8);
 }
 
 static uint64_t key_cmd(uint64_t h, const Cmd *c) {
@@ -14627,6 +14757,34 @@ static int gpu_raster_frame(int target, double scale, int pw, int ph) {
  *  own waits, so the canvas paths call this as well as mt_tex_wait_idle. */
 static void gpu_raster_wait_texture(int tex) {
   if (g_gpu_metal != NULL && tex >= 0) gpu_metal_wait_texture(g_gpu_metal, tex);
+}
+
+/** Destroys a canvas's compositor textures once no frame in flight samples them; the next
+ *  composite makes new ones at the canvas's size. */
+static void canvas_drop_textures(Canvas *c) {
+  CompBackend *b = c->backend;
+  if (b == NULL) return;
+  for (int k = 0; k < 2; k++) {
+    // Slot 0 is the backend's white texture, never a canvas's (see the composite's recreate loop).
+    if (c->tex[k] > 0) {
+      gpu_raster_wait_texture(c->tex[k]);
+      mt_tex_wait_idle(b, c->tex[k]);
+      b->vt->tex_destroy(b, c->tex[k]);
+    }
+    c->tex[k] = -1;
+  }
+  c->tex_w = 0;
+  c->tex_h = 0;
+  c->tex_cur = -1;
+}
+
+/** Destroys a released image's texture once no frame in flight samples it. */
+static void image_texture_destroy(int tex) {
+  CompBackend *b = window_backend();
+  if (b == NULL || tex < 0) return;
+  gpu_raster_wait_texture(tex);
+  mt_tex_wait_idle(b, tex);
+  b->vt->tex_destroy(b, tex);
 }
 
 static int gpu_raster_frame_stage(void *texture, double scale, int pw, int ph) {

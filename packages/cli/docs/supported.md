@@ -1173,8 +1173,12 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   directories stay apart, a query or fragment in a URL is not part of the file's name, and a `data:` image gets a
   file of its own — decoded while the build runs (base64 or percent-encoded), or when a script assigns one to
   an `<img>` or a background, a border image, a mask or a cursor at run time. The build and the runtime accept the
-  same URLs: a payload of up to 16 MiB, base64 whose padding (when present) completes its last quantum, and for
-  an SVG a document whose root element is `<svg>`; anything else leaves the image unloaded. A `public` directory beside the page is the site root, as it is in the web's build tools: every
+  same URLs: a payload of up to 16 MiB, a PNG, JPEG, GIF, BMP, WebP, ICO or AVIF whose header declares at most
+  16384 pixels a side and 32 Mi pixels in all (every GIF frame together; bytes that are none of these formats are no
+  image), base64 whose padding (when present) completes its last quantum, and for
+  an SVG a document whose root element is `<svg>`; anything else leaves the image unloaded. A page keeps the
+  64 data: URLs its scripts set most recently, up to 256 MiB of decoded pictures; an image still showing one that
+  fell out keeps its picture. A `public` directory beside the page is the site root, as it is in the web's build tools: every
   file in it is copied to the bundle's root as it is, so a URL a script builds at run time (`cover.src =
   "/covers/" + name`) names one. A dev build keeps the source paths and copies nothing; its `/` URLs resolve
   against `public/`. `srcset` selection isn't implemented yet,
