@@ -21,6 +21,7 @@ import { gradientCss } from "../shared/css/gradients.ts";
 import { colorText, systemColorText } from "./system-colors.ts";
 import { evalExpr, exprHasCq, exprHasPercent } from "../shared/css/length-exprs.ts";
 import { longhandIds } from "../shared/css/shorthands.ts";
+import { splitValue } from "../shared/css/fonts.ts";
 import { hasVar, stripComments, substituteVars, wideKeyword } from "../shared/css/vars.ts";
 import { fitsSyntax } from "../shared/css/syntax.ts";
 import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
@@ -1470,6 +1471,7 @@ function clearPropBit(bits: Uint32Array, p: number): void {
  * tell the inherited-only fast path a child whose own value a moved inherited value can't reach.
  */
 function noteDeclared(el: Element, p: number): void {
+  noteWritten(p);
   if (el.declaredProps !== null) el.declaredProps[p] = 1;
   if (INHERITS[p]) {
     if (el.inhDeclared === null) el.inhDeclared = new Uint32Array(PROP_WORDS);
@@ -1569,18 +1571,170 @@ function forgetColorText(el: Element, p: number): void {
   if (el.colorText !== null) el.colorText.delete(p);
 }
 
-/** The declarations whose value needs the element's own colour, applied once the cascade ends. */
-let deferredCurrent: { prop: string; value: string; important: boolean; author: boolean }[] = [];
+/**
+ * The unresolved text one longhand of a declaration keeps for a box that inherits it: the
+ * component of the value that names currentColor, since only that component follows the colour the
+ * inheriting box computes. A shorthand's other longhands hold values the colour can't move — the
+ * `7px` and the `solid` of a `border` — so they keep no text, and a box that inherits one copies
+ * the value the parent computed instead of reading the whole shorthand as that longhand.
+ */
+function longhandColorText(el: Element, parent: Node | null, prop: string, decls: number[], k: number,
+  value: string): string | undefined {
+  const ids = longhandIds(prop);
+  // The declaration is a longhand itself, so all of its text is the value it resolves.
+  if (ids === null || ids.length === 1) return value;
+  if (!hasDeferredCurrentColor(value)) return undefined;
+  const p = decls[k];
+  const name = P.PROPERTY_NAMES[p];
+  for (const part of splitValue(value)) {
+    if (!hasDeferredCurrentColor(part)) continue;
+    // The component belongs to the longhand when it computes to the value the declaration gave it.
+    const mine = compiledText(name, withSystemColors(name, resolveOwnCurrentColor(el, name, part, parent)));
+    if (mine !== null && mine.length === 3 && mine[0] === p && mine[1] === decls[k + 1] &&
+      mine[2] === decls[k + 2]) return part;
+  }
+  return undefined;
+}
+
+/**
+ * The declarations whose value needs the element's own colour, applied once the cascade ends.
+ * Each keeps the place it had in the cascade: `seq` on the order every declaration write takes
+ * (see noteWritten), and `side` on the order the four-sided properties compete by (see noteSide).
+ */
+let deferredCurrent: { prop: string; value: string; important: boolean; author: boolean; seq: number; side: number }[] = [];
 let flushingCurrent = false;
+/** While a deferred declaration is applied, the side order it had in the cascade. */
+let replaySide = 0;
+
+// The order of every declaration write, across elements: a property's last write is compared
+// with a deferred declaration's place, so a declaration that came later in the cascade (a later
+// layer, the inline style, an !important one) keeps the property. The counter never resets, so
+// a value an earlier element left behind is always older than this element's declarations.
+let declSeq = 0;
+let propWrite: Float64Array | null = null;
+
+/** Notes that the cascade wrote property `p`, at the next place in its order. */
+function noteWritten(p: number): void {
+  if (propWrite === null) propWrite = new Float64Array(P.PROP_COUNT);
+  propWrite[p] = ++declSeq;
+}
+
+/** Holds a declaration that names currentColor until the element's own colour is known. */
+function deferCurrent(prop: string, value: string, important: boolean, author: boolean): void {
+  // A declaration held back while one is replayed can come back to a declaration this pass already
+  // replayed — each replay hands the same unresolved text back — and the pass would never end. It
+  // stops here instead: the value it names is already in the cascade, once.
+  if (flushingCurrent && replayedCurrent !== null && replayedCurrent.has(prop + "\u0000" + value)) return;
+  deferredCurrent.push({ prop, value, important, author, seq: ++declSeq, side: ++sideSeq });
+}
+
+/**
+ * Applies the declarations that waited for the element's own colour, each as the cascade placed
+ * it (CSS Cascade 5 §6): a longhand that a later declaration wrote keeps that value, whatever
+ * origin, layer or importance made it later, and only the longhands the deferred declaration
+ * still wins take its value.
+ *
+ * The replay ends: a round may hold a declaration back again (a var() that comes out as `inherit`
+ * under a parent whose own value still names the colour), and a declaration that comes back to one
+ * already replayed, or a pass past MAX_FLUSH_ROUNDS, is dropped rather than repeated.
+ */
+function flushDeferredCurrent(el: Element, parent: Node | null): void {
+  const replayed = new Set<string>();
+  replayedCurrent = replayed;
+  try {
+    for (let round = 0; deferredCurrent.length > 0; round++) {
+      if (round === MAX_FLUSH_ROUNDS) {
+        deferredCurrent = [];
+        return;
+      }
+      flushDeferredRound(el, parent, replayed);
+    }
+  } finally {
+    replayedCurrent = null;
+  }
+}
+
+/**
+ * The rounds one element's replay may take. One is always enough for a value the cascade settled;
+ * a second serves a var() that comes out as a keyword over an unresolved inherited text. The bound
+ * is what keeps a page's style pass finishing when a value keeps naming the same unresolved text.
+ */
+const MAX_FLUSH_ROUNDS = 8;
+
+/** The declarations this element has already replayed, so one that comes back again stops. */
+let replayedCurrent: Set<string> | null = null;
+
+function flushDeferredRound(el: Element, parent: Node | null, replayed: Set<string>): void {
+  const waiting = deferredCurrent;
+  deferredCurrent = [];
+  // What each declaration lost to a later one is read before any of them applies, as applying
+  // one is itself a write.
+  const kept: (number[] | null)[] = [];
+  for (const d of waiting) {
+    replayed.add(d.prop + "\u0000" + d.value);
+    const ids = longhandIds(d.prop);
+    let later: number[] | null = null;
+    if (ids !== null && propWrite !== null) {
+      for (const p of ids) if (propWrite[p] > d.seq) (later ??= []).push(p);
+    }
+    kept.push(ids !== null && later !== null && later.length === ids.length ? [] : later);
+  }
+  flushingCurrent = true;
+  try {
+    for (let i = 0; i < waiting.length; i++) {
+      const d = waiting[i];
+      const later = kept[i];
+      // Every longhand it names was declared again later: nothing of it is left to apply.
+      if (later !== null && later.length === 0) continue;
+      const saved = later === null ? null : later.map((p) => ({
+        p,
+        v: el.sv[p],
+        u: el.su[p],
+        form: el.colorForm !== null ? el.colorForm.get(p) : undefined,
+        text: el.colorText !== null ? el.colorText.get(p) : undefined,
+      }));
+      replaySide = d.side;
+      applyText(el, d.prop, d.value, parent, d.important, d.author);
+      if (saved !== null) {
+        for (const s of saved) {
+          el.sv[s.p] = s.v;
+          el.su[s.p] = s.u;
+          if (s.form !== undefined) rememberColorForm(el, s.p, s.form);
+          else forgetColorForm(el, s.p);
+          if (s.text !== undefined) rememberColorText(el, s.p, s.text);
+          else forgetColorText(el, s.p);
+        }
+      }
+    }
+  } finally {
+    flushingCurrent = false;
+  }
+}
+
+/**
+ * Resolves the currentColor a colour function names. On the `color` property itself currentColor
+ * is the colour the element inherits (CSS Color 4 §4.4); for a generated box (::placeholder,
+ * ::before, ::after, ::marker) that is the colour of the element that makes it (Tailwind's
+ * preflight writes `::placeholder { color: color-mix(in oklab, currentcolor 50%, transparent) }`).
+ * Every other property resolves it against the box's own computed colour — its declared colour
+ * when it has one, else the inherited one — so a `border-color: currentcolor` next to
+ * `color: red` on the box is red, not the field's.
+ */
+function resolveOwnCurrentColor(el: Element, prop: string, text: string, parent: Node | null): string {
+  const owner = pseudoTest(el);
+  const inherited = parent instanceof Element ? parent.sv[P.P_COLOR] : 0x000000ff;
+  let source: number;
+  if (prop === "color") {
+    source = owner !== null && owner !== el && owner.sv[P.P_COLOR] !== -1
+      ? owner.sv[P.P_COLOR] : inherited;
+  } else {
+    source = el.sv[P.P_COLOR] !== -1 ? el.sv[P.P_COLOR] : inherited;
+  }
+  return resolveCurrentColor(text, colorText(source));
+}
 
 function applyText(el: Element, prop: string, value: string, parent: Node | null, important: boolean,
   author = false): void {
-  // currentColor is the element's own colour, and the cascade may not have applied `color` yet:
-  // the declaration waits until every declaration of this element has been.
-  if (!flushingCurrent && hasDeferredCurrentColor(value)) {
-    deferredCurrent.push({ prop, value, important, author });
-    return;
-  }
   const cprops = el.cprops;
   // A system colour (--native-sys-*) is the platform's, resolved here where the element's own
   // color-scheme is known.
@@ -1596,36 +1750,38 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
     }
     return undefined;
   };
+  // A var() is substituted before the value is computed (CSS Variables 1 §3), so the currentColor
+  // a colour function names may come from a custom property: `color-mix(in srgb, var(--c), red)`
+  // with `--c: currentcolor` needs the element's colour as much as one that spells it out.
+  const viaVar = hasVar(value) ? substituteVars(value, lookup) : undefined;
+  const named = hasDeferredCurrentColor(value) || (typeof viaVar === "string" && hasDeferredCurrentColor(viaVar));
+  // currentColor is the element's own colour, and the cascade may not have applied `color` yet:
+  // the declaration waits until every declaration of this element has been, keeping its place.
+  // On `color` itself currentColor is the inherited colour, already known, so it applies here.
+  if (!flushingCurrent && named && prop !== "color") {
+    deferCurrent(prop, value, important, author);
+    return;
+  }
   // A light-dark() asks for a colour by scheme; picking its branch first can leave a system colour
   // behind, which then resolves through a custom property, so it becomes that var() before the
   // reference is substituted — and again after, since a var() a page wrote may name a colour.
   let chosen = resolveLightDark(prop, value, dark);
-  // A colour function that names currentColor needs the element's own colour to finish. A
-  // generated box (::placeholder, ::before, ::after, ::marker) takes it from the element it
-  // belongs to: the box inherits that colour, and reading the box's own property here would read
-  // the initial value it has not been given yet — Tailwind's preflight sets
-  // `::placeholder { color: color-mix(in oklab, currentcolor 50%, transparent) }` and that came
-  // out as half-opacity white on a field whose colour was still inherited.
-  if (hasDeferredCurrentColor(chosen)) {
-    // On the `color` property itself, currentColor is the colour this element inherits; for a
-    // generated box (::placeholder, ::before, ::after, ::marker) that is the colour of the element
-    // that makes it (Tailwind's preflight writes `::placeholder { color: color-mix(in oklab,
-    // currentcolor 50%, transparent) }`). Every other property resolves currentColor against the
-    // box's own computed colour — its declared colour when it has one, else the inherited one — so
-    // a `border-color: currentcolor` next to `color: red` on the box is red, not the field's.
-    const owner = pseudoTest(el);
-    const inherited = parent instanceof Element ? parent.sv[P.P_COLOR] : 0x000000ff;
-    let source: number;
-    if (prop === "color") {
-      source = owner !== null && owner !== el && owner.sv[P.P_COLOR] !== -1
-        ? owner.sv[P.P_COLOR] : inherited;
-    } else {
-      source = el.sv[P.P_COLOR] !== -1 ? el.sv[P.P_COLOR] : inherited;
-    }
-    chosen = resolveCurrentColor(chosen, colorText(source));
-  }
+  // A colour function that names currentColor needs the element's own colour to finish (see
+  // resolveOwnCurrentColor for which colour that is on each property and box).
+  if (hasDeferredCurrentColor(chosen)) chosen = resolveOwnCurrentColor(el, prop, chosen, parent);
   const rewritten = withSystemColors(prop, chosen);
-  const substituted = !hasVar(rewritten) ? rewritten : substituteVars(rewritten, lookup);
+  // A value that neither light-dark() nor a system colour rewrote was substituted above already.
+  let substituted = !hasVar(rewritten) ? rewritten
+    : rewritten === value && viaVar !== undefined ? viaVar : substituteVars(rewritten, lookup);
+  // The substitution may have brought a light-dark() or a currentColor of its own: they resolve
+  // now, as they would have had the value spelled them out.
+  if (substituted !== null && viaVar !== undefined && (hasDeferredCurrentColor(substituted) ||
+    /(^|[^\w-])light-dark\(/i.test(substituted))) {
+    let again = resolveLightDark(prop, substituted, dark);
+    if (hasDeferredCurrentColor(again)) again = resolveOwnCurrentColor(el, prop, again, parent);
+    again = withSystemColors(prop, again);
+    substituted = !hasVar(again) ? again : substituteVars(again, lookup);
+  }
   // A value that comes out as a CSS-wide keyword behaves as the keyword, which CSS resolves
   // before the property's own grammar ever sees it.
   const keyword = substituted === null ? "" : wideKeyword(substituted);
@@ -1659,6 +1815,7 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
           el.sv[p] = ua[0];
           el.su[p] = ua[1];
           noteDeclared(el, p);
+          noteImportance(el, p, important);
           continue;
         }
       }
@@ -1674,7 +1831,7 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
           // The text resolves against this element's own colour, so the value follows both.
           noteFollowsParent(el, p);
           noteDependency(el, P.P_COLOR);
-          deferredCurrent.push({ prop: P.PROPERTY_NAMES[p], value: text, important, author });
+          deferCurrent(P.PROPERTY_NAMES[p], text, important, author);
           continue;
         }
         // A logical side shares its computed value with the physical side it names, so an
@@ -1693,13 +1850,14 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
         forgetColorForm(el, p);
       }
       noteDeclared(el, p);
+      noteImportance(el, p, important);
       if (inherit && parent !== null) noteFollowsParent(el, p);
       if (specified) noteFace(el, p);
       noteSide(p, el.sv[p], el.su[p], important);
     }
     return;
   }
-  const current = hasDeferredCurrentColor(value);
+  const current = named;
   // A value that names currentColor is computed from this element's colour, so a colour inherited
   // from an ancestor can move it (see the inherited-only fast path). A var() may be where the
   // currentColor comes from, so the substituted text counts too.
@@ -1717,11 +1875,17 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
     // A modern colour function's computed value keeps its own space for CSSOM to read back.
     if (form !== null) rememberColorForm(el, decls[k], form);
     else forgetColorForm(el, decls[k]);
-    // A property whose value names currentColor keeps the text that named it; one that resolved
-    // to a plain colour has no text to pass on.
-    if (current) rememberColorText(el, decls[k], value);
-    else forgetColorText(el, decls[k]);
+    // A property whose value names currentColor keeps the text that named it, its var()
+    // references substituted as a computed value has them; one that resolved to a plain colour
+    // has no text to pass on. A shorthand keeps only the component of each longhand that names
+    // the colour, so inheriting a width doesn't re-read the rest of the value as a width.
+    if (current) {
+      const text = longhandColorText(el, parent, prop, decls, k, viaVar ?? value);
+      if (text !== undefined) rememberColorText(el, decls[k], text);
+      else forgetColorText(el, decls[k]);
+    } else forgetColorText(el, decls[k]);
     noteDeclared(el, decls[k]);
+    noteImportance(el, decls[k], important);
     if (author) noteFace(el, decls[k]);
     noteSide(decls[k], decls[k + 1], decls[k + 2], important);
     if (decls[k] === P.P_FONT_SIZE) fontSizeDeclared = true;
@@ -2954,20 +3118,12 @@ function computeStyleCoreInner(el: Node, parent: Node | null): PrepassNode | nul
     // The element's first state is the @starting-style one: those declarations apply over the
     // regular cascade for this pass only, so the transition from them to the real style runs.
     if (el.starting) applyStarting(el, parent);
+    // A declaration that names currentColor waited for the element's own colour, which the
+    // cascade has now settled; each applies only where no later declaration took its place. A
+    // logical side among them is noted with the order it had, so it settles with the rest below.
+    if (deferredCurrent.length > 0) flushDeferredCurrent(el, parent);
     // The writing mode and direction are settled now, so the logical sides can find their own.
     resolveLogicalSides(el);
-    // A declaration that names currentColor waited for the element's own colour, which the
-    // cascade has now settled.
-    if (deferredCurrent.length > 0) {
-      const waiting = deferredCurrent;
-      deferredCurrent = [];
-      flushingCurrent = true;
-      // The box's `color` settles first: every other currentColor reads it, whichever order the
-      // declarations had in the cascade.
-      for (const d of waiting) if (d.prop === "color") applyText(el, d.prop, d.value, parent, d.important, d.author);
-      for (const d of waiting) if (d.prop !== "color") applyText(el, d.prop, d.value, parent, d.important, d.author);
-      flushingCurrent = false;
-    }
     if (profOn) { const t = performance.now(); styleProf.cascadeMs += t - tPrev; tPrev = t; }
     // currentColor: on `color` itself it is the inherited colour, and elsewhere the element's own.
     if (sv[P.P_COLOR] === -1) sv[P.P_COLOR] = parent !== null ? parent.sv[P.P_COLOR] : 0x000000ff;
@@ -4367,11 +4523,12 @@ function applyDirHint(el: Element): void {
 /** Notes a declaration that writes a side of the box, so the logical ones settle after it. */
 function noteSide(p: number, v: number, u: number, important: boolean): void {
   const slot = sideSlot(p);
+  // A deferred declaration keeps the order it had in the cascade, not the order it applies in.
   if (slot >= 0) {
-    sideOrder[slot] = ++sideSeq;
+    sideOrder[slot] = flushingCurrent ? Math.max(sideOrder[slot], replaySide) : ++sideSeq;
     return;
   }
-  if (isLogicalSide(p)) logicalAt.push(p, v, u, ++sideSeq, important ? 1 : 0);
+  if (isLogicalSide(p)) logicalAt.push(p, v, u, flushingCurrent ? replaySide : ++sideSeq, important ? 1 : 0);
 }
 
 /**
@@ -4522,6 +4679,7 @@ function applyHintDecls(el: Element, sv: Float64Array, su: Float64Array, importa
     su[d.p] = d.u;
     forgetColorForm(el, d.p);
     if (important) noteImportant(el, d.p);
+    noteWritten(d.p);
     if (d.p === P.P_FONT_SIZE) fontSizeDeclared = true;
   }
 }
@@ -4650,6 +4808,15 @@ function applyInline(el: Element, important: boolean, parent: Node | null): void
 /** Remembers that an important declaration set `p`, which a CSS animation must not override. */
 function noteImportant(el: Element, p: number): void {
   if (el.impProps.indexOf(p) < 0) el.impProps.push(p);
+}
+
+/**
+ * The same for a declaration kept as text, which expands to its longhands only here (see
+ * applyText): CSS Cascade 5 §6.1 puts every !important declaration over a CSS animation of the
+ * longhand it wins, whether the value spells out a colour, a keyword or a var() that names one.
+ */
+function noteImportance(el: Element, p: number, important: boolean): void {
+  if (important) noteImportant(el, p);
 }
 
 /** Whether the element's own declarations set font-size, as opposed to inheriting it. */

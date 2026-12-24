@@ -7,10 +7,12 @@ import type { Element, Node } from "../dom.ts";
 import { hostMeasureText } from "../host.ts";
 import { imageHasSize, imageObjectSize, imageRatio, imageSize, orientedImage } from "../images.ts";
 import { svgViewBox } from "../svg.ts";
-import { cqUnitPx, exprLength, isFlexContainer, isGridContainer, isLanesContainer, isRtl, isVerticalText, usedWritingMode } from "../style.ts";
+import { cqUnitPx, exprLength, isFlexContainer, isGridContainer, isLanesContainer, isRtl, isVerticalText, lineHeightPx, usedWritingMode } from "../style.ts";
 import { viewport } from "../viewport.ts";
 import { isQuirks, quirkHeight } from "../quirk.ts";
-import { evalExpr } from "../../shared/css/length-exprs.ts";
+import { parseLength } from "../../shared/css/declarations.ts";
+import type { Len } from "../../shared/css/declarations.ts";
+import { evalExpr, exprHasPercent } from "../../shared/css/length-exprs.ts";
 import { clipMarginRows } from "../../shared/css/properties/box.ts";
 import { contentMaxWidth, contentMinWidth, fontMetrics, textWidth } from "./text.ts";
 
@@ -276,17 +278,7 @@ export function isIntrinsicSize(u: number): boolean {
  */
 function naturalRatio(el: Node): number {
   if (!isReplaced(el)) return 0;
-  // An inline <svg>'s ratio is its viewBox's, whatever its width and height attributes say.
-  if (isSvgElement(el)) {
-    const view = svgViewBox(el as Element);
-    if (view !== null) return view[2] / view[3];
-    // Without a viewBox the attributes give a ratio only when both of them state a size; the
-    // 300-by-150 size an <svg> falls back to is a default, not a ratio of its own.
-    const e = el as Element;
-    const w = svgLengthAttr(e, "width", viewport.w);
-    const h = svgLengthAttr(e, "height", viewport.h);
-    return w !== null && h !== null && w > 0 && h > 0 ? w / h : 0;
-  }
+  if (isSvgElement(el)) return svgNaturalRatio(el as Element);
   const s = intrinsicSize(el);
   if (s[0] > 0 && s[1] > 0) return s[0] / s[1];
   // An image with a ratio and no size of its own has its ratio without an intrinsic size.
@@ -300,15 +292,58 @@ function naturalRatio(el: Node): number {
  */
 export function hasNaturalSize(el: Node): boolean {
   if (!isReplaced(el) || el.localName === "canvas" || el.localName === "video") return true;
-  // An inline <svg> has a size of its own only when both of its root width and height
-  // attributes are absolute lengths: a missing one is the 100% default, which is no size.
+  // An inline <svg> has a size of its own when either of its width and height attributes is a
+  // length that resolves to px: the ratio, or the 300-by-150 default, gives the other dimension
+  // (CSS Images 3 §5.3.1). A missing, percentage or invalid attribute is no natural dimension
+  // (SVG 2 §8.12).
   if (isSvgElement(el)) {
     const e = el as Element;
-    const w = e.getAttribute("width");
-    const h = e.getAttribute("height");
-    return w !== null && h !== null && !w.trim().endsWith("%") && !h.trim().endsWith("%");
+    return svgNaturalLength(e, "width") !== null || svgNaturalLength(e, "height") !== null;
   }
   return imageHasSize(el.imagePath);
+}
+
+/**
+ * Whether a replaced box has a preferred aspect ratio but no natural size: its auto width then
+ * comes from the space it is given rather than from its image (CSS Sizing 3 §5.1).
+ */
+export function ratioWithoutSize(el: Node): boolean {
+  return isReplaced(el) && !hasNaturalSize(el) && aspectRatio(el) > 0;
+}
+
+/**
+ * A min-width or min-height, read in the layout's axes, in px when its computed value is a
+ * <length>, otherwise NaN: `auto`, a percentage (alone or inside a math function) and the
+ * intrinsic sizing keywords are not one, whatever the containing block would resolve them to.
+ */
+function minLength(el: Node, p: number): number {
+  const q = turned(el) ? turnedProp(el, p) : p;
+  const u = el.su[q];
+  if (u === P.U_AUTO || u === P.U_PCT || isIntrinsicSize(u) || (u === P.U_EXPR && exprHasPercent(el.sv[q]))) return NaN;
+  const px = u >= P.U_CQW && u <= P.U_CQMAX ? cqUnitPx(el, el.sv[q], u) : lenPhys(el, q, NaN);
+  return Number.isFinite(px) ? px : NaN;
+}
+
+/**
+ * The border-box width a replaced box with a ratio and no natural size takes at max-content when
+ * the space across its inline axis is indefinite, so there is nothing to stretch into (CSS Sizing
+ * 3 §5.1). Each minimum whose computed value is a <length> contributes a width: a min-width its
+ * own, box-sized, and a min-height the width the ratio gives it, box-sized; the larger wins, a
+ * zero minimum contributing zero. Only when neither minimum is a <length> does the initial
+ * containing block's size along this axis stand in. In a turned frame this axis is the page's
+ * vertical one, so the initial containing block gives its height. The box's max-height and the
+ * caller's width limits still apply on top of this.
+ */
+export function ratioFallbackW(el: Node, cbW: number, cbH: number, padBasis: number = cbW): number {
+  const border = el.sv[P.P_BOX_SIZING] === P.BS_BORDER;
+  const pad = padH(el, padBasis);
+  const minW = minLength(el, P.P_MIN_WIDTH);
+  const minH = minLength(el, P.P_MIN_HEIGHT);
+  if (Number.isNaN(minW) && Number.isNaN(minH)) return Math.max(pad, turned(el) ? viewport.h : viewport.w);
+  let w = pad;
+  if (!Number.isNaN(minW)) w = Math.max(w, minW + (border ? 0 : pad));
+  if (!Number.isNaN(minH)) w = Math.max(w, aspectW(el, minH + (border ? 0 : padV(el, padBasis)), cbW, padBasis));
+  return w;
 }
 
 /**
@@ -389,6 +424,34 @@ export function boundedRatioH(el: Node, cbW: number, cbH: number): number {
 }
 
 /**
+ * The width `w` a box with a preferred aspect ratio takes once its min/max block sizes transfer to
+ * the inline axis: a max-height caps it and a min-height floors it, neither going under the box's
+ * own padding (CSS Sizing 4 §4.4). The floor gives way to a definite max-width, which the box
+ * can't exceed.
+ */
+function boundedRatioW(el: Node, w: number, cbW: number, cbH: number): number {
+  const pad = padV(el, cbW);
+  const adj = el.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : pad;
+  let out = w;
+  const maxH = boundedRatioH(el, cbW, cbH);
+  if (!Number.isNaN(maxH)) {
+    const cap = aspectW(el, maxH, cbW);
+    if (out > cap) out = cap;
+  }
+  const minH = len(el, P.P_MIN_HEIGHT, cbH);
+  if (!Number.isNaN(minH)) {
+    let floor = aspectW(el, minH + adj, cbW);
+    const maxW = len(el, P.P_MAX_WIDTH, cbW);
+    if (!Number.isNaN(maxW)) {
+      const cap = maxW + (el.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : padH(el, cbW));
+      if (floor > cap) floor = cap;
+    }
+    if (out < floor) out = floor;
+  }
+  return out;
+}
+
+/**
  * The border-box width an intrinsic keyword asks for: `min-content` measures the content with no
  * room to spare, `max-content` without wrapping, and `fit-content` clamps max-content to the space
  * available but never below min-content. `ortho` measures a box in a turned frame that states its
@@ -400,6 +463,17 @@ export function intrinsicBoxW(el: Node, u: number, cbW: number, cbH: number = Na
   // A table measures its own width through the same clamping that asks this question, so a
   // second visit to the same box means that came back round: it asks for nothing.
   if (el.measuringW) return NaN;
+  // A replaced box with a ratio and no natural size has no width of its own to measure: its
+  // max-content size is the stretch fit into the space available, and its min-content size zero
+  // (CSS Sizing 3 §5.1). With no definite space to fill, a definite min-height transferred through
+  // the ratio, else the initial containing block, takes the place of that space. A definite height
+  // still gives the width through the ratio, below, and so does a min/max-height, which transfers
+  // to this axis as the width's limits.
+  if (u !== P.U_MIN_CONTENT && !ortho && ratioWithoutSize(el) && Number.isNaN(specH(el, cbW, cbH))) {
+    const avail = cbW - marginH(el, cbW);
+    const fill = Number.isFinite(avail) ? Math.max(padH(el, cbW), avail) : ratioFallbackW(el, cbW, cbH);
+    return boundedRatioW(el, fill, cbW, cbH);
+  }
   el.measuringW = true;
   const max = contentMaxWidth(el, cbW, cbH, ownH, true, false, ortho);
   let out = max;
@@ -842,14 +916,90 @@ export function isReplaced(el: Node): boolean {
     ((el.localName === "embed" || el.localName === "object") && el.imagePath !== "");
 }
 
-/** A length attribute's px value, a percentage resolved against `base`. */
-function svgLengthAttr(el: Element, name: string, base: number): number | null {
+/**
+ * A parsed SVG geometry length in CSS px, or NaN when it doesn't resolve to one: a percentage is
+ * resolved against a containing block the image's own size can't depend on, and `auto` leaves the
+ * size to the default sizing algorithm, so neither names a length here (SVG 2 §8.12).
+ */
+function svgLengthPx(el: Element, l: Len): number {
+  const v = l.v;
+  // A container query unit measures the nearest container's content box.
+  if (l.u >= P.U_CQW && l.u <= P.U_CQMAX) return cqUnitPx(el, v, l.u);
+  switch (l.u) {
+    case P.U_PX: case P.U_NONE: return v;
+    case P.U_EM: return v * el.sv[P.P_FONT_SIZE];
+    case P.U_REM: return v * rootFontSize();
+    case P.U_EX: return v * fontMetrics(el)[2];
+    case P.U_CH: return v * textWidth(el, "0");
+    case P.U_LH: return v * lineHeightPx(el);
+    case P.U_VW: return (v / 100) * viewport.w;
+    case P.U_VH: return (v / 100) * viewport.h;
+    // A calc() over absolute and font-relative lengths resolves without a percentage base; one
+    // that reaches a percentage multiplies it by a base of NaN, which is no length.
+    case P.U_EXPR: return exprLength(el, v, NaN, el.sv[P.P_FONT_SIZE]);
+    default: return NaN;
+  }
+}
+
+/**
+ * An <svg>'s width or height attribute as a natural dimension in px, or null when it gives none.
+ * The value is parsed as an SVG length, so a bare number is user units (CSS px) and a unit is
+ * converted: `1in` is 96 and `2em` follows the element's font (SVG 1.1 §4.2). Only a length that
+ * resolves to px is a natural dimension: a percentage resolves against a containing block the
+ * image's own size can't depend on, and `auto` leaves the size to the default sizing algorithm, so
+ * neither is one, as a missing attribute isn't (SVG 2 §8.12); both still size the box, through the
+ * presentation hint they map to. A value the length parser rejects is no declaration at all, so it
+ * leaves `auto` in its place and is no natural dimension either. A length of zero is a natural
+ * dimension of zero, not an absent one.
+ */
+function svgNaturalLength(el: Element, name: string): number | null {
   const raw = el.getAttribute(name);
   if (raw === null) return null;
   const s = raw.trim();
-  const n = parseFloat(s);
-  if (!Number.isFinite(n)) return null;
-  return s.endsWith("%") ? base * n / 100 : n;
+  // SVG's attribute grammar reads a bare number as user units, where CSS wants a unit.
+  const bare = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(s);
+  const l = bare ? { v: parseFloat(s), u: P.U_PX } : parseLength(s, true);
+  // An unresolvable unit and an invalid value both leave no length: NaN is neither a size nor a
+  // zero, a negative width or height is an error rather than a size, and a number too large to
+  // represent overflows to Infinity, which is no length either.
+  if (l === null) return null;
+  const px = svgLengthPx(el, l);
+  return Number.isFinite(px) && px >= 0 ? px : null;
+}
+
+/**
+ * An <svg>'s used width or height sizing property in px, or NaN when it isn't an absolute length:
+ * the value the cascade left, with the width and height attributes taking part as presentation
+ * hints at their own priority, so a style that overrides them wins (SVG 2 §8.12). `auto`, a
+ * percentage and the intrinsic sizing keywords name no length. They are read from the computed
+ * value alone, never by measuring the box, since measuring an intrinsic keyword asks for the very
+ * ratio being worked out here.
+ */
+function svgSizingPx(el: Element, p: number): number {
+  const u = el.su[p];
+  const px = u >= P.U_CQW && u <= P.U_CQMAX ? cqUnitPx(el, el.sv[p], u) : lenPhys(el, p, NaN);
+  return Number.isFinite(px) ? px : NaN;
+}
+
+/** A ratio `a / b` when it is finite and positive, otherwise 0: no ratio. */
+function positiveRatio(a: number, b: number): number {
+  const r = a / b;
+  return Number.isFinite(r) && r > 0 ? r : 0;
+}
+
+/**
+ * An <svg>'s natural aspect ratio, or 0 when it has none (SVG 2 §8.12): width over height when
+ * both the width and height sizing properties are absolute lengths, otherwise the viewBox's. The
+ * properties are read after the cascade, so a style that sets either to `auto`, a percentage or
+ * an intrinsic keyword hands the ratio to the viewBox whatever the attributes say. A zero, or a
+ * ratio that isn't finite, is degenerate and no ratio, so the viewBox gives it then too. The
+ * 300-by-150 size an <svg> falls back to is a default, not a ratio of its own.
+ */
+function svgNaturalRatio(el: Element): number {
+  const r = positiveRatio(svgSizingPx(el, P.P_WIDTH), svgSizingPx(el, P.P_HEIGHT));
+  if (r > 0) return r;
+  const view = svgViewBox(el);
+  return view !== null ? positiveRatio(view[2], view[3]) : 0;
 }
 
 /** Intrinsic content size [width, height] of a replaced element; [0, 0] when it has no image. */
@@ -861,13 +1011,18 @@ export function intrinsicSize(el: Node): number[] {
   }
   // A canvas is sized by its width and height attributes, 300 by 150 by default.
   if (el.localName === "canvas") return [(el as HTMLCanvasElement).width, (el as HTMLCanvasElement).height];
-  // An inline <svg> takes its intrinsic size from its width and height attributes, and is 300 by
-  // 150 without them, as SVG says; a length of zero is an intrinsic size of zero.
+  // An inline <svg> is the size the default sizing algorithm gives it with an auto specified size
+  // (CSS Images 3 §5.3.1): its natural dimensions, the missing one through its natural ratio, and
+  // 300 by 150 for what neither gives; a length of zero is a natural size of zero.
   if (isSvgElement(el)) {
     const e = el as Element;
-    const w = svgLengthAttr(e, "width", viewport.w);
-    const h = svgLengthAttr(e, "height", viewport.h);
-    return [w === null ? 300 : w, h === null ? 150 : h];
+    const w = svgNaturalLength(e, "width");
+    const h = svgNaturalLength(e, "height");
+    const r = svgNaturalRatio(e);
+    if (w !== null && h !== null) return [w, h];
+    if (w !== null) return [w, r > 0 && Number.isFinite(w / r) ? w / r : 150];
+    if (h !== null) return [r > 0 && Number.isFinite(h * r) ? h * r : 300, h];
+    return [300, 150];
   }
   return imageSize(el.imagePath, orientedImage(el));
 }
