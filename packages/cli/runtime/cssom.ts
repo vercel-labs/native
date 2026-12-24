@@ -6,6 +6,7 @@ import { document, Element, Node, ShadowRoot } from "./dom.ts";
 import { parseSelector, setStrictListArguments, splitTopLevel } from "../shared/css/selectors.ts";
 import { highlights } from "./highlights.ts";
 import * as P from "../shared/props.ts";
+import { FEATURE_FILE_INPUT } from "@native/features";
 import { WC_LIST_AUTO, WC_LIST_CONTENTS, WC_LIST_SCROLL_POSITION, willChangeRows } from "../shared/css/willchange.ts";
 import { BORDER_STYLES } from "../shared/css/borders.ts";
 import { contentCss } from "../shared/css/content.ts";
@@ -18,14 +19,14 @@ import { customPropertyName, hasVar, validDeclarationValue } from "../shared/css
 import { registerScriptProperty, scriptRegistered } from "./registered.ts";
 import { GENERIC_FAMILIES } from "../shared/css/types.ts";
 import type { Decl, FontContext } from "../shared/css/types.ts";
-import { dirty, invalidateStyle, invalidateStyleOf } from "./invalidation.ts";
+import { dirty, invalidateStyle, invalidateStyleOf, noteStyleAttributeChange } from "./invalidation.ts";
 import { animationTick } from "./animation.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { isReplaced, len as boxLen, zeroIfNaN } from "./layout/box-model.ts";
 import { containingBlock } from "./layout/positioned.ts";
 import {
-  computeStyles, computeStylesDetached, featureSpec, logicalPhysicalProp, paletteName,
-  registerFeatureSpec, registerPaletteName, registerVariationSpec, tables, variationSpec,
+  computePseudoStyle, computeStyles, computeStylesDetached, featureSpec, logicalPhysicalProp,
+  paletteName, registerFeatureSpec, registerPaletteName, registerVariationSpec, tables, variationSpec,
 } from "./style.ts";
 import { inlineImageId } from "./images.ts";
 import { backgroundAxisText, bg, registerGradient, registerRow, rowOf } from "./background.ts";
@@ -715,6 +716,7 @@ export function valueText(p: number, v: number, u: number, currentColor: number,
     case P.P_TEXT_ALIGN: return keyword(TEXT_ALIGN_NAMES, v);
     case P.P_TEXT_JUSTIFY: return keyword(TEXT_JUSTIFY_NAMES, v);
     case P.P_DIRECTION: return keyword(DIRECTION_NAMES, v);
+    case P.P_UNICODE_BIDI: return keyword(P.UNICODE_BIDI_NAMES, v);
     case P.P_TEXT_ORIENTATION: return keyword(TEXT_ORIENTATION_NAMES, v);
     case P.P_TEXT_ALIGN_LAST: return v === 0 ? "auto" : keyword(TEXT_ALIGN_NAMES, v - 1);
     case P.P_FONT_PALETTE:
@@ -1456,14 +1458,14 @@ export class StyleDeclaration {
           removed = true;
         }
       }
-      if (removed) invalidateStyleOf(this.el);
+      if (removed) this.invalidated();
       return old;
     }
     const ids = shorthandIds(prop);
     if (ids !== null) {
       let removed = this.dropText(prop, ids);
       for (const p of ids) removed = this.removeId(p) || removed;
-      if (removed) invalidateStyleOf(this.el);
+      if (removed) this.invalidated();
       return old;
     }
     const corner = RADIUS_NAMES.indexOf(prop);
@@ -1471,7 +1473,7 @@ export class StyleDeclaration {
       let removed = this.dropText(prop, RADIUS_CORNERS[corner]);
       removed = this.removeId(RADIUS_CORNERS[corner][0]) || removed;
       removed = this.removeId(RADIUS_CORNERS[corner][1]) || removed;
-      if (removed) invalidateStyleOf(this.el);
+      if (removed) this.invalidated();
       return old;
     }
     const p = P.propertyId(prop);
@@ -1481,7 +1483,7 @@ export class StyleDeclaration {
     let any = false;
     for (const id of drop) any = this.removeId(id) || any;
     if (any || removed) {
-      invalidateStyleOf(this.el);
+      this.invalidated();
       return old;
     }
     return "";
@@ -1498,7 +1500,7 @@ export class StyleDeclaration {
         else this.put(c.p, c.v, c.u, d.important);
       }
     }
-    invalidateStyleOf(this.el);
+    this.invalidated();
   }
 
   /** Drops every declaration, for removeAttribute("style"), leaving the attribute absent. */
@@ -1507,7 +1509,7 @@ export class StyleDeclaration {
     if (this.decls.length === 0 && !this.present) return;
     this.decls = [];
     this.present = false;
-    invalidateStyleOf(this.el);
+    this.invalidated();
   }
 
   private setDeclaration(prop: string, value: string, important: boolean): void {
@@ -1536,7 +1538,7 @@ export class StyleDeclaration {
       // A value that isn't a <declaration-value> is a parse error: the declaration is dropped.
       if (validDeclarationValue(canonical)) {
         this.putText(prop, canonical, important);
-        invalidateStyleOf(this.el);
+        this.invalidated();
       }
       return;
     }
@@ -1563,10 +1565,29 @@ export class StyleDeclaration {
     // one: promote it, so those frames composite the layer instead of painting the page (see
     // compositor.ts, promoteTransformLayer).
     if (compositesOnly && this.hasTransformWrite(out) && promoteTransformLayer(this.el)) {
-      invalidateStyleOf(this.el);
+      this.invalidated();
       return;
     }
-    invalidateStyleOf(this.el, true, compositesOnly);
+    this.invalidated(true, compositesOnly);
+  }
+
+  /**
+   * A write to the inline block changed the `style` attribute, so a rule that tests `[style]` —
+   * on the element or on an ancestor chain below it — can match differently, and a restyle root
+   * that contains the element can't leave the element's own cascade alone. A child's write is
+   * that kind of change even when its root is styled through a containing root (mount.ts's
+   * styleSubtrees skips it), so the root's fast walk has to see it (see invalidateStyleOf and
+   * fastWalk).
+   */
+  private invalidated(textMoves: boolean = true, compositorOnly: boolean = false): void {
+    noteStyleAttributeChange(this.el);
+    // A write on a box outside the document moves nothing in the page — there is no box and
+    // nothing paints it — so the restyle is deferred until the subtree is inserted (see
+    // invalidateStyleOf and the insert path in dom.ts). A script can still read the style it just
+    // wrote before then, so the write is remembered on the box: the read computes it (see
+    // flushComputedStyle).
+    if (!this.el.isConnected) this.el.styleStale = true;
+    invalidateStyleOf(this.el, textMoves, compositorOnly);
   }
 
   /** Whether this write includes one of the transform-like properties. */
@@ -2246,6 +2267,9 @@ export class StyleDeclaration {
 
   get writingMode(): string { return this.getPropertyValue('writing-mode'); }
   set writingMode(value: string) { this.setProperty('writing-mode', value); }
+
+  get unicodeBidi(): string { return this.getPropertyValue('unicode-bidi'); }
+  set unicodeBidi(value: string) { this.setProperty('unicode-bidi', value); }
 
   get textTransform(): string { return this.getPropertyValue('text-transform'); }
   set textTransform(value: string) { this.setProperty('text-transform', value); }
@@ -3194,6 +3218,10 @@ export function getComputedStyle(el: Element, pseudo: any = ""): CSSStyleDeclara
   if (kind !== P.PE_NONE) {
     const box = pseudoBox(el, kind);
     if (box !== null) return styleView(box.computedStyle);
+    // A pseudo-element whose box the cascade didn't make still cascades its rules: --before and
+    // after boxes are made only for content, so a read computes the style on a box of its own.
+    const made = computePseudoStyle(el, kind);
+    if (made !== null) return styleView(made.computedStyle);
   }
   return styleView(el.computedStyle);
 }
@@ -3224,10 +3252,9 @@ function flushComputedStyle(el: Element): void {
   if (dirty.style) {
     // A detached tree isn't the page's, so reading it leaves the page's own style work pending;
     // clearing the flag here would skip it and paint stale styles. The flag goes before the
-    // pass, so a request made during it (a moved inherited animation value) stays.
-    // A detached tree isn't the page's: its pass leaves the page's own pass state — the query
-    // containers whose sizes later layout checks, its counters, its sheets — as it found it (see
-    // computeStylesDetached).
+    // pass, so a request made during it (a moved inherited animation value) stays. The detached
+    // pass leaves the page's own pass state — the query containers whose sizes later layout
+    // checks, its counters, its sheets — as it found it (see computeStylesDetached).
     if (root === document.documentElement) {
       dirty.style = false;
       computeStyles(root, null);
@@ -3264,6 +3291,7 @@ function pseudoKindOf(pseudo: string): number {
   if (name === "::after" || name === ":after") return P.PE_AFTER;
   if (name === "::marker" || name === ":marker") return P.PE_MARKER;
   if (name === "::placeholder") return P.PE_PLACEHOLDER;
+  if (FEATURE_FILE_INPUT && name === "::file-selector-button") return P.PE_FILE_SELECTOR_BUTTON;
   if (name === "::first-line" || name === ":first-line") return P.PE_FIRST_LINE;
   if (name === "::first-letter" || name === ":first-letter") return P.PE_FIRST_LETTER;
   if (name === "::selection") return P.PE_SELECTION;

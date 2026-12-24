@@ -8,12 +8,26 @@ import { len, measure, viewport, display, zeroIfNaN } from "./box-model.ts";
 import { isScrollContainer } from "./flex.ts";
 import { stickyShift } from "./sticky.ts";
 
+/** The namespace every HTML element lives in, for the tag-name tests CSSOM View asks for. */
+const HTML_NS = "http://www.w3.org/1999/xhtml";
+
 /** Whether the box is generated at all: a box with no display of its own, or inside one, isn't. */
 function unrendered(el: Node): boolean {
   for (let e: Node | null = el; e !== null; e = e.parentElement) {
     if (display(e) === P.D_NONE) return true;
   }
   return false;
+}
+
+/**
+ * Whether the node is one of the HTML elements CSSOM View 7.1 names as an offset parent of a
+ * static box: a table, a cell, or a cell's heading. The tag decides, not the computed display, so
+ * a `div` laid out as a table or a cell is not one, and a `table` displayed as a block still is.
+ */
+function isTableOrCell(a: Node): boolean {
+  if (!(a instanceof Element) || a.namespaceURI !== HTML_NS) return false;
+  const name = a.localName;
+  return name === "table" || name === "td" || name === "th";
 }
 
 /** The nearest positioned ancestor, the body of a static in-flow box, or null. */
@@ -26,14 +40,15 @@ export function offsetParent(el: Node): Node | null {
   // The body is where the walk ends: the body itself has no offset parent, and a static in-flow
   // box under it is measured from the body's frame rather than running on to the root.
   if (body === null || el === body) return null;
+  // A table or a cell is an offset parent of its own only for a static box: a positioned box
+  // inside a cell measures from its positioned ancestor, or from the body, with the cell and the
+  // table stepping out of the way (CSSOM View, 7.1).
+  const inFlow = el.sv[P.P_POSITION] === P.POS_STATIC;
   let a = el.parentElement;
   while (a !== null) {
     if (a.sv[P.P_POSITION] !== P.POS_STATIC) return a;
-    // As in CSSOM View, a table (or inline-table) and a table cell are offset parents of their
-    // own, so content inside a cell is measured from the cell.
-    const d = display(a);
-    if (d === P.D_TABLE || d === P.D_INLINE_TABLE || d === P.D_TABLE_CELL) return a;
     if (a === body) return a;
+    if (inFlow && isTableOrCell(a)) return a;
     a = a.parentElement;
   }
   return null;
@@ -45,14 +60,13 @@ function offsetFrom(el: Node, horizontal: boolean): number {
   const body = document.body as Node | null;
   // A static body is the offset parent of a static in-flow box, but offsets are measured from the
   // initial containing block origin, so a body margin shows up in offsetTop and offsetLeft. A
-  // positioned body is measured from its own border box instead (Chrome's behavior), so the walk
-  // ends there rather than running on to the root and adding the body's page offset.
-  const positionedBody = body !== null && op === body && body.sv[P.P_POSITION] !== P.POS_STATIC;
-  const stop = op !== null && op === body ? null : op;
+  // positioned body is an offset parent like any other, so the walk ends at its box and its own
+  // border comes off with the border of every other offset parent (CSSOM View, 7.1).
+  const staticBody = op !== null && op === body && op.sv[P.P_POSITION] === P.POS_STATIC;
+  const stop = staticBody ? null : op;
   let v = 0;
   let e: Node | null = el;
   while (e !== null && e !== stop) {
-    if (positionedBody && e === body) break;
     v += horizontal ? e.x + stickyShift(e, true) : e.y + stickyShift(e, false);
     e = e.parentElement;
   }
