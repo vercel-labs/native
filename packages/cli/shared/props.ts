@@ -1,3 +1,4 @@
+import { FEATURE_FILE_INPUT } from "@native/features";
 // Shared between the native compiler (runs in Node) and the runtime (compiled by scriptc).
 // CSS is parsed at build time into numeric declarations: { p: property, v: value, u: unit }.
 
@@ -245,6 +246,7 @@ const PROPS: readonly (readonly [string, string])[] = [
   ["text-wrap-style", "text-wrap-style"],
   ["direction", "direction"],
   ["writing-mode", "writing-mode"],
+  ["unicode-bidi", "unicode-bidi"],
   ["border-image-source", "border-image-source"],
   ["border-image-slice", "border-image-slice"],
   ["border-image-width", "border-image-width"],
@@ -753,6 +755,12 @@ export const P_TEXT_WRAP_STYLE = id("text-wrap-style");
 export const P_DIRECTION = id("direction");
 // writing-mode: only `horizontal-tb` is laid out; the vertical modes aren't supported yet.
 export const P_WRITING_MODE = id("writing-mode");
+// unicode-bidi: how a box takes part in the bidi algorithm (CSS Writing Modes 3 §2.2). The value
+// is parsed and computed for every element but not inherited, so an undeclared child starts at
+// `normal`; the UA sheet isolates a <bdi> with it. Lines are still drawn in document order (see
+// direction above), so a value other than `normal` is kept for the computed value and the API
+// without reordering the text yet.
+export const P_UNICODE_BIDI = id("unicode-bidi");
 export const P_BORDER_IMAGE_SOURCE = id("border-image-source");
 export const P_BORDER_IMAGE_SLICE = id("border-image-slice");
 export const P_BORDER_IMAGE_WIDTH = id("border-image-width");
@@ -1241,6 +1249,16 @@ export const TWS_STABLE = 3;
 // direction keywords.
 export const DIR_LTR = 0;
 export const DIR_RTL = 1;
+
+// unicode-bidi keywords, in the order UNICODE_BIDI_NAMES lists them for the computed value. The
+// initial one is `normal`; `isolate` is what the UA sheet gives a <bdi>.
+export const UB_NORMAL = 0;
+export const UB_EMBED = 1;
+export const UB_ISOLATE = 2;
+export const UB_BIDI_OVERRIDE = 3;
+export const UB_ISOLATE_OVERRIDE = 4;
+export const UB_PLAINTEXT = 5;
+export const UNICODE_BIDI_NAMES: string[] = ["normal", "embed", "isolate", "bidi-override", "isolate-override", "plaintext"];
 
 // writing-mode: horizontal-tb runs its lines across the page and stacks blocks down it; the
 // vertical modes run their lines down the page, with blocks stacking right to left (vertical-rl)
@@ -1957,7 +1975,7 @@ export const S_FORM_STATES = S_CHECKED | S_INDETERMINATE | S_DEFAULT | S_DISABLE
  */
 // Pseudo-element kinds, in id order: the key its PE_ constant names and the node tag the box
 // carries. Ids are positions, so a new kind inserts a line here.
-const PSEUDOS: readonly (readonly [string, string])[] = [
+const PSEUDOS_BASE: readonly (readonly [string, string])[] = [
   ["-none", ""],
   ["-before", "#before"],
   ["-after", "#after"],
@@ -1972,6 +1990,12 @@ const PSEUDOS: readonly (readonly [string, string])[] = [
   ["-scroll-marker", "#scroll-marker"],
   ["-scroll-marker-group", "#scroll-marker-group"],
 ];
+
+/** The file field's button joins the kinds only in a build whose app can use one; it is last, so
+ *  no other kind's id moves. */
+const PSEUDOS: readonly (readonly [string, string])[] = FEATURE_FILE_INPUT
+  ? [...PSEUDOS_BASE, ["-file-selector-button", "#file-selector-button"] as const]
+  : PSEUDOS_BASE;
 
 const PSEUDO_IDS = new Map<string, number>();
 for (let i = 0; i < PSEUDOS.length; i++) PSEUDO_IDS.set(PSEUDOS[i][0], i);
@@ -2002,6 +2026,9 @@ export const PE_TARGET_TEXT = pseudo("-target-text");
 /** ::scroll-marker and ::scroll-marker-group: the marker boxes CSS Overflow 5 generates. */
 export const PE_SCROLL_MARKER = pseudo("-scroll-marker");
 export const PE_SCROLL_MARKER_GROUP = pseudo("-scroll-marker-group");
+/** ::file-selector-button: the button a file input draws, a style carrier the field paints
+ *  itself (the box never lays out or paints on its own). */
+export const PE_FILE_SELECTOR_BUTTON = FEATURE_FILE_INPUT ? pseudo("-file-selector-button") : -1;
 
 /** The node tag of each pseudo kind, indexed by PE_* ("" for PE_NONE). */
 export const PSEUDO_TAGS: string[] = PSEUDOS.map((p) => p[1]);
