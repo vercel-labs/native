@@ -4,8 +4,11 @@ import * as P from "../../shared/props.ts";
 import { settleNode } from "./incremental.ts";
 import { Node, boxKids } from "../dom.ts";
 import { isFlexContainer, isGridContainer, isLanesContainer, isRtl, isVerticalText, lineHeightPx, usedWritingMode } from "../style.ts";
-import { fitHeight, layoutBox } from "./box.ts";
+import { fitHeight, intrinsicBlockH, layoutBox } from "./box.ts";
 import { alignEdge, alignOffset, aspectH, aspectRatio, aspectW, clampH, clampW, contentEdge, display, hasNaturalSize, inlineMirrored, intrinsicSize, isOutOfFlow, isReplaced, isScroller, len, marginH, marginV, padH, padV, place, sizeUnit, specH, specW, visibleChildren, zeroIfNaN, isSvgElement, isIntrinsicSize } from "./box-model.ts";
+// The width an intrinsic keyword names, and whether one axis scrolls: what a flex item's main size
+// asks of a box's own min/max properties and overflow (CSS Sizing 3 §5.1, CSS Overflow 3 §3).
+import { intrinsicBoxW, scriptScrollsX, scriptScrollsY } from "./box-model.ts";
 import { baselineOffset, contentMaxWidth, contentMinWidth, maxContentWidth, minContentWidth } from "./text.ts";
 
 /** justify-content's packing for the flex main axis. `start` and `end` name the edges of the
@@ -317,7 +320,14 @@ function resolveFlexible(items: Node[], bases: number[], free: number, mins: num
   return sizes;
 }
 
-export function isScrollContainer(el: Node): boolean {
+/**
+ * Whether the box is a scroll container. With an axis named, only that axis counts: an automatic
+ * minimum size is zero only where the flex item's main axis scrolls, so a box that scrolls on its
+ * cross axis alone keeps its content-based minimum on the main one (CSS Flexbox 4.5, CSS Overflow 3).
+ */
+export function isScrollContainer(el: Node, axis: string = ""): boolean {
+  if (axis === "x") return scriptScrollsX(el);
+  if (axis === "y") return scriptScrollsY(el);
   // `overflow: clip` clips but never scrolls, so it is not a scroll container: a flex item with
   // it keeps its automatic minimum size instead of collapsing to nothing.
   return isScroller(el);
@@ -356,11 +366,12 @@ function contentSuggestion(c: Node, innerW: number, innerH: number): number {
 /**
  * The automatic minimum size of a row item (`min-width: auto`): its content size suggestion,
  * capped by a definite width, so a long unbreakable word keeps the item from collapsing
- * (CSS Flexbox 4.5).
+ * (CSS Flexbox 4.5). `mainAxis` is the physical axis the item's main size runs along.
  */
-function automaticMinWidth(c: Node, innerW: number, innerH: number): number {
-  // An item that scrolls overflows instead of pushing its line wider, so it can shrink to nothing.
-  if (isScrollContainer(c)) return 0;
+function automaticMinWidth(c: Node, innerW: number, innerH: number, mainAxis: string): number {
+  // An item that scrolls along its main axis overflows instead of pushing its line wider, so it
+  // can shrink to nothing; one that scrolls across it still keeps its content-based minimum.
+  if (isScrollContainer(c, mainAxis)) return 0;
   let content = contentSuggestion(c, innerW, innerH);
   // A definite cross size — the item's own, or the line's when it stretches — transfers through a
   // preferred aspect ratio to give a main size the item can't shrink below (CSS Flexbox 4.5).
@@ -374,29 +385,60 @@ function automaticMinWidth(c: Node, innerW: number, innerH: number): number {
   return Math.max(0, clampW(c, min, innerW));
 }
 
-/** An item's minimum main size: an explicit min-width, or the automatic one when it is auto. */
-function minMainWidth(c: Node, innerW: number, innerH: number): number {
+/**
+ * An item's minimum main size in a row: a min-width it states, or the automatic one when that is
+ * `auto`. An intrinsic keyword names the width the item's content takes, so `min-width: min-content`
+ * holds the item at that width whatever its flex basis (CSS Flexbox 4.5, CSS Sizing 3 §5.1).
+ */
+function minMainWidth(c: Node, innerW: number, innerH: number, mainAxis: string): number {
+  const u = sizeUnit(c, P.P_MIN_WIDTH);
+  // The keyword names a border-box width already, so the item's box-sizing doesn't enter into it.
+  if (isIntrinsicSize(u)) {
+    const bw = intrinsicBoxW(c, u, innerW, innerH);
+    return Number.isNaN(bw) ? 0 : Math.max(0, bw);
+  }
   const min = len(c, P.P_MIN_WIDTH, innerW);
   if (c.su[P.P_MIN_WIDTH] !== P.U_AUTO && !Number.isNaN(min)) {
     return Math.max(0, min + (c.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : padH(c, innerW)));
   }
-  return automaticMinWidth(c, innerW, innerH);
+  return automaticMinWidth(c, innerW, innerH, mainAxis);
 }
 
-/** An item's maximum main size in a row: max-width as a border-box width, unbounded when unset. */
-function maxMainWidth(c: Node, innerW: number): number {
+/** An item's maximum main size in a row: max-width as a border-box width, unbounded when unset. An
+ *  intrinsic keyword names the width the item's content takes (CSS Sizing 3 §5.1). */
+function maxMainWidth(c: Node, innerW: number, innerH: number): number {
+  const u = sizeUnit(c, P.P_MAX_WIDTH);
+  if (isIntrinsicSize(u)) {
+    const bw = intrinsicBoxW(c, u, innerW, innerH);
+    return Number.isNaN(bw) ? Infinity : Math.max(padH(c, innerW), bw);
+  }
   const max = len(c, P.P_MAX_WIDTH, innerW);
   const pads = padH(c, innerW);
   if (Number.isNaN(max)) return Infinity;
   return Math.max(pads, max + (c.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : pads));
 }
 
-/** The same for a column item: max-height as a border-box height. */
-function maxMainHeight(c: Node, innerW: number, innerH: number): number {
+/** The same for a column item: max-height as a border-box height. An intrinsic keyword names the
+ *  height the content takes at the cross size the item has in its line — the inline size it is
+ *  laid out at, `cross` — since the keyword names a block size and not an inline one
+ *  (CSS Sizing 3 §5.1, CSS Flexbox 9.2.3). */
+function maxMainHeight(c: Node, innerW: number, innerH: number, cross: number): number {
+  const u = sizeUnit(c, P.P_MAX_HEIGHT);
+  if (isIntrinsicSize(u)) {
+    const bh = intrinsicBlockH(c, u, innerW, innerH, cross);
+    return Number.isNaN(bh) ? Infinity : Math.max(padV(c, innerW), bh);
+  }
   const max = len(c, P.P_MAX_HEIGHT, innerH);
   const pads = padV(c, innerW);
   if (Number.isNaN(max)) return Infinity;
   return Math.max(pads, max + (c.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : pads));
+}
+
+/** The inline size an item is laid out at within its line, which its content is measured at. A box
+ *  in a turned frame takes its inline size down the page instead, which this doesn't state, so it
+ *  keeps the size the keyword itself names. */
+function itemInlineSize(c: Node): number {
+  return c.inVtext === 0 ? c.w : NaN;
 }
 
 /** The items of a flex container, sorted by `order` and then by document order. */
@@ -539,6 +581,9 @@ export function layoutFlexRow(el: Node, innerW: number, innerH: number, pl: numb
   const bases: number[] = [];
   const mins: number[] = [];
   const maxes: number[] = [];
+  // A row's main axis is the inline one, which runs down the page in a container written vertically:
+  // the axis whose scrolling gives an item an automatic minimum size of zero (CSS Flexbox 4.5).
+  const mainAxis = isVerticalText(el) ? "y" : "x";
   for (const c of items) {
     let base = flexBase(c, innerW, true, innerW);
     if (Number.isNaN(base)) base = specW(c, innerW);
@@ -561,8 +606,8 @@ export function layoutFlexRow(el: Node, innerW: number, innerH: number, pl: numb
     }
     if (Number.isNaN(base)) base = contentMaxWidth(c, innerW, innerH);
     bases.push(Math.max(0, base));
-    mins.push(minMainWidth(c, innerW, innerH));
-    maxes.push(maxMainWidth(c, innerW));
+    mins.push(minMainWidth(c, innerW, innerH, mainAxis));
+    maxes.push(maxMainWidth(c, innerW, innerH));
   }
   // A line breaks on the hypothetical main sizes: the base sizes held within min/max-width.
   const hypo: number[] = [];
@@ -765,6 +810,10 @@ export function layoutFlexColumn(el: Node, innerW: number, innerH: number, pl: n
   // percentage heights unresolved, since the height it would resolve them against comes from
   // this very flexing. A scroll container can shrink to zero instead.
   const minH: number[] = [];
+  // A column's main axis is the block one, which runs across the page in a container written
+  // vertically: the axis whose scrolling gives an item an automatic minimum size of zero
+  // (CSS Flexbox 4.5, CSS Writing Modes 3).
+  const mainAxis = isVerticalText(el) ? "x" : "y";
   for (const c of items) {
     const stretch = !wrap && alignFor(el, c) === P.A_STRETCH && c.su[P.P_WIDTH] === P.U_AUTO;
     const avail = innerW - marginH(c, innerW);
@@ -783,15 +832,21 @@ export function layoutFlexColumn(el: Node, innerW: number, innerH: number, pl: n
     const cross = aspectRatio(c) > 0 && !hasNaturalSize(c)
       ? (!Number.isNaN(svgH) ? aspectW(c, svgH, innerW) : avail)
       : fitCross;
-    const fw = stretch ? avail : wrap ? fitCross : aspectRatio(c) > 0 && c.su[P.P_WIDTH] === P.U_AUTO ? cross : NaN;
+    // A stretched item fills its line, stopping at its own min/max-width: the width it ends up with
+    // is the one its content is measured at, so a max-width narrower than the line wraps its
+    // content into more lines (CSS Flexbox 9.2.3, CSS Sizing 3 §5.2).
+    const fw = stretch ? clampW(c, avail, innerW) : wrap ? fitCross : aspectRatio(c) > 0 && c.su[P.P_WIDTH] === P.U_AUTO ? cross : NaN;
     const specMin = len(c, P.P_MIN_HEIGHT, innerH);
     if (isIntrinsicSize(c.su[P.P_MIN_HEIGHT])) {
-      // A min-content (or max-content, fit-content) minimum in the block axis is the height the
-      // content takes at the inline size the keyword names, and beats a smaller maximum.
-      minH.push(Math.max(0, fitHeight(c, 0, innerW, innerH)));
+      // A min-content (or max-content, fit-content) minimum in the block axis is the border-box
+      // height the content takes at the cross size the item is laid out at, and beats a smaller
+      // maximum. The item is laid out at that size first, so the height is measured where its
+      // content wraps (CSS Sizing 3 §5.1, CSS Flexbox 9.2.3).
+      layoutBox(c, innerW, NaN, fw, NaN, !stretch && !wrap, true);
+      minH.push(Math.max(0, fitHeight(c, 0, innerW, innerH, itemInlineSize(c))));
     } else if (c.su[P.P_MIN_HEIGHT] !== P.U_AUTO && !Number.isNaN(specMin)) {
       minH.push(Math.max(0, specMin + (c.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : padV(c, innerW))));
-    } else if (isScrollContainer(c)) {
+    } else if (isScrollContainer(c, mainAxis)) {
       minH.push(0);
     } else {
       // Its content as a height of its own, capped by a definite height (CSS Flexbox 4.5).
@@ -839,7 +894,7 @@ export function layoutFlexColumn(el: Node, innerW: number, innerH: number, pl: n
   // A line breaks on the hypothetical main sizes: the base sizes held inside min/max-height.
   const hypo: number[] = [];
   for (let i = 0; i < items.length; i++) {
-    hypo.push(Math.max(minH[i], Math.min(bases[i], maxMainHeight(items[i], innerW, innerH))));
+    hypo.push(Math.max(minH[i], Math.min(bases[i], maxMainHeight(items[i], innerW, innerH, itemInlineSize(items[i])))));
   }
   const lines = flexLinesV(items, hypo, gap, Number.isNaN(innerH) ? 0 : innerH, wrap, innerW);
 
@@ -854,7 +909,7 @@ export function layoutFlexColumn(el: Node, innerW: number, innerH: number, pl: n
       used += bases[i] + marginV(items[i], innerW);
       lb.push(bases[i]);
       lmins.push(minH[i]);
-      lmaxes.push(maxMainHeight(items[i], innerW, innerH));
+      lmaxes.push(maxMainHeight(items[i], innerW, innerH, itemInlineSize(items[i])));
       li.push(items[i]);
     }
     const sizes = Number.isNaN(innerH) ? lb : resolveFlexible(li, lb, innerH - used, lmins, lmaxes, lineGrows(items, ln, hypo, gap, innerH, false, innerW));
