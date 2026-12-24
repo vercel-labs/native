@@ -94,6 +94,14 @@ check("a past Max-Age is an expiry in the past", (() => {
   const cookie = set("https://example.com/", "n=v; Max-Age=0");
   return cookie !== null && cookie.expires === NOW;
 })());
+check("a deletion cookie expires at the epoch instead of becoming a session cookie", (() => {
+  const cookie = set("https://example.com/", "n=v; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+  return cookie !== null && cookie.expires !== 0 && cookie.expires <= NOW;
+})());
+check("an unparsable Expires is ignored, leaving a session cookie", (() => {
+  const cookie = set("https://example.com/", "n=v; Expires=not a date");
+  return cookie !== null && cookie.expires === 0;
+})());
 check("an RFC 1123 date parses", parseCookieDate("Wed, 21 Oct 2015 07:28:00 GMT") === Date.UTC(2015, 9, 21, 7, 28, 0));
 check("a date without its weekday parses", parseCookieDate("21 Oct 2015 07:28:00 GMT") === Date.UTC(2015, 9, 21, 7, 28, 0));
 check("SameSite defaults to lax and is read case-insensitively",

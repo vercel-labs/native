@@ -239,7 +239,8 @@ export function cookiesOverlap(a: CookieRecord, b: CookieRecord): boolean {
  *  parse. The formats RFC 6265 names are all accepted. */
 export function parseCookieDate(text: string): number {
   const value = text.trim();
-  if (value === "") return 0;
+  // `NaN` means "no date here"; the epoch itself is a real date (`0`) a deletion cookie uses.
+  if (value === "") return Number.NaN;
   // RFC 6265 §5.1.1 parses the individual tokens rather than the whole string, so a date without
   // its weekday, or with the fields reordered, still parses.
   const months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
@@ -268,10 +269,10 @@ export function parseCookieDate(text: string): number {
   if (day === 0 || month < 0 || year === 0) {
     // A form Date parses but the token scan missed (an ISO date an app wrote, say).
     const fallback = Date.parse(value);
-    return isNaN(fallback) ? 0 : fallback;
+    return isNaN(fallback) ? Number.NaN : fallback;
   }
   const utc = Date.UTC(year, month, day, hour, minute, second);
-  return isNaN(utc) ? 0 : utc;
+  return isNaN(utc) ? Number.NaN : utc;
 }
 
 /**
@@ -309,7 +310,10 @@ export function parseSetCookie(url: CookieUrl, header: string, now: number): Coo
     const attrValue = split < 0 ? "" : part.slice(split + 1).trim();
     if (attr === "expires") {
       const at = parseCookieDate(attrValue);
-      if (at > 0) expires = at;
+      // `expires === 0` is this record's "session cookie", so an expiry at the epoch keeps a
+      // non-zero value: a deletion cookie (`Expires=Thu, 01 Jan 1970 00:00:00 GMT`) must expire
+      // at once instead of turning into a cookie for the rest of the session.
+      if (!Number.isNaN(at)) expires = Math.max(at, 1);
     } else if (attr === "max-age") {
       // Max-Age wins over Expires, whichever comes first, and only an integer is a Max-Age.
       if (/^-?\d+$/.test(attrValue)) maxAge = Number(attrValue);

@@ -272,7 +272,16 @@ function connectWithJar(this: any): void {
   if (this.protocols.length > 0) headers["Sec-WebSocket-Protocol"] = this.protocols.join(", ");
   const cookie = cookieHeader(parts, "same-origin", false, "GET", false);
   if (cookie !== "") headers["Cookie"] = cookie;
-  const options = { host: parsed.hostname, port: port, path: path, headers };
+  // `URL.hostname` keeps an IPv6 literal's brackets, and the HTTP request options treat them as
+  // part of the name: the socket then looks up a host called "[::1]". Connect to the bare address
+  // and spell the brackets only in the Host header, where they belong.
+  const rawHost = parsed.hostname;
+  const address =
+    rawHost.length > 1 && rawHost[0] === "[" && rawHost[rawHost.length - 1] === "]"
+      ? rawHost.slice(1, rawHost.length - 1)
+      : rawHost;
+  if (address !== rawHost) headers["Host"] = parsed.host;
+  const options = { host: address, port: port, path: path, headers };
   let req: ClientRequest;
   try {
     req = secure ? httpsRequest(options) : httpRequest(options);
