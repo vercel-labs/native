@@ -216,6 +216,10 @@ export function placeOutOfFlow(el: Node): void {
   const staticBlock = el.staticY - blockPadStart;
   const staticRelX = el.staticX + coX - padX - aox;
   const staticRelY = turnedCb ? el.staticX - padY : el.staticY + coY - padY;
+  // Which frame the box is laid out in (see below). It is settled before the box's insets and
+  // margins are read, which go through that frame's axes: a box last placed in a vertical
+  // containing block would otherwise read `left` for `top` here.
+  el.inVtext = turnedCb && isVerticalText(el) ? 1 : 0;
   const autoL = sizeUnit(el, P.P_MARGIN_LEFT) === P.U_AUTO;
   const autoR = sizeUnit(el, P.P_MARGIN_RIGHT) === P.U_AUTO;
   let ml = zeroIfNaN(len(el, P.P_MARGIN_LEFT, cbW));
@@ -245,8 +249,7 @@ export function placeOutOfFlow(el: Node): void {
   // `top` and `bottom` pin or measure the inline size, `left` and `right` the block size. A box
   // whose own writing mode runs down the page as well lays its content out in the frame's axes and
   // layoutBox takes the inline size first; a horizontal box in that containing block keeps the
-  // page's axes, where the width comes first.
-  el.inVtext = turnedCb && isVerticalText(el) ? 1 : 0;
+  // page's axes, where the width comes first (el.inVtext, settled above).
   if (turnedCb) {
     const vEl = el.inVtext !== 0;
     // The stretch flags are read off the physical properties themselves: in a turned frame the
@@ -485,6 +488,7 @@ export function placeOutOfFlow(el: Node): void {
   }
   el.x = padX + x - coX + scrolledX;
   el.y = padY + y - coY + scrolled;
+  recordUsedInsets(el, cbW, cbH, x - aox, y - aoy, left, right, top, bottom, ml, mr, mt, mb);
 
   growOverflow(el, cb, mr, mb);
   placeNestedOutOfFlow(el);
@@ -828,8 +832,38 @@ function placeInFrame(el: Node, cbW: number, cbH: number, rl: boolean, rtlInline
   else inline = startInline;
   el.x = padX + block - coX + scrolled[0];
   el.y = padY + inline - coY + scrolled[1];
+  recordUsedInsets(el, cbW, cbH, block, inline, left, right, top, bottom, ml, mr, mt, mb);
   growOverflow(el, containingBlock(el), mr, mb);
   placeNestedOutOfFlow(el);
+}
+
+/**
+ * Records the used insets and margins of a placed out-of-flow box (CSS Position 3 §§3.5.1-3.5.2),
+ * which CSSOM reports as their resolved values. `x` and `y` are where its border box landed in its
+ * containing block, whose padding box (or grid area) is `cbW` by `cbH`; the insets and margins are
+ * physical, with NaN for an `auto` inset and 0 for an `auto` margin. A definite inset is its own
+ * used value, even when the pair over-constrains the box; an `auto` one is the distance from the
+ * containing block's edge to the margin box's. An `auto` margin takes what the placement gave it,
+ * which is non-zero only between two definite insets.
+ */
+function recordUsedInsets(el: Node, cbW: number, cbH: number, x: number, y: number, left: number, right: number,
+  top: number, bottom: number, ml: number, mr: number, mt: number, mb: number): void {
+  const hasL = !Number.isNaN(left);
+  const hasR = !Number.isNaN(right);
+  const hasT = !Number.isNaN(top);
+  const hasB = !Number.isNaN(bottom);
+  const uml = el.su[P.P_MARGIN_LEFT] === P.U_AUTO && hasL ? x - left : ml;
+  const umr = el.su[P.P_MARGIN_RIGHT] === P.U_AUTO && hasR ? cbW - right - x - el.w : mr;
+  const umt = el.su[P.P_MARGIN_TOP] === P.U_AUTO && hasT ? y - top : mt;
+  const umb = el.su[P.P_MARGIN_BOTTOM] === P.U_AUTO && hasB ? cbH - bottom - y - el.h : mb;
+  el.usedMarginL = uml;
+  el.usedMarginR = umr;
+  el.usedMarginT = umt;
+  el.usedMarginB = umb;
+  el.usedInsetL = hasL ? left : x - uml;
+  el.usedInsetR = hasR ? right : cbW - x - el.w - umr;
+  el.usedInsetT = hasT ? top : y - umt;
+  el.usedInsetB = hasB ? bottom : cbH - y - el.h - umb;
 }
 
 /** Positions the out-of-flow boxes inside a subtree that has already been laid out. */
