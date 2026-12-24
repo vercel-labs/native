@@ -34,7 +34,11 @@ function n(v: number): string {
 }
 
 function wavBytes(): Uint8Array {
-  const count = 4, rate = 8000;
+  return wavAt(8000, [0, 8192, -8192, 16384]);
+}
+
+function wavAt(rate: number, samples: number[]): Uint8Array {
+  const count = samples.length;
   const bytes = new Uint8Array(44 + count * 2);
   const put16 = (o: number, v: number) => { bytes[o] = v & 255; bytes[o + 1] = (v >> 8) & 255; };
   const put32 = (o: number, v: number) => { put16(o, v & 65535); put16(o + 2, v >> 16); };
@@ -43,7 +47,6 @@ function wavBytes(): Uint8Array {
   text(12, "fmt "); put32(16, 16); put16(20, 1); put16(22, 1); put32(24, rate);
   put32(28, rate * 2); put16(32, 2); put16(34, 16);
   text(36, "data"); put32(40, count * 2);
-  const samples = [0, 8192, -8192, 16384];
   for (let i = 0; i < count; i++) put16(44 + i * 2, samples[i] < 0 ? samples[i] + 65536 : samples[i]);
   return bytes;
 }
@@ -235,6 +238,18 @@ async function main(): Promise<void> {
   decodedSource.start(0);
   const played = (await decodeContext.startRendering()).getChannelData(0);
   ok("decode plays", near(played[1], 0.25, 1e-5), "v=" + n(played[1]));
+
+  // A rate field the decoder has to distrust: at a few hertz the resample would turn this small
+  // file into hours of output, so the decode is refused rather than allocated.
+  const samples: number[] = [];
+  for (let i = 0; i < 500; i++) samples.push(i % 256);
+  let refused = false;
+  try {
+    await decodeContext.decodeAudioData(wavAt(1, samples).buffer as ArrayBuffer);
+  } catch {
+    refused = true;
+  }
+  ok("a WAV whose rate is a few hertz is refused", refused, "");
 
   // The compressed decoders, through fetch so the app's bundled file reaches decodeAudioData.
   const fileContext = new OfflineAudioContext(1, 1, 44100);

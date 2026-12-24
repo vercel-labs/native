@@ -6,6 +6,7 @@
 // Every decoder produces planar float32 at the file's own rate; a buffer for a context with a
 // different rate is resampled linearly on the way in, as decodeAudioData specifies.
 
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -28,6 +29,14 @@ static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); 
 static uint32_t rd32(const uint8_t *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
+
+// The rate a file declares is the one field a decoder has to distrust: at a few hertz the resample
+// below turns a small file into hours of output, and the buffer for it would be gigabytes. The
+// range takes every rate a browser plays. The frame budget bounds what one decode may produce
+// whatever the rate says, so a container that lies about its length is refused too.
+#define AUDIO_MIN_RATE 1000.0
+#define AUDIO_MAX_RATE 768000.0
+#define AUDIO_MAX_SECONDS 1200.0
 
 typedef struct {
   float *left;
@@ -70,11 +79,13 @@ static int decode_wav(const uint8_t *data, size_t len, Decoded *out) {
     }
     pos += size + (size & 1);
   }
-  if (pcm == NULL || channels < 1 || channels > 2 || rate == 0) return -1;
+  if (pcm == NULL || channels < 1 || channels > 2) return -1;
+  if (!((double)rate >= AUDIO_MIN_RATE && (double)rate <= AUDIO_MAX_RATE)) return -1;
   int bytes = bits / 8;
   if (bytes <= 0) return -1;
   size_t frame_bytes = (size_t)bytes * (size_t)channels;
   if (frame_bytes == 0) return -1;
+  if (pcm_len / frame_bytes > (size_t)INT_MAX) return -1;
   int frames = (int)(pcm_len / frame_bytes);
   if (frames <= 0) return -1;
   float *l = (float *)malloc((size_t)frames * sizeof(float));
@@ -380,7 +391,16 @@ static float *resample_linear(const float *in, int frames, double from, double t
     *out_frames = 0;
     return NULL;
   }
-  int n = (int)floor((double)frames * to / from + 0.5);
+  // The output length is worked out and bounded in double before it is used as a size: a rate the
+  // file made up must not turn a small buffer into a giant one, and the count has to stay one an
+  // int and a size_t can hold.
+  double want = (double)frames * to / from;
+  if (!(want > 0.0)) want = 1.0;
+  if (!isfinite(want) || want > to * AUDIO_MAX_SECONDS || want > (double)INT_MAX) {
+    *out_frames = 0;
+    return NULL;
+  }
+  int n = (int)(want + 0.5);
   if (n <= 0) n = 1;
   float *out = (float *)malloc((size_t)n * sizeof(float));
   if (out == NULL) {
