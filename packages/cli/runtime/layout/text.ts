@@ -8,7 +8,7 @@ import { hostBackingScale, hostFontAvgCharWidth, hostFontXHeight, hostMeasureTex
 import { isQuirks, quirkHeight } from "../quirk.ts";
 import { evalExpr } from "../../shared/css/length-exprs.ts";
 import { capitalizeText } from "../../shared/css/case.ts";
-import { alignEdge, aspectH, aspectRatio, aspectW, clampContributionW, clampH, clampW, clipsX, containsInline, display, hasOwnText, intrinsicSize, isFloat, isIntrinsicSize, isOutOfFlow, isReplaced, len, marginH, measure, padH, padV, specH, specW, viewport, visibleChildren, zeroIfNaN } from "./box-model.ts";
+import { alignEdge, aspectH, aspectRatio, aspectW, clampContributionW, clampH, clampW, clipsX, containsInline, display, hasOwnText, intrinsicSize, isFloat, isIntrinsicSize, isOutOfFlow, isReplaced, len, marginH, measure, padH, padV, ratioFallbackW, ratioWithoutSize, specH, specW, viewport, visibleChildren, zeroIfNaN } from "./box-model.ts";
 import { Piece, autoClamp, balanceLines, breakLines, breaksAnywhere, hasInlineContent, inlineMaxContent, inlineMinContent, isInlineLevel, itemTextSpacing, measurePieces, piecesMaxContent, piecesMinContent, prettyLines, pushText, splitFlow, trailingSeparators } from "./inline.ts";
 import { hasTableInternalChild, isIgnorableWhitespace, isTableDisplay, isTableInternal, tableMaxContentWidth, tableRunContentWidth } from "./table.ts";
 import { gridIntrinsicWidth } from "./grid.ts";
@@ -395,7 +395,13 @@ function contentMaxWidthInner(el: Node, cbW: number, cbH: number = NaN, ownH: nu
   const basis = Number.isNaN(ownH) ? heightBasis(el, cbW, cbH) : ownH;
   let content = 0;
   if (isReplaced(el)) {
-    content = intrinsicSize(el)[0];
+    // A box with a ratio and no natural size stretches into the space it is given, and a
+    // max-content measure gives it no definite space to fill: the larger of its <length> minima,
+    // a min-height transferred through the ratio, else the initial containing block's size along
+    // this axis, stands in for that space (CSS Sizing 3 §5.1). A percentage width isn't that auto size: it takes the 300px
+    // default width.
+    content = ratioWithoutSize(el) && el.su[P.P_WIDTH] !== P.U_PCT
+      ? ratioFallbackW(el, cbW, cbH, padBasis) - padH(el, padBasis) : intrinsicSize(el)[0];
     const held = replacedHeightWidth(el, cbW, cbH);
     if (!Number.isNaN(held)) content = held;
   } else if (isGridContainer(el) || isLanesContainer(el)) {
@@ -615,7 +621,8 @@ function contentMinWidthInner(el: Node, cbW: number, allowRatio = true, cbH: num
       // resolves against zero in a replaced box's min-content contribution (CSS Sizing 3 §5.2.1).
       content = 0;
     } else {
-      content = intrinsicSize(el)[0];
+      // A box with a ratio and no natural size has a min-content size of zero (CSS Sizing 3 §5.1).
+      content = ratioWithoutSize(el) ? 0 : intrinsicSize(el)[0];
       const held = replacedHeightWidth(el, cbW, cbH);
       if (!Number.isNaN(held)) content = held;
     }
