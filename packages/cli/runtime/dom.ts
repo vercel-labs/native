@@ -52,7 +52,7 @@ import { decodedImageNow, imageId, imageSizeById, resolveImageSource, whenImageR
 import { borderBottom, borderTop, display, isReplaced, len, scriptScrollsX, scriptScrollsY, zeroIfNaN, padV } from "./layout/box-model.ts";
 import { appendedSubtreeStylesAlone, restyleForState, fontBoxHeight, fontBoxLeading, computeStyles, fontKey, lineAlign, lineHeightPx, selectorMatches, usedWritingMode } from "./style.ts";
 import { letterSpacingPx, spacingPx, textWidth, wordSpacingPx } from "./layout/text.ts";
-import { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, invalidatePaintOf, markFullPaint, markPaintDirty, markPaintRectsScrolled, stateUsage, textVersion, LAYOUT_SELF, boxChanges, markLayoutDirty, noteBoxKindChanged, noteClassChange, noteOtherIdentityChange, noteStructureChange } from "./invalidation.ts";
+import { culledScrollers, dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, invalidatePaintOf, markFullPaint, markPaintDirty, markPaintRectsScrolled, stateUsage, textVersion, LAYOUT_SELF, boxChanges, markLayoutDirty, noteBoxKindChanged, noteClassChange, noteOtherIdentityChange, noteStructureChange } from "./invalidation.ts";
 import { ADOPTED, getSheetFonts, refreshSheet, refreshSubtree, refreshTextOwner, setCompiledSheetMediaByIndex, setCompiledSheetOffByIndex } from "./sheets.ts";
 import type { CSSStyleSheet } from "./sheets.ts";
 import { viewport } from "./viewport.ts";
@@ -2641,6 +2641,10 @@ export class Node extends EventTarget {
   paintEpoch = 0;
   paintFirst = 0;
   paintCount = 0;
+  /** Whether the recorded range left boxes out of the list: the paint culled content its clip
+   *  hid, so what the range holds is not the whole of the box. A replay takes the omission on
+   *  again, and the scroll containers above it have to paint rather than composite. */
+  paintCulled = 0;
   /** The box as that paint saw it: a box that has moved, resized, faded or scrolled since records
    *  again instead of replaying what the old place held. */
   paintX = 0;
@@ -5940,6 +5944,10 @@ export class Element extends Node {
     // after that the frame composites and carries the thumb.
     const faded = scrollBarState(this) === BAR_FADED;
     noteScroll(this);
+    // The last full paint skipped boxes inside this container whose ink missed the clip; its
+    // display list is incomplete, so a scroll paints the page again rather than moving a layer
+    // that no longer holds what the scroll brings into view.
+    if (culledScrollers.has(this)) invalidatePaint();
     const composited = updateScroll(this, this.scrollX, this.scrollY, this.clientWidth,
       this.clientHeight, this.scrollWidth, this.scrollHeight);
     if (!composited) {
@@ -13272,8 +13280,11 @@ export function setFocus(el: Element | null, visible?: boolean): void {
         el.state = ring ? el.state | P.S_FOCUS_VISIBLE : el.state & ~P.S_FOCUS_VISIBLE;
         if (el.state !== was) restyleForState(el, P.S_FOCUS_VISIBLE);
       }
+      // Focusing the element that already has focus changes nothing on the page, as in a browser:
+      // only a ring that moved is painted again. A control that re-focuses itself on every value
+      // change (a slider's thumb, say) would otherwise repaint the page on each of its frames.
       // Only the ring's own box changed, so the repaint stays inside the focused element.
-      markPaintDirty(el);
+      if (el.state !== was) markPaintDirty(el);
     }
     return;
   }
@@ -14207,10 +14218,13 @@ export class HTMLInputElement extends HTMLElement {
     return v === null ? "" : v;
   }
   set placeholder(v: string) {
+    // Writing the text it already holds changes nothing a browser would paint.
+    const old = this.getAttribute("placeholder");
     this.setAttribute("placeholder", v);
     // The field draws its own placeholder (or not): its box repaints, not the page — and a field
-    // that isn't in the document paints nothing at all.
-    if (this.isConnected) markPaintDirty(this);
+    // that isn't in the document paints nothing at all. Writing the text it already holds changes
+    // nothing a browser would paint, so only a different one repaints.
+    if (old !== v) markPaintDirty(this);
   }
   get type(): string {
     // type is an ASCII case-insensitive enumerated attribute: type="PASSWORD" is the password
@@ -14219,10 +14233,14 @@ export class HTMLInputElement extends HTMLElement {
     return v === null ? "text" : v.toLowerCase();
   }
   set type(v: string) {
+    // A field re-rendered every frame writes its type again: only a type that actually moves
+    // changes what the field draws (and what its value means), so only that repaints the page.
+    const old = this.getAttribute("type");
     this.setAttribute("type", v);
     // The field's own box changes what it draws (a checkbox, bullets, date segments), so its box
-    // repaints rather than the page, and a field not in the document paints nothing.
-    if (this.isConnected) markPaintDirty(this);
+    // repaints rather than the page, and a field not in the document paints nothing. A type that
+    // doesn't move draws the same thing again, so nothing repaints at all.
+    if (old !== v) markPaintDirty(this);
   }
   get name(): string {
     const v = this.getAttribute("name");
