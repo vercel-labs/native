@@ -173,7 +173,14 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
   removeBuildPath(buildDir, findingsFile);
 
   const inspector = await openInspector(appDir, buildDir, inspectPort);
-  const host = await ensureDevHost(say);
+  let host: Awaited<ReturnType<typeof ensureDevHost>>;
+  try {
+    host = await ensureDevHost(say);
+  } catch (err) {
+    // No session starts: the inspector and its directory go now rather than outliving the command.
+    inspector?.close();
+    throw err;
+  }
   // A shipped host was built on another machine, and an executable records the libnode pack's
   // path at build time: point it at this install's pack instead. A host built here already
   // records this machine's own path.
@@ -183,7 +190,7 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
     NATIVE_DEV_TABLES: dataFile,
     NATIVE_DEV_STATE: stateFile,
     NATIVE_DEV_CTL: ctlFile,
-    NATIVE_INSPECT_DIR: inspector === null ? "" : join(buildDir, ".inspect"),
+    NATIVE_INSPECT_DIR: inspector === null ? "" : inspector.dir,
     NATIVE_DEV_SOURCES: devSourcesPath(appDir),
     // What the island runs, and the token file that tells it when to run a new one.
     NATIVE_DEV_BUNDLE: bundleFile,
@@ -469,7 +476,7 @@ async function devCompiled(input: string, out: string | null, inspectPort: numbe
     NATIVE_DEV_STATE: stateFile,
     NATIVE_DEV_CTL: ctlFile,
     NATIVE_DEV_READY: readyFile,
-    NATIVE_INSPECT_DIR: inspector === null ? "" : join(buildDir, ".inspect"),
+    NATIVE_INSPECT_DIR: inspector === null ? "" : inspector.dir,
     // The module-to-source table a build writes, so the app reports an exception against the
     // developer's own files and lines.
     NATIVE_DEV_SOURCES: devSourcesPath(appDir),

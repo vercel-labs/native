@@ -2,13 +2,14 @@
 // port, over data the running app answers for. `native dev --inspect` starts it; the app and the
 // server share the build's `.native/inspect` directory (see runtime/app/inspect.ts).
 
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { closeSync, constants, fstatSync, openSync, readFileSync, readdirSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { Socket } from "node:net";
-import { join } from "node:path";
-import { ensureBuildSubdir, removeBuildPath, writeBuildFile } from "./build-dir.ts";
+import { basename, join } from "node:path";
+import { removeBuildPath, writeBuildFile } from "./build-dir.ts";
+import { createInspectSession, removeInspectSession } from "./inspect-dir.ts";
 import { INSPECT_HTML } from "./inspect-ui.ts";
 import { evaluateExpression, registerConsoleFunction } from "./console-eval.ts";
 import { evaluateConsole } from "./console-isolated.ts";
@@ -161,26 +162,86 @@ export interface InspectorOptions {
 
 export interface Inspector {
   url: string;
+  /** This session's own exchange directory, for the app's NATIVE_INSPECT_DIR. */
+  dir: string;
   /** Adds a line the app printed, for the console panel and the CDP events. */
   log(stream: "stdout" | "stderr", line: string): void;
   close(): void;
 }
 
+/** The bytes of the regular file at `path`, or null when there is none. The file is opened without
+ *  following a link and checked through the open descriptor, so a link put at the name is never
+ *  read through. */
+export function readExchangeFile(path: string): Buffer | null {
+  let fd: number;
+  try {
+    // Windows has no O_NOFOLLOW; there the constant is undefined and the open is a plain one.
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return null;
+    if (code === "ELOOP") throw new Error(`native: refusing to read ${path}: it is a link`);
+    throw error;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error(`native: refusing to read ${path}: it is not a file`);
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** A request to the app, answered when its response file appears. */
 class RuntimeChannel {
+  /** The session's own directory, which every exchange file is written in. */
   private readonly dir: string;
-  /** The build directory every request file is written under. */
   private readonly root: string;
   private next = 1;
+  /** The names of the answers and captures a request still waits for. */
+  private readonly expected = new Set<string>();
 
-  constructor(dir: string, root: string = dir) {
+  constructor(dir: string) {
     this.dir = dir;
-    this.root = root;
+    this.root = dir;
+  }
+
+  /** Marks a file a request is about to have the app write, so a sweep leaves it alone. */
+  expect(path: string): void {
+    this.expected.add(basename(path));
+  }
+
+  /** Drops a file once its request is done with it. */
+  release(path: string): void {
+    this.expected.delete(basename(path));
+    removeBuildPath(this.root, path);
+  }
+
+  /** Removes what the app wrote for a request that stopped waiting: an answer or a capture that
+   *  came after its timeout. Requests, the files still expected and the app's own temporary names
+   *  (which it is about to rename) stay. */
+  private sweep(): void {
+    let names: string[] = [];
+    try {
+      names = readdirSync(this.dir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (name.startsWith(".") || name.startsWith("req-") || this.expected.has(name)) continue;
+      try {
+        removeBuildPath(this.root, join(this.dir, name));
+      } catch {
+        // A file the app still holds open (Windows) goes at the next sweep or with the session.
+      }
+    }
   }
 
   request(op: string, params: { [key: string]: unknown } = {}, timeoutMs = 3000): Promise<unknown> {
+    this.sweep();
     const id = this.next++;
     const file = join(this.dir, `req-${id}.json`);
+    const answerName = `res-${id}.json`;
+    this.expected.add(answerName);
     // A fresh exclusive name and a rename: a link planted at the request's name, or at a
     // predictable temporary one, is replaced rather than written through.
     writeBuildFile(this.root, file, JSON.stringify({ id, op, ...params }));
@@ -188,10 +249,20 @@ class RuntimeChannel {
       const started = Date.now();
       const poll = (): void => {
         const answer = join(this.dir, `res-${id}.json`);
-        if (existsSync(answer)) {
+        let bytes: Buffer | null;
+        try {
+          bytes = readExchangeFile(answer);
+        } catch (err) {
+          this.expected.delete(answerName);
+          removeBuildPath(this.root, answer);
+          reject(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
+        if (bytes !== null) {
+          this.expected.delete(answerName);
           try {
-            const body = JSON.parse(readFileSync(answer, "utf8")) as { ok: boolean; result: unknown };
             removeBuildPath(this.root, answer);
+            const body = JSON.parse(bytes.toString("utf8")) as { ok: boolean; result: unknown };
             if (body.ok) resolve(body.result);
             else reject(new Error(String(body.result)));
           } catch (err) {
@@ -200,6 +271,8 @@ class RuntimeChannel {
           return;
         }
         if (Date.now() - started > timeoutMs) {
+          // An answer that comes later is swept by the next request, or goes with the session.
+          this.expected.delete(answerName);
           removeBuildPath(this.root, file);
           reject(new Error(`the app did not answer '${op}'`));
           return;
@@ -427,7 +500,11 @@ function splitRequestPath(target: string | undefined): { token: string; path: st
 
 /** Starts the inspector's server and the channel to the app. */
 export async function startInspector(options: InspectorOptions): Promise<Inspector> {
-  const channel = new RuntimeChannel(ensureBuildSubdir(options.buildDir, ".inspect"), options.buildDir);
+  // The app answers with snapshots of the live page: the directory they pass through is this
+  // session's own, outside the project in a base only the user running `native dev` can reach
+  // (see inspect-dir.ts), and another session starting or ending leaves it alone.
+  const inspectDir = createInspectSession();
+  const channel = new RuntimeChannel(inspectDir);
   const clients = new Set<Client>();
   const logs: ConsoleLine[] = [];
   let cache: { at: number; data: Snapshot } | null = null;
@@ -592,9 +669,17 @@ export async function startInspector(options: InspectorOptions): Promise<Inspect
           gatedAPIFeatures: [],
         } } });
       } else if (method === "Page.captureScreenshot") {
-        const path = join(options.buildDir, ".inspect", "screenshot.png");
-        await channel.request("screenshot", { path }, 5000);
-        const data = existsSync(path) ? readFileSync(path).toString("base64") : "";
+        // A fresh name per capture, removed once it is read, so no picture of the page stays behind.
+        const path = join(inspectDir, `screenshot-${randomUUID()}.png`);
+        let data = "";
+        channel.expect(path);
+        try {
+          await channel.request("screenshot", { path }, 5000);
+          data = readExchangeFile(path)?.toString("base64") ?? "";
+        } finally {
+          // A capture the app finishes after this is swept by the next request.
+          channel.release(path);
+        }
         reply(data === "" ? { data: "" } : { data, format: "png" });
       } else if (method === "Page.reload") {
         reply({});
@@ -777,10 +862,22 @@ export async function startInspector(options: InspectorOptions): Promise<Inspect
     socket.on("close", () => clients.delete(client));
   });
 
+  const removeSession = (): void => {
+    removeInspectSession(inspectDir);
+  };
+
+  // However the dev command ends, this session's directory goes with it.
+  process.once("exit", removeSession);
+
   await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
+    const failed = (error: Error): void => {
+      process.off("exit", removeSession);
+      removeSession();
+      reject(error);
+    };
+    server.once("error", failed);
     server.listen(options.port, "127.0.0.1", () => {
-      server.off("error", reject);
+      server.off("error", failed);
       const address = server.address();
       if (typeof address === "object" && address !== null) listenPort = address.port;
       resolve();
@@ -801,10 +898,14 @@ export async function startInspector(options: InspectorOptions): Promise<Inspect
       }
     }
     server.close();
+    // The requests, answers and captures of this session go with it.
+    process.off("exit", removeSession);
+    removeSession();
   };
 
   return {
     url,
+    dir: inspectDir,
     log(stream: "stdout" | "stderr", line: string): void {
       if (stream === "stderr" && line.startsWith("Uncaught")) {
         logs.push({ level: "exception", text: line, at: Date.now() });

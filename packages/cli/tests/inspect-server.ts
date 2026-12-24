@@ -62,11 +62,11 @@ check("the page compiles", diagnostics.errorCount === 0, diagnostics.format(fals
 mount(app.tables);
 
 const buildDir = join(dir, "native");
-const inspectDir = join(buildDir, ".inspect");
-mkdirSync(inspectDir, { recursive: true });
-startAppInspector(inspectDir);
+mkdirSync(buildDir, { recursive: true });
 
 const inspector = await startServer({ appDir, buildDir, port: 0 });
+// The app answers in the session's own directory, as the dev command tells it to.
+startAppInspector(inspector.dir);
 const base = new URL(inspector.url);
 const port = Number(base.port);
 const token = base.pathname.split("/")[1] ?? "";

@@ -200,6 +200,7 @@
     "inline-style.ts": 127,
     "input-text-align.ts": 129,
     "inset-interpolation.ts": 144,
+    "inspect-private-dir.ts": 3,
     "inspect-server.ts": 2,
     "inspect.ts": 1,
     "jpeg-exif.ts": 128,
