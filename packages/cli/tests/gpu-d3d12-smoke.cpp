@@ -372,6 +372,119 @@ int main(int argc, char **argv) {
   if (reused_slot >= 0) gpu_d3d12_texture_destroy(reused_slot);
   for (int i = 1; i < made; i++) gpu_d3d12_texture_destroy(ids[i]);
 
+  // The fallback span cache: two spans that cannot share the budget, and the first one is in use
+  // by this frame. It must not be evicted to make room for the second: the frame would sample a
+  // texture that now holds another span's picture, so the second upload is refused instead.
+  _putenv_s("NATIVE_GPU_FALLBACK_BUDGET", "200000");
+  {
+    GpuRasterDevice *dev = gpu_d3d12_raster_device();
+    check("the D3D12 raster device exists", dev != NULL && dev->ops != NULL);
+    if (dev != NULL && dev->ops != NULL) {
+      unsigned char *span = (unsigned char *)std::malloc(200 * 200 * 4);
+      if (span != NULL) std::memset(span, 255, 200 * 200 * 4);
+      int began = span != NULL ? dev->ops->begin_frame(dev->impl) : 0;
+      int first = -1, second = -1, kept = -1;
+      if (began) {
+        first = dev->ops->fallback_texture(dev->impl, 0x1111u, span, 200, 200, 0, 0);
+        second = dev->ops->fallback_texture(dev->impl, 0x2222u, span, 200, 200, 0, 0);
+        int x = 0, y = 0, w = 0, h = 0;
+        kept = dev->ops->fallback_lookup(dev->impl, 0x1111u, &x, &y, &w, &h);
+        dev->ops->fallback_end_frame(dev->impl);
+        dev->ops->cancel_frame(dev->impl);
+      }
+      check("a span this frame uses survives a later span that does not fit",
+            began && first >= 0 && second < 0 && kept == first);
+      std::free(span);
+    }
+  }
+  // Spans that change every frame: each change is another key, so a page of text redrawn per frame
+  // keeps uploading spans that take no room in bytes. The cache has to keep the device's texture
+  // slots turning over instead: 600 spans for a 256-slot table. Before it retired a span for a
+  // slot, the 257th upload was refused, which replays the frame and leaves the window on the
+  // host's raster for good. 2x2 spans: the budget the block above leaves in place is 200000 bytes,
+  // so nothing here is evicted for bytes and only the table's slots are under pressure.
+  {
+    GpuRasterDevice *dev = gpu_d3d12_raster_device();
+    const int kSpanW = 2, kSpanH = 2;
+    const int kPerFrame = 5, kFrames = 120;
+    unsigned char *span = (unsigned char *)std::malloc(kSpanW * kSpanH * 4);
+    if (span != NULL) std::memset(span, 128, kSpanW * kSpanH * 4);
+    int refused_frame = -1;
+    int lost_frame = -1;
+    if (dev != NULL && dev->ops != NULL && span != NULL) {
+      for (int f = 0; f < kFrames; f++) {
+        if (!dev->ops->begin_frame(dev->impl)) { refused_frame = f; break; }
+        dev->ops->fallback_begin_frame(dev->impl);
+        for (int k = 0; k < kPerFrame; k++) {
+          uint64_t key = 0x90000ull + (uint64_t)f * kPerFrame + (uint64_t)k;
+          if (dev->ops->fallback_texture(dev->impl, key, span, kSpanW, kSpanH, 0, 0) < 0) {
+            if (refused_frame < 0) refused_frame = f;
+          }
+        }
+        // The frame's own spans are still there to be drawn, whatever was retired for them.
+        for (int k = 0; k < kPerFrame; k++) {
+          uint64_t key = 0x90000ull + (uint64_t)f * kPerFrame + (uint64_t)k;
+          int x = 0, y = 0, w = 0, h = 0;
+          if (dev->ops->fallback_lookup(dev->impl, key, &x, &y, &w, &h) < 0 && lost_frame < 0) {
+            lost_frame = f;
+          }
+        }
+        dev->ops->fallback_end_frame(dev->impl);
+      }
+    }
+    std::free(span);
+    char detail[128];
+    std::snprintf(detail, sizeof(detail), "refused on frame %d, a span lost on frame %d of %d",
+                  refused_frame, lost_frame, kFrames);
+    check("spans that change every frame keep uploading", refused_frame < 0,
+          refused_frame < 0 ? "" : detail);
+    check("a frame's own spans survive the spans that take the table's slots", lost_frame < 0,
+          lost_frame < 0 ? "" : detail);
+  }
+
+  // A decoded image takes its texture from the same 256-slot table the fallback spans hold. With
+  // every slot a span this frame does not name, the image's upload has to retire one: a refused
+  // image texture sets the host's texture-failed flag, which replays the frame and leaves the
+  // window on the host's raster for good, though the span was there to give up.
+  {
+    GpuRasterDevice *dev = gpu_d3d12_raster_device();
+    const int kSpanW = 2, kSpanH = 2;
+    unsigned char *span = (unsigned char *)std::malloc(kSpanW * kSpanH * 4);
+    if (span != NULL) std::memset(span, 64, kSpanW * kSpanH * 4);
+    int filled = 0, ours = -1, image = -1, kept = -1;
+    if (dev != NULL && dev->ops != NULL && span != NULL) {
+      // A frame that fills the table with spans of its own, so none of them is evictable yet.
+      if (dev->ops->begin_frame(dev->impl)) {
+        dev->ops->fallback_begin_frame(dev->impl);
+        for (; filled < 1000; filled++) {
+          uint64_t key = 0x710000ull + (uint64_t)filled;
+          if (dev->ops->fallback_texture(dev->impl, key, span, kSpanW, kSpanH, 0, 0) < 0) break;
+        }
+        dev->ops->fallback_end_frame(dev->impl);
+      }
+      // The next frame owns one span, and asks for an image's texture beside it.
+      if (dev->ops->begin_frame(dev->impl)) {
+        dev->ops->fallback_begin_frame(dev->impl);
+        ours = dev->ops->fallback_texture(dev->impl, 0x720000ull, span, kSpanW, kSpanH, 0, 0);
+        image = gpu_d3d12_texture_create_pbgra(kSpanW, kSpanH, span, kSpanW * 4);
+        int x = 0, y = 0, w = 0, h = 0;
+        kept = dev->ops->fallback_lookup(dev->impl, 0x720000ull, &x, &y, &w, &h);
+        dev->ops->fallback_end_frame(dev->impl);
+        dev->ops->cancel_frame(dev->impl);
+        if (image >= 0) gpu_d3d12_texture_destroy(image);
+      }
+    }
+    std::free(span);
+    char detail[160];
+    std::snprintf(detail, sizeof(detail), "filled=%d ours=%d image=%d kept=%d", filled, ours, image,
+                  kept);
+    check("an image texture retires a span for a slot when the table is full", image >= 0, detail);
+    check("the span the frame uploaded keeps its slot for the image's texture",
+          ours >= 0 && kept == ours, detail);
+  }
+
+  _putenv_s("NATIVE_GPU_FALLBACK_BUDGET", "");
+
   // A real HWND's flip-model chain: attach, clear three frames, present, resize, retarget.
   WNDCLASSEXW window_class;
   std::memset(&window_class, 0, sizeof(window_class));

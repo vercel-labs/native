@@ -2,18 +2,20 @@
 
 import * as P from "../../shared/props.ts";
 import { rootFontSize } from "../root-size.ts";
-import { Node, Element, HTMLInputElement, HTMLOptionElement, HTMLSelectElement, HTMLTextAreaElement, controlKind, CONTROL_CHECKBOX, CONTROL_RADIO, CONTROL_RANGE, buttonInputType, boxKids } from "../dom.ts";
+import { Node, Element, HTMLInputElement, HTMLOptionElement, HTMLSelectElement, HTMLTextAreaElement, controlKind, CONTROL_CHECKBOX, CONTROL_RADIO, CONTROL_RANGE, CONTROL_FILE, buttonInputType, boxKids } from "../dom.ts";
 import { exprLength, isFlexContainer, isGridContainer, isLanesContainer, isRowDirection, isVerticalText, lineHeightPx, fontKey, fontDeviceMetrics, lineAlign, lastLineAlign } from "../style.ts";
 import { hostBackingScale, hostFontAvgCharWidth, hostFontXHeight, hostMeasureText } from "../host.ts";
 import { isQuirks, quirkHeight } from "../quirk.ts";
 import { evalExpr } from "../../shared/css/length-exprs.ts";
 import { capitalizeText } from "../../shared/css/case.ts";
-import { alignEdge, aspectH, aspectRatio, aspectW, clampContributionW, clampH, clampW, clipsX, containsInline, display, hasOwnText, intrinsicSize, isFloat, isIntrinsicSize, isOutOfFlow, isReplaced, len, marginH, marginV, measure, padH, padV, specH, specW, stretchesAcrossLine, viewport, visibleChildren, zeroIfNaN } from "./box-model.ts";
+import { alignEdge, aspectH, aspectRatio, aspectW, clampContributionW, clampH, clampW, clipsX, containsInline, display, hasOwnText, intrinsicSize, isFloat, isIntrinsicSize, isOutOfFlow, isReplaced, len, marginH, marginV, measure, padH, padV, ratioFallbackW, ratioWithoutSize, specH, specW, stretchesAcrossLine, viewport, visibleChildren, zeroIfNaN } from "./box-model.ts";
 import { Piece, autoClamp, balanceLines, breakLines, breaksAnywhere, hasInlineContent, inlineMaxContent, inlineMinContent, isInlineLevel, itemTextSpacing, measurePieces, piecesMaxContent, piecesMinContent, prettyLines, pushText, splitFlow, trailingSeparators } from "./inline.ts";
 import { hasTableInternalChild, isIgnorableWhitespace, isTableDisplay, isTableInternal, tableMaxContentWidth, tableRunContentWidth } from "./table.ts";
 import { gridIntrinsicWidth } from "./grid.ts";
 import { verticalContentWidth } from "./box.ts";
 import { incremental, layoutEpoch } from "../invalidation.ts";
+import { fileInputHooks } from "../feature-hooks.ts";
+import { FEATURE_FILE_INPUT } from "@native/features";
 
 // ---------------------------------------------------------------------------
 // Intrinsic sizes
@@ -393,7 +395,13 @@ function contentMaxWidthInner(el: Node, cbW: number, cbH: number = NaN, ownH: nu
   const basis = Number.isNaN(ownH) ? heightBasis(el, cbW, cbH) : ownH;
   let content = 0;
   if (isReplaced(el)) {
-    content = intrinsicSize(el)[0];
+    // A box with a ratio and no natural size stretches into the space it is given, and a
+    // max-content measure gives it no definite space to fill: the larger of its <length> minima,
+    // a min-height transferred through the ratio, else the initial containing block's size along
+    // this axis, stands in for that space (CSS Sizing 3 §5.1). A percentage width isn't that auto size: it takes the 300px
+    // default width.
+    content = ratioWithoutSize(el) && el.su[P.P_WIDTH] !== P.U_PCT
+      ? ratioFallbackW(el, cbW, cbH, padBasis) - padH(el, padBasis) : intrinsicSize(el)[0];
     const held = replacedHeightWidth(el, cbW, cbH);
     if (!Number.isNaN(held)) content = held;
   } else if (isGridContainer(el) || isLanesContainer(el)) {
@@ -405,6 +413,7 @@ function contentMaxWidthInner(el: Node, cbW: number, cbH: number = NaN, ownH: nu
     // width of its label, and an empty text field the width of ~20 characters.
     const kind = controlKind(el.type);
     content = kind === CONTROL_CHECKBOX || kind === CONTROL_RADIO ? 13 : kind === CONTROL_RANGE ? 129
+      : FEATURE_FILE_INPUT && kind === CONTROL_FILE ? (fileInputHooks()?.width(el) ?? 150)
       : buttonInputType(el.type) ? textWidth(el, el.displayText) : 150;
   } else if (el instanceof HTMLSelectElement) {
     // A select is as wide as the widest label it holds, since the label it shows is one of them.
@@ -612,7 +621,8 @@ function contentMinWidthInner(el: Node, cbW: number, allowRatio = true, cbH: num
       // resolves against zero in a replaced box's min-content contribution (CSS Sizing 3 §5.2.1).
       content = 0;
     } else {
-      content = intrinsicSize(el)[0];
+      // A box with a ratio and no natural size has a min-content size of zero (CSS Sizing 3 §5.1).
+      content = ratioWithoutSize(el) ? 0 : intrinsicSize(el)[0];
       const held = replacedHeightWidth(el, cbW, cbH);
       if (!Number.isNaN(held)) content = held;
     }
@@ -621,7 +631,8 @@ function contentMinWidthInner(el: Node, cbW: number, allowRatio = true, cbH: num
     const w = boxedWidthW(el, gridIntrinsicWidth(el, cbW, basis, true, cbH), cbW, padBasis, ortho);
     return allowRatio && transfer ? transferRatioWidth(el, w, cbW, cbH, ortho) : w;
   } else if (el instanceof HTMLInputElement) {
-    content = buttonInputType(el.type) ? textWidth(el, el.displayText) : 150;
+    content = FEATURE_FILE_INPUT && controlKind(el.type) === CONTROL_FILE ? (fileInputHooks()?.width(el) ?? 150)
+      : buttonInputType(el.type) ? textWidth(el, el.displayText) : 150;
   } else if (el instanceof HTMLSelectElement) {
     content = selectMaxContent(el);
   } else if (el instanceof HTMLTextAreaElement) {
