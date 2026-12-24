@@ -16,7 +16,8 @@ export function orientedImage(el: Node): boolean {
 
 /** The file an IMAGE_FILES entry names, for CSSOM's text of an image. */
 export function imageFilePath(index: number): string {
-  return index >= 0 && index < files.length ? files[index] : "";
+  if (index >= files.length) return extraUrls[index - files.length] ?? "";
+  return index >= 0 ? files[index] : "";
 }
 
 /** The cache key for a path: the unoriented form is a separate host image. */
@@ -346,7 +347,14 @@ export function drawImagePath(path: string, oriented: boolean, x: number, y: num
 export function setImageFiles(list: string[]): void {
   files = list;
   fileHostIds.clear();
+  extraUrls = [];
+  extraUrlIds.clear();
 }
+
+// URLs a script writes that the build never resolved. They have no file to draw, but CSSOM still
+// reads a style value back with the URL the script wrote, so each gets an id past IMAGE_FILES.
+let extraUrls: string[] = [];
+const extraUrlIds: Map<string, number> = new Map();
 
 /** Records the URLs style="" attributes name, which the runtime resolves at mount. */
 export function setInlineImages(urls: string[], urlFiles: number[]): void {
@@ -356,8 +364,17 @@ export function setInlineImages(urls: string[], urlFiles: number[]): void {
 
 /** IMAGE_FILES index for an image URL a style="" attribute names, or -1 if it has none. */
 export function inlineImageId(url: string): number {
+  if (url === "") return -1;
   for (let i = 0; i < inlineUrls.length; i++) if (inlineUrls[i] === url) return inlineUrlFiles[i];
-  return -1;
+  // A URL the build never saw has no file, but keeping its text lets a read of the declaration
+  // report the value as written; the painter finds no image for the id and draws nothing.
+  let id = extraUrlIds.get(url);
+  if (id === undefined) {
+    id = files.length + extraUrls.length;
+    extraUrlIds.set(url, id);
+    extraUrls.push(url);
+  }
+  return id;
 }
 
 /** The host's id for IMAGE_FILES[index], or -1 if that file can't be decoded. */

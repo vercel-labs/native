@@ -35,7 +35,7 @@ export interface FamilyItem {
 }
 
 /** Splits a font-family list on commas outside quotes, lowercasing and unquoting each name. */
-export function splitFamilyItems(value: string): FamilyItem[] {
+export function splitFamilyItems(value: string, keepCase: boolean = false): FamilyItem[] {
   const out: FamilyItem[] = [];
   let cur = "", quote = "", quoted = false, first = true;
   for (const ch of value) {
@@ -61,7 +61,10 @@ export function splitFamilyItems(value: string): FamilyItem[] {
     cur += ch;
   }
   if (cur.trim() !== "") out.push({ name: cur, quoted });
-  return out.map((f) => ({ name: f.name.replace(/\s+/g, " ").trim().toLowerCase(), quoted: f.quoted }));
+  return out.map((f) => {
+    const name = f.name.replace(/\s+/g, " ").trim();
+    return { name: keepCase ? name : name.toLowerCase(), quoted: f.quoted };
+  });
 }
 
 /** Splits a font-family list on commas outside quotes, lowercasing and unquoting each name. */
@@ -139,8 +142,74 @@ const SHORTHAND_STRETCH: Record<string, number> = {
   normal: 100, "semi-expanded": 112.5, expanded: 125, "extra-expanded": 150, "ultra-expanded": 200,
 };
 
+/**
+ * The tokens of a font value with a spaced size/line-height pair (`12px / 20px`, as CSSOM
+ * serializes the shorthand) rejoined into one token. Only a slash right after a font size is
+ * that pair, and only the first: a slash in the family list (`"A / B"`) is left as written.
+ */
+function joinSlash(tokens: string[]): string[] {
+  const out = tokens.slice();
+  for (let i = 0; i < out.length; i++) {
+    const t = out[i];
+    const isSize = (text: string): boolean => sizeLen(text.toLowerCase()) !== null;
+    if (t.endsWith("/") && t.length > 1 && isSize(t.slice(0, -1)) && i + 1 < out.length) {
+      out.splice(i, 2, t + out[i + 1]);
+      return out;
+    }
+    if (i + 1 < out.length && isSize(t)) {
+      const next = out[i + 1];
+      if (next === "/" && i + 2 < out.length) {
+        out.splice(i, 3, t + "/" + out[i + 2]);
+        return out;
+      }
+      if (next.startsWith("/") && next.length > 1) {
+        out.splice(i, 2, t + next);
+        return out;
+      }
+    }
+    // The pair can only follow the style, variant, weight and stretch keywords: once a token is a
+    // size the family list begins, and nothing after it is rejoined.
+    if (isSize(t) || t.indexOf("/") >= 0) return out;
+  }
+  return out;
+}
+
+/** The family names CSS reserves as keywords: written as a family name, each has to be quoted. */
+const RESERVED_FAMILY_NAMES = new Set(["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui",
+  "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded", "math", "emoji", "fangsong",
+  "inherit", "initial", "unset", "revert", "revert-layer", "default"]);
+
+/**
+ * One family name as CSSOM serializes it: a name that is a single identifier as written, and
+ * any other name — one with spaces or a slash, or a quoted keyword like `"serif"` — as a quoted
+ * string, as Chrome writes them.
+ */
+export function familyNameCss(name: string, quoted: boolean): string {
+  const ident = /^-?[A-Za-z_\u0080-\uffff][A-Za-z0-9_\-\u0080-\uffff]*$/.test(name);
+  const reserved = RESERVED_FAMILY_NAMES.has(name.toLowerCase());
+  if (ident && !(quoted && reserved)) return name;
+  return '"' + name.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+}
+
+/** A font-family list as CSSOM serializes it, the names keeping the case they were written in. */
+export function familyListCss(value: string): string {
+  return splitFamilyItems(value, true).map((f) => familyNameCss(f.name, f.quoted)).join(", ");
+}
+
+/** The family list a `font` shorthand value names (what follows its size), or null when the
+ *  value has no size to find it after. */
+export function fontFamilyPart(value: string): string | null {
+  const parts = joinSlash(splitValue(value));
+  for (let i = 0; i < parts.length; i++) {
+    const slash = parts[i].indexOf("/");
+    const head = slash >= 0 ? parts[i].slice(0, slash) : parts[i];
+    if (sizeLen(head.toLowerCase()) !== null) return parts.slice(i + 1).join(" ");
+  }
+  return null;
+}
+
 export function fontShorthand(value: string, out: Decl[], fonts?: FontContext): string | null {
-  const parts = splitValue(value);
+  const parts = joinSlash(splitValue(value));
   let sizeAt = -1;
   let size: Len | null = null;
   let lineHeight: Len | null = null;
