@@ -5,7 +5,14 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
 - **HTML:** block, inline and inline-block elements, mixed text and inline content (`<b>`, `<em>`, `<a>`,
   `<code>`, `<mark>`, `<s>`, `<u>`, `<br>`, …), `<input>` (text and password fields; `checkbox`, `radio` and
   `range` drawn as widgets: a ticked box, a chosen radio dot and a slider whose thumb a click, a drag or the arrow keys
-  move, `appearance: none` handing the box to the author, and `hidden` taking no space; `color` drawn as a 50 by 27
+  move, `appearance: none` handing the box to the author, and `hidden` taking no space; `file` drawn as Chrome
+  draws it — a Choose File button (`Choose Files` for `multiple` and `webkitdirectory`) in the style a
+  `::file-selector-button` rule gives it, and beside it "No file chosen", the chosen file's name or the number
+  of files — whose click opens the system's open dialog filtered by `accept`, taking the files the dialog
+  returns as a real `FileList` (each `File`'s bytes read from disk when asked, a `webkitdirectory` pick walking
+  the folder and leaving each `File.webkitRelativePath` set), with `input.value` the fake path
+  `C:\fakepath\<name>` HTML gives it, `input` and `change` on a choice and `cancel` on a dismissed dialog,
+  `showPicker()` opening the dialog inside a user gesture, and a form reset clearing the selection; `color` drawn as a 50 by 27
   swatch of the colour it holds, its value any CSS colour kept as lowercase `#rrggbb` (`#000000` when the text names
   none), and `appearance: none` or a background or border the page sets taking the swatch away; `date`, `month`, `week`,
   `time` and `datetime-local` drawn as editable segments in en-US order, with digits filling the selected segment, the
@@ -34,7 +41,7 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   unless a script restructures the tree. The rest are matched right to left at runtime, and attribute changes restyle. A rule's subject may end in `::before`,
   `::after`, `::marker` (or the legacy `:before`/`:after`) or `::placeholder`, which styles the element's generated box
   (`::placeholder` styles the text a text field draws while it is empty);
-  pseudo-elements count for one extra unit of specificity and aren't allowed anywhere else in a selector. `::file-selector-button` is valid and styles nothing (there is no file input to draw one). `:host` in a document's sheet is valid too, and matches nothing: only a shadow tree's own sheet has a host to style.
+  pseudo-elements count for one extra unit of specificity and aren't allowed anywhere else in a selector. `::file-selector-button` styles the button a file input draws (its background, border, padding, radius, font and colour), and a rule on any other element matches nothing; `getComputedStyle(input, "::file-selector-button")` reads it, and it inherits what it doesn't set from the field. `:host` in a document's sheet is valid too, and matches nothing: only a shadow tree's own sheet has a host to style.
   `::first-line` and `::first-letter` paint the block's own first formatted line and its first glyph in
   their own `color` and `background-color` (the line's background fills the line box). A `::first-line`
   that changes the line's metrics — font, letter-spacing, word-spacing, line-height — lays the first
@@ -84,7 +91,9 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   across inline box edges and at line edges, hanging preserved spaces at the end of a line (an ideographic space among them),
   `white-space` (`normal`, `nowrap`, `pre`, `pre-wrap`, `pre-line`, `break-spaces`), inline backgrounds,
   borders and horizontal padding (one box per line, with a box broken by a block keeping its left border on its first piece and its right border on its last),
-  atomic inline-blocks such as buttons and inputs on the baseline, block-level boxes inside an inline box (the inline is broken around them and the block joins the surrounding block flow,
+  atomic inline-blocks such as buttons and inputs on the baseline (an inline-block that clips its overflow, and one that holds no in-flow
+  line box, stands on its bottom margin edge instead, and a single-line select on the baseline of the label line it draws,
+  CSS 2.1 10.8.1 and CSS Inline 3 4.1), block-level boxes inside an inline box (the inline is broken around them and the block joins the surrounding block flow,
   margins included, like CSS's anonymous block boxes), and clicks that target the innermost inline element under the pointer. A collapsible space is dropped at the start or end of a line whatever inline box edges sit around it,
   so it neither takes room nor starts a line; a line box holding only an inline box's edges keeps its height when that box has a margin,
   padding or border, and a piece an inline box is split into that holds nothing draws none of its edges
@@ -297,6 +306,11 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   the box's start edge), `direction` (`ltr` or `rtl`, inherited, and set by the `dir`
   attribute: it moves `start` and `end`, and an rtl line takes its `text-indent` off the right edge;
   bidi reordering isn't done, so a run of another script stays in the order the document gives it),
+  `unicode-bidi` (`normal`, `embed`, `isolate`, `bidi-override`, `isolate-override`, `plaintext`;
+  not inherited, so an undeclared child starts at `normal`; the UA sheet gives `isolate` to a
+  `<bdi>`, an `<output>`, the block, list and table elements and an element with a `dir`
+  attribute, and `isolate-override` to a `<bdo>`, as Chrome's does. The value is parsed and computed for every element and kept for the API; with no bidi
+  reordering the text it would reorder is still drawn in document order),
   `writing-mode` (`horizontal-tb`, and `vertical-rl`/`vertical-lr`: the lines run down the page and stack across it, right
   to left or left to right, each line turned a quarter clockwise. The box's content is laid out in that frame, so an element
   child's width is the frame's block size and its height the frame's inline size, its margins, borders and padding swap and
@@ -634,7 +648,8 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   intersecting while its box is `display: none` or out of the document. The intersection is clipped by the root's box
   and margin only, not by the scroll containers in between.
 - **Geometry:** `offsetParent`, `offsetLeft`, `offsetTop` and `ResizeObserver`. Offsets measure
-  from the padding edge of the nearest positioned ancestor (a table or table cell counts), and a box with none measures
+  from the padding edge of the nearest positioned ancestor, or of a `table`, `td` or `th` that holds a
+  static box (the tag decides, not the computed display), and a box with none measures
   from the initial containing block. A `ResizeObserver` callback runs in the next frame with the content box as
   `contentRect` and the border box as `borderBoxSize`, once for each observed element and again when a frame's size
   for it differs.
@@ -1271,8 +1286,7 @@ checked box or radio (whose value is `on` when its value attribute is absent), a
 files, a select's chosen options, a field's text — and an empty `FormData` takes `append`, `set`
 (which replaces the first entry under the name and drops the rest), `delete`, `get`, `getAll`,
 `has`, `keys`, `values`, `forEach` and `entries`, each list an array here where a browser gives an
-iterator, a file input never opens a picker (so `files` is empty unless
-a script sets it), a `<video>` on a build with no video backend (Linux without FFmpeg), an `<iframe>` has no content document;
+iterator, a `<video>` on a build with no video backend (Linux without FFmpeg), an `<iframe>` has no content document;
 an element's `attachShadow()` makes a shadow tree that layout, paint, hit testing and the DOM
 queries reach through its flattened children, each `<slot>` filled by the light children assigned
 to it (or its own fallback), with `slot`, `assignedSlot`, `assignedNodes()`, `assignedElements()`

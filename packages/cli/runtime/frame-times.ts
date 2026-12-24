@@ -6,6 +6,7 @@ import { incremental } from "./invalidation.ts";
 import { layoutCounts } from "./layout/incremental.ts";
 import { hostTextShapeTime } from "./host.ts";
 import { retained } from "./retained.ts";
+import { ownPlaceCount } from "./paint-damage.ts";
 
 /** One frame's stage times, as the inspector's frame panel lists them. */
 export interface FrameSample {
@@ -140,7 +141,7 @@ export function endFrame(started: number): void {
   }
   if (process.env.NATIVE_DAMAGE_STATS !== undefined && process.env.NATIVE_DAMAGE_STATS !== "0") {
     console.error(`native: damage limited=${frameTimes.damaged ? 1 : 0} rects=${frameTimes.damageRects} reason=${frameTimes.damageReason} area=${Math.round(frameTimes.damageArea)}` +
-      (frameTimes.damageRegion === "" ? "" : ` region=${frameTimes.damageRegion}`));
+      (frameTimes.damageRegion === "" ? "" : ` region=${frameTimes.damageRegion}`) + ` own=${ownPlaceCount()}`);
   }
   frameTimes.style = 0;
   frameTimes.startUntil = 0;
