@@ -231,8 +231,17 @@ function compiledRuleApplies(rule: CompiledNameRule): boolean {
   return nameMediaHolds(rule.media);
 }
 
-/** Where the runtime sheets sort among the build's, which all come before them in the cascade. */
+/** Where the sheets a script adds sort among the build's, which all come before them in the cascade. */
 const RUNTIME_SHEET_BASE = 1 << 24;
+
+/**
+ * Where a runtime sheet's rules sort among the build's: a `<style>` of the build keeps the place of
+ * the sheet the build compiled it as, whichever text it holds now, since rewriting it leaves its
+ * document position alone; a sheet a script built comes after every sheet of the build.
+ */
+function sheetNamePlace(sheet: CSSStyleSheet, s: number): number {
+  return sheet.compiled >= 0 ? sheet.compiled : RUNTIME_SHEET_BASE + s;
+}
 
 /** Where a rule sits in the cascade: its layer's rank, its sheet's place, and its place in the sheet. */
 interface NamePlace {
@@ -291,11 +300,12 @@ function settleNames(sheets: CSSStyleSheet[]): void {
   for (let s = 0; s < sheets.length; s++) {
     const sheet = sheets[s];
     if (sheet.disabledFlag) continue;
+    const place = sheetNamePlace(sheet, s);
     for (const entry of sheet.properties) {
-      if (nameMediaHolds(entry.media)) offerProp(props, entry.rule, entry.layer, RUNTIME_SHEET_BASE + s, entry.ordinal);
+      if (nameMediaHolds(entry.media)) offerProp(props, entry.rule, entry.layer, place, entry.ordinal);
     }
     for (const entry of sheet.frames) {
-      if (nameMediaHolds(entry.media)) offerFrames(frames, entry.name, entry.blocks, entry.layer, RUNTIME_SHEET_BASE + s, entry.ordinal);
+      if (nameMediaHolds(entry.media)) offerFrames(frames, entry.name, entry.blocks, entry.layer, place, entry.ordinal);
     }
   }
   let changed = false;

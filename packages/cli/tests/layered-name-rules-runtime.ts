@@ -34,6 +34,8 @@ ${prop("--d", "8px")}
 <style id="cs">@layer top { ${prop("--q", "10px")} ${frames("k3", "0.75")} }</style>
 <style media="(min-width: 10000px)">${prop("--r", "12px")}</style>
 <style id="rw">${prop("--s", "14px")}</style>
+<style id="ea">${prop("--u", "17px")} ${frames("k5", "0.25")}</style>
+<style id="eb">${prop("--u", "18px")} ${frames("k5", "0.75")}</style>
 </head><body>
 <div id="probe"></div>
 <script src="app.ts"></script>
@@ -158,6 +160,13 @@ const s1 = v("--s");
 rw.textContent = "";
 log("rewrite " + s0 + " " + s1 + " [" + v("--s") + "]");
 
+// Rewriting an earlier sheet of the build leaves its document position alone, so the later sheet
+// in the same layer keeps the name.
+const ea = document.getElementById("ea") as HTMLStyleElement;
+const u0 = v("--u") + " " + opacityOf("k5");
+ea.textContent = P("--u", "19px") + K("k5", "0.5");
+log("rewrite-order " + u0 + " " + v("--u") + " " + opacityOf("k5"));
+
 // A <style> taken out and put back defines its names again.
 const back = add(P("--t", "16px"));
 const t0 = v("--t");
@@ -189,6 +198,8 @@ const EXPECTED = [
   "order 2px",
   "ordinal 2px 0.75",
   "rewrite 14px 15px []",
+  // A rewritten earlier sheet keeps its place: the later sheet of the same layer still wins.
+  "rewrite-order 18px 0.75 18px 0.75",
   "reinsert 16px [] [] 16px",
   "done",
 ];
