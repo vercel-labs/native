@@ -1,4 +1,6 @@
 import { svgDetach } from "./svg-detach.ts";
+import { autoLayerDetach } from "./auto-layer-detach.ts";
+import { ownDetach } from "./own-detach.ts";
 import { textRunDependence } from "./text-runs.ts";
 // The DOM subset native supports. Anything not declared here is a type error at build time,
 // which is how unsupported DOM APIs get reported.
@@ -25,15 +27,15 @@ import { parseDeclarationBlock } from "../shared/css/declarations.ts";
 import { SYSTEM_COLOR_NAMES, parseColor } from "../shared/css/colors.ts";
 import { systemColorValue } from "./system-colors.ts";
 import { pathPointAtLength, pathTotalLength } from "./svg-geometry.ts";
-import { BAR_FADED, scrollBarState, updateScroll } from "./compositor.ts";
+import { BAR_FADED, scrollBarState, scrollbarStripRects, setScrollBarVisible, updateScroll } from "./compositor.ts";
 import { noteScroll } from "./app/scrollbar.ts";
 import type { Decl, Selector } from "../shared/css/types.ts";
-import { CanvasRenderingContext2D, createContext } from "./canvas.ts";
 // TexImageSource names ImageData, and a name is a type here only when it is imported: the compiler
-// that builds a page has no DOM lib to fall back on.
-import type { ImageData } from "./canvas.ts";
-import { WebGL2RenderingContext, createWebGL2Context } from "./webgl.ts";
-import type { WebGLContextAttributes } from "./webgl.ts";
+// that builds a page has no DOM lib to fall back on. The factories and constructors come from the
+// generated feature surface so a build without canvas support links neither module.
+import type { CanvasRenderingContext2D, ImageData } from "./canvas.ts";
+import type { WebGL2RenderingContext, WebGLContextAttributes } from "./webgl.ts";
+import { canvasFeatures, webglFeatures } from "./features.ts";
 import { StyleDeclaration, styleView } from "./cssom.ts";
 import type { CSSStyleDeclaration } from "./cssom.ts";
 import { hostFileRead, hostSetTitle, hostVideoCanPlay, hostWindowFullscreen, hostWindowFullscreenState } from "./host.ts";
@@ -44,10 +46,10 @@ import { ROW_GROUP, ROW_OPTION, closeSelectPopup, openSelectPopup, selectPopupSe
 import type { SelectPopupRow } from "./select-popup.ts";
 import { isQuirks } from "./quirk.ts";
 import { decodedImageNow, imageId, imageSizeById, resolveImageSource, whenImageReady } from "./images.ts";
-import { borderBottom, borderTop, display, isReplaced, len, measure, scriptScrollsX, scriptScrollsY, zeroIfNaN, padV } from "./layout/box-model.ts";
+import { borderBottom, borderTop, display, isReplaced, len, scriptScrollsX, scriptScrollsY, zeroIfNaN, padV } from "./layout/box-model.ts";
 import { appendedSubtreeStylesAlone, restyleForState, fontBoxHeight, fontBoxLeading, computeStyles, fontKey, lineAlign, lineHeightPx, selectorMatches, usedWritingMode } from "./style.ts";
 import { letterSpacingPx, spacingPx, textWidth, wordSpacingPx } from "./layout/text.ts";
-import { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, markFullPaint, markPaintDirty, markPaintRects, stateUsage, textVersion, LAYOUT_SELF, boxChanges, markLayoutDirty, noteBoxKindChanged, noteClassChange, noteOtherIdentityChange, noteStructureChange } from "./invalidation.ts";
+import { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, invalidatePaintOf, markFullPaint, markPaintDirty, markPaintRectsScrolled, stateUsage, textVersion, LAYOUT_SELF, boxChanges, markLayoutDirty, noteBoxKindChanged, noteClassChange, noteOtherIdentityChange, noteStructureChange } from "./invalidation.ts";
 import { ADOPTED, getSheetFonts, refreshSheet, refreshSubtree, refreshTextOwner, setCompiledSheetMediaByIndex, setCompiledSheetOffByIndex } from "./sheets.ts";
 import type { CSSStyleSheet } from "./sheets.ts";
 import { viewport } from "./viewport.ts";
@@ -56,17 +58,17 @@ import { pointHitsHook } from "./point-hook.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { cancelSmoothScrollHook, smoothScrollHook } from "./smooth-hook.ts";
 import { snapScrollPositionHook } from "./snap-hook.ts";
-import { Animation, KeyframeEffect, KeyframeRun, cancelTransitionOnDetach, elementAnimations, startScriptRun } from "./animation.ts";
+import { Animation, DocumentTimeline, KeyframeEffect, KeyframeRun, cancelTransitionOnDetach, documentTimeline, elementAnimations, startScriptRun } from "./animation.ts";
 export { KeyframeEffect };
 export type { ComputedEffectTiming, EffectTiming, KeyframeAnimationOptions } from "./animation.ts";
 import type { KeyframeAnimationOptions } from "./animation.ts";
 import type { Location, Window } from "./window.ts";
 
-export { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, markFullPaint, markPaintDirty };
+export { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, invalidatePaintOf, markFullPaint, markPaintDirty };
 
-import { Event, CustomEvent, MessageEvent, trusted, eventTypeArg, eventInitArg, dictBool, dictString } from "./events.ts";
+import { Event, CustomEvent, ErrorEvent, MessageEvent, trusted, eventTypeArg, eventInitArg, dictBool, dictString } from "./events.ts";
 import type { EventInit, PathItem, CustomEventInit } from "./events.ts";
-export { Event, CustomEvent, MessageEvent, trusted, eventTypeArg, eventInitArg, dictBool, dictString };
+export { Event, CustomEvent, ErrorEvent, MessageEvent, trusted, eventTypeArg, eventInitArg, dictBool, dictString };
 export type { EventInit, PathItem, CustomEventInit };
 // The style-sheet classes a script builds and reads, re-exported with the DOM that owns them.
 export { CSSRule, CSSCounterStyleRule, CSSMediaRule, CSSStyleSheet, MediaList } from "./sheets.ts";
@@ -75,13 +77,19 @@ export { CSSRule, CSSCounterStyleRule, CSSMediaRule, CSSStyleSheet, MediaList } 
 export { getComputedStyle } from "./cssom.ts";
 // Canvas types user code names, re-exported for the same reason.
 export type { CanvasGradient, CanvasRenderingContext2D, TextMetrics } from "./canvas.ts";
-export { WebGL2RenderingContext };
 export type { WebGLContextAttributes, WebGLBuffer, WebGLTexture, WebGLFramebuffer,
   WebGLRenderbuffer, WebGLProgram, WebGLShader, WebGLVertexArrayObject, WebGLUniformLocation,
   WebGLActiveInfo, WebGLShaderPrecisionFormat } from "./webgl.ts";
 
 /** A listener function, called with the event and the target as its `this`. */
 export type EventListener = (event: Event) => void;
+
+/** The web's legacy `onerror` handler: the browser calls it with the message, source, line,
+ *  column and thrown value rather than an event, and returning true cancels the report (HTML's
+ *  event handler processing for `onerror`). Its result is read, so it returns `any` where the
+ *  other handler properties' results are ignored. */
+export type OnErrorEventHandler = (this: any, event: Event | string, source?: string, lineno?: number,
+  colno?: number, error?: any) => any;
 
 /** How many nodes the runtime has made: it orders two nodes in different trees (see Node.serial). */
 let nodeSerial = 0;
@@ -103,7 +111,7 @@ export interface GetAnimationsOptions {
 }
 
 // The objects getAnimations() reports, re-exported so user code finds them with the DOM.
-export type { Animation } from "./animation.ts";
+export type { Animation, DocumentTimeline } from "./animation.ts";
 
 /**
  * Every event native dispatches, and the base of the specific kinds below. The constructor takes
@@ -577,8 +585,8 @@ export class DragEvent extends MouseEvent {
 /** The event a page gets when it asks whether the window may unload. */
 export class BeforeUnloadEvent extends Event {
   get [Symbol.toStringTag](): string { return "BeforeUnloadEvent"; }
-  constructor(type: string) {
-    super(type, {});
+  constructor(type: string, init: EventInit = {}) {
+    super(type, init);
   }
 }
 
@@ -1275,12 +1283,15 @@ function elementHasClasses(el: Element, arg: string, fold: boolean): boolean {
 export class DOMTokenList {
   get [Symbol.toStringTag](): string { return "DOMTokenList"; }
   private names: string[] = [];
+  /** The lookups of a long list, built on first use and dropped by every change. */
+  private nameSet: Set<string> | null = null;
   /** The element the list belongs to, so a change can tell whether it is in the document yet. */
   owner: Element | null = null;
 
   /** A class change moves the cascade of the page the element is in; a detached element has no
    *  styled box yet — insertion works its subtree's style out then — so it asks for nothing. */
   private changed(): void {
+    this.nameSet = null;
     if (this.owner === null) invalidateStyle();
     else if (this.owner.isConnected) invalidateStyleOf(this.owner);
     // An element created by script keeps the rules it matched when it was made. A class it gains
@@ -1369,6 +1380,24 @@ export class DOMTokenList {
   contains(token: string): boolean {
     this.valid(token, "contains");
     return this.names.indexOf(token) >= 0;
+  }
+  /**
+   * Whether the list carries a token, without the spec validation `contains()` runs. The style
+   * engine asks this of every class a selector names, and a selector's class never holds the
+   * characters the validation refuses. A long list (a utility-framework element) gets a Set after
+   * the first lookup, cleared whenever the list changes.
+   */
+  hasRaw(token: string): boolean {
+    const names = this.names;
+    if (names.length > 6) {
+      let set = this.nameSet;
+      if (set === null) {
+        set = new Set<string>(names);
+        this.nameSet = set;
+      }
+      return set.has(token);
+    }
+    return names.indexOf(token) >= 0;
   }
   /**
    * Turns a token on or off and reports the state it ends in. A `force` argument makes the call
@@ -1734,6 +1763,53 @@ function holdsPositioned(n: Node): boolean {
   for (const c of n.kids) if (holdsPositioned(c)) return true;
   return false;
 }
+/** Whether a subtree holds an element whose rules join or leave the page's cascade with it: a
+ *  <style> element or a stylesheet <link>. */
+function styleCarriersIn(node: Node, out: Element[]): void {
+  if (node instanceof Element && node.pseudoKind === P.PE_NONE) {
+    if (node.localName === "style") out.push(node);
+    else if (node.localName === "link" &&
+      (node.getAttribute("rel") ?? "").toLowerCase().split(/\s+/).includes("stylesheet")) out.push(node);
+  }
+  for (const c of node.kids) if (c.pseudoKind === P.PE_NONE) styleCarriersIn(c, out);
+  // A host carries its shadow root's sheets in and out with it.
+  const shadow = node.shadowTree();
+  if (shadow !== null) styleCarriersIn(shadow, out);
+}
+
+/** Whether a sheet element's own flag keeps it out of the cascade: a <style>'s sheet flag, or a
+ *  <link>'s disabled attribute (its rules are only in the build's tables). */
+function sheetElementDisabled(el: Element): boolean {
+  if (el instanceof HTMLStyleElement) {
+    if (el.sheet === null) refreshSheet(el);
+    return el.sheet !== null && el.sheet.disabledFlag;
+  }
+  return el.getAttribute("disabled") !== null;
+}
+
+/** The style elements and stylesheet links a subtree holds. */
+function styleCarriers(nodes: readonly Node[]): Element[] {
+  const out: Element[] = [];
+  for (const n of nodes) styleCarriersIn(n, out);
+  return out;
+}
+
+/**
+ * A subtree joined (`connected`) or left the document: every sheet element it holds takes its
+ * rules with it. A compiled sheet's rows stand down while its element is out and come back with
+ * it, keeping the sheet's own disabled flag (a <link>'s disabled attribute); a runtime sheet joins
+ * or leaves the next pass's sheet list, which only a pass from the root rebuilds. Answers whether
+ * any sheet element was found — a page pass has then already been asked for.
+ */
+function noteSheetsConnected(nodes: readonly Node[], connected: boolean): boolean {
+  const sheets = styleCarriers(nodes);
+  if (sheets.length === 0) return false;
+  for (const el of sheets) {
+    if (el.sheetIndex >= 0) setCompiledSheetOffByIndex(el.sheetIndex, !connected || sheetElementDisabled(el));
+  }
+  invalidateStyle();
+  return true;
+}
 function noteAttribute(target: Element, name: string, oldValue: string | null): void {
   // An attribute can move a used value an element kind depends on (an input's type, a picture's
   // source), so what display() remembered for this element is dropped.
@@ -2092,6 +2168,30 @@ export function requireNode(value: any, method: string): Node {
   throw new TypeError("Failed to execute '" + method + "': parameter is not of type 'Node'.");
 }
 
+/** The filter a walker takes: any object, a function included, or null. WebIDL's conversion of a
+ *  callback interface refuses a primitive, and does not look at acceptNode: the operation is read
+ *  when a node is tested, so a getter runs once per test and an object without one is refused at
+ *  that test, not when the walker is made (DOM Standard, TreeWalker / NodeIterator). */
+function requireNodeFilter(filter: any, method: string): any {
+  if (filter === null || typeof filter === "function" || typeof filter === "object") return filter;
+  throw new TypeError("Failed to execute '" + method + "': The provided value is not of type 'NodeFilter'.");
+}
+
+/**
+ * Asks a filter about a node the way WebIDL invokes a callback interface: a function filter is
+ * the callback itself; any other object's acceptNode is read now (a getter runs on every test)
+ * and called with the filter as its `this`. A value that is not callable throws the TypeError a
+ * browser throws at the same point, and nothing before the first test does.
+ */
+function filterAnswer(filter: any, node: Node): number {
+  if (typeof filter === "function") return filter(node);
+  const accept = (filter as any).acceptNode;
+  if (typeof accept !== "function") {
+    throw new TypeError("Failed to execute 'acceptNode' on 'NodeFilter': The provided callback is not callable.");
+  }
+  return accept.call(filter, node);
+}
+
 /** The element child of a document, when it has one. */
 function documentElementChild(doc: Node): Element | null {
   for (const k of doc.kids) if (k.isElementNode && k.pseudoKind === P.PE_NONE) return k as Element;
@@ -2196,6 +2296,9 @@ function appendChecked(parent: Node, node: Node): void {
   // What a detached tree holds has no box to style yet: the insertion that puts it in the
   // document styles the subtree then.
   if (!parent.isConnected) return;
+  // A sheet element joining the page changes the cascade for everything its rules reach, and the
+  // pass rebuilds the sheet list from the root; ask for that pass instead of this subtree's.
+  if (noteSheetsConnected([node], true)) return;
   if (styleInsertedText(parent, node) || styleAppendedBox(parent, node)) return;
   noteStructureChange(parent);
   noteDetailsInserted(node);
@@ -2503,6 +2606,13 @@ export class Node extends EventTarget {
    */
   identClasses: string[] | null = null;
   identOther = false;
+  /** The inline block was written: its `style` attribute changed, which only a rule testing
+   *  `[style]` can see, so it is kept apart from the other attribute changes above. */
+  identStyle = false;
+  /** A write on a box that isn't in the document: nothing in the page moves for it, but its own
+   *  style has to be computed when a script reads it (see invalidateStyleOf and
+   *  flushComputedStyle in cssom.ts). Cleared by every style pass that computes the node. */
+  styleStale = false;
   identStructure = false;
   /** The element's state bits at its last style pass, so a restyle can tell what state moved. */
   styleState = 0;
@@ -2512,6 +2622,26 @@ export class Node extends EventTarget {
    * alone; the style pass clears the list and fills it again.
    */
   impProps: number[] = [];
+
+  // Retained display lists (retained.ts): the frame this box's own painting was last marked
+  // changed, and the frame its subtree was (a value its descendants inherit or read); a box whose
+  // range was recorded at a frame both stamps are older than can replay it.
+  dirtyAt = 0;
+  subtreeDirtyAt = 0;
+  /** The paint that recorded the command range below, and where in that list it starts. */
+  paintEpoch = 0;
+  paintFirst = 0;
+  paintCount = 0;
+  /** The box as that paint saw it: a box that has moved, resized, faded or scrolled since records
+   *  again instead of replaying what the old place held. */
+  paintX = 0;
+  paintY = 0;
+  paintW = 0;
+  paintH = 0;
+  paintOpacity = 0;
+  paintBg = 0;
+  paintScrollX = 0;
+  paintScrollY = 0;
 
   // Layout output, border box relative to the parent's border box.
   x = 0;
@@ -2568,6 +2698,8 @@ export class Node extends EventTarget {
   gridCbY = 0;
   gridCbW = 0;
   gridCbH = 0;
+  /** The inline size of the grid area this item was placed in, or -1 while it is not a grid item. */
+  gridAreaW = -1;
   /** Out of flow and inline-level before it was blockified: its static position is inline. */
   wasInline = false;
   /** Which of `lines` a forced break ended (1) rather than the wrap (0), for text-align-last. */
@@ -3035,6 +3167,8 @@ export class Node extends EventTarget {
     }
     // A <style>'s text is its sheet's source.
     refreshSheet(this);
+    // A sheet element among the cleared children takes its rules with it.
+    if (this.isConnected && removed.length > 0) noteSheetsConnected(removed, false);
     if (!this.isConnected) return;
     let textOnly = true;
     for (const c of removed) if (!c.isTextNode) { textOnly = false; break; }
@@ -3274,6 +3408,9 @@ export class Node extends EventTarget {
     noteChildList(this, [node], [], node.previousSibling, before);
     refreshAdded(node);
     if (!this.isConnected) return node;
+    // A sheet element joining the page changes the cascade for everything its rules reach; a pass
+    // from the root rebuilds the sheet list.
+    if (noteSheetsConnected([node], true)) return node;
     if (styleInsertedText(this, node)) return node;
     noteStructureChange(this);
     invalidateStyleOf(this);
@@ -3316,10 +3453,20 @@ export class Node extends EventTarget {
     if (!atomicMove && wasConnected && topLayer.length > 0) dropTopLayerIn(child);
     if (wasConnected && CUSTOM_DEFS > 0) disconnectedSubtree(child);
     if (wasConnected && svgDetach.fn !== null) svgDetach.fn(child);
+    if (wasConnected && autoLayerDetach.fn !== null) autoLayerDetach.fn(child);
+    // The painter's record of where each box painted goes with the boxes that leave the page.
+    if (wasConnected && ownDetach.fn !== null) ownDetach.fn(child);
     // A transition doesn't survive the element leaving the document: it is canceled there.
     if (wasConnected) cancelTransitionOnDetach(child);
     noteStructureChange(this);
-    invalidateStyleOf(this);
+    // A sheet that leaves the document takes its rules with it: a compiled sheet's rows stand
+    // down, and a runtime sheet leaves the pass's sheet list, which only a pass from the root
+    // rebuilds — a restyle of this subtree would keep the rules the sheet had.
+    if (!atomicMove && wasConnected && noteSheetsConnected([child], false)) {
+      // The sheet pass has already restyled the page.
+    } else {
+      invalidateStyleOf(this);
+    }
     return child;
   }
   replaceChild(next?: any, old?: any): Node {
@@ -3412,6 +3559,8 @@ export class Node extends EventTarget {
     if (wasConnected && topLayer.length > 0) for (const c of removed) dropTopLayerIn(c);
     if (wasConnected && CUSTOM_DEFS > 0) for (const c of removed) disconnectedSubtree(c);
     if (wasConnected && svgDetach.fn !== null) for (const c of removed) svgDetach.fn(c);
+    if (wasConnected && autoLayerDetach.fn !== null) for (const c of removed) autoLayerDetach.fn(c);
+    if (wasConnected && ownDetach.fn !== null) for (const c of removed) ownDetach.fn(c);
     // One childList record carries both sides: replace all is a single mutation, as a browser
     // reports it (removedChildren and addedChildren together), so inserting the new nodes one by
     // one through appendChild would report one record per node instead.
@@ -3442,6 +3591,10 @@ export class Node extends EventTarget {
     if (added.length > 0 || removed.length > 0) noteChildList(this, added, removed);
     refreshSheet(this);
     if (added.length > 0 || removed.length > 0) noteStructureChange(this);
+    // A sheet element among the children that left or arrived takes its rules with it, whatever
+    // path removed it: replaceChildren also answers innerHTML and setHTMLUnsafe.
+    if (wasConnected && removed.length > 0) noteSheetsConnected(removed, false);
+    if (this.isConnected && added.length > 0) noteSheetsConnected(added, true);
     if (this.isConnected) invalidateStyleOf(this);
   }
   replaceWith(...nodes: (Node | string | number | null | undefined)[]): void {
@@ -4611,6 +4764,13 @@ function fireFullscreenChange(): void {
   dispatch(ev, document);
 }
 
+/** Fires fullscreenerror at an element whose request the window refused, as a browser does: the
+ *  event bubbles to the document, cannot be cancelled, and crosses shadow boundaries. */
+function fireFullscreenError(el: Element): void {
+  const ev = trusted(new Event("fullscreenerror", { bubbles: true, cancelable: false, composed: true }));
+  dispatch(ev, el);
+}
+
 /** Leaves fullscreen, as Escape or the menu's role does; the window goes back to its frame. */
 export function exitFullscreenDocument(): Promise<void> {
   if (fullscreenEl === null) return Promise.resolve();
@@ -4732,6 +4892,14 @@ export class Element extends Node {
    */
   requestFullscreen(): Promise<void> {
     if (fullscreenEl === this) return Promise.resolve();
+    // A browser grants fullscreen only during a user gesture, and only to an element in the
+    // document: anything else is refused with a TypeError and a fullscreenerror at the element.
+    if (!hasTransientActivation() || !this.isConnected) {
+      fireFullscreenError(this);
+      return Promise.reject(new TypeError("Failed to execute 'requestFullscreen' on 'Element': Fullscreen request denied."));
+    }
+    // The gesture the call used is spent, as a browser's transient activation is.
+    consumeUserActivation();
     fullscreenEl = this;
     hostWindowFullscreen(1);
     fireFullscreenChange();
@@ -5763,10 +5931,22 @@ export class Element extends Node {
     noteScroll(this);
     const composited = updateScroll(this, this.scrollX, this.scrollY, this.clientWidth,
       this.clientHeight, this.scrollWidth, this.scrollHeight);
-    if (faded || !composited) {
+    if (!composited) {
       // A scroll repaints the scrollport and nothing else: the page around it keeps its pixels.
       const box = this.getBoundingClientRect();
-      markPaintRects([[box.left, box.top, box.width, box.height]]);
+      // A scroll repaints the scrollport and nothing else, and what it moves is painted in page
+      // space under the container's own scroll transform (see markPaintRectsScrolled).
+      markPaintRectsScrolled([[box.left, box.top, box.width, box.height]]);
+    } else if (faded && !setScrollBarVisible(this, true)) {
+      // The bar's fill is in the retained list: put its alpha back through the compositor, so the
+      // gesture keeps compositing. If that list can't answer (no bar painted, or a damaged list),
+      // paint the bar's strip — never the scrollport or the page.
+      const strips = scrollbarStripRects(this);
+      if (strips.length > 0) markPaintRectsScrolled(strips);
+      else {
+        const box = this.getBoundingClientRect();
+        markPaintRectsScrolled([[box.left, box.top, box.width, box.height]]);
+      }
     }
   }
 
@@ -6002,6 +6182,9 @@ export class Element extends Node {
 
   setPseudoRules(kind: number, rules: readonly number[]): void {
     if (kind === P.PE_PLACEHOLDER) {
+      // ::placeholder exists on a form field only: a tailwind-style `::placeholder { color }`
+      // rule matches every element's placeholder, but only an <input> or <textarea> has one.
+      if (this.localName !== "input" && this.localName !== "textarea") return;
       const p = this.placeholderPseudo;
       if (p === null) {
         if (rules.length === 0) return;
@@ -6029,6 +6212,10 @@ export class Element extends Node {
    * the style pass walks it with the rest of the children.
    */
   setCarrierRules(kind: number, rules: readonly number[]): void {
+    // A scroll marker's box belongs to its scroll container's ::scroll-marker-group, not beside
+    // the element its rule matches, so the style pass makes it (see syncScrollMarkers in
+    // style.ts) and it is never a carrier child.
+    if (kind === P.PE_SCROLL_MARKER || kind === P.PE_SCROLL_MARKER_GROUP) return;
     if (rules.length === 0) return;
     let box: Element | null =
       kind === P.PE_FIRST_LINE ? this.firstLinePseudo
@@ -6079,6 +6266,9 @@ export class Element extends Node {
    */
   ensurePseudoBox(kind: number): Element | null {
     if (kind === P.PE_MARKER) return this.ensureMarker();
+    // A scroll marker's box lives in its scroll container's marker group, never beside the
+    // element its rule matches; the style sync makes it (see syncScrollMarkers in style.ts).
+    if (kind === P.PE_SCROLL_MARKER || kind === P.PE_SCROLL_MARKER_GROUP) return null;
     if (kind === P.PE_PLACEHOLDER) {
       if (this.placeholderPseudo === null && (this.localName === "input" || this.localName === "textarea")) this.addPseudoChild(kind, []);
       return this.placeholderPseudo;
@@ -6121,6 +6311,9 @@ export class Element extends Node {
     const old = this.hiddenFlag ? "" : null;
     this.hiddenFlag = value;
     noteAttribute(this, "hidden", old);
+    // The used display is part of the style this element was given, so a pass has to read it
+    // again: without one the box keeps the display it had, and so does getComputedStyle.
+    invalidateStyleOf(this);
     invalidateLayout();
   }
 
@@ -7132,7 +7325,9 @@ export class File extends Blob {
   readonly lastModified: number;
 
   constructor(parts: any[], name: string, options?: { type?: string; lastModified?: number }) {
-    super(parts, { type: options === undefined ? undefined : options.type });
+    // Passing undefined for an optional property is not the same as leaving it out under
+    // exactOptionalPropertyTypes, so the options object is made only when there is a type.
+    super(parts, options?.type === undefined ? undefined : { type: options.type });
     this.name = String(name);
     this.lastModified = options === undefined || options.lastModified === undefined
       ? Date.now() : Number(options.lastModified);
@@ -8270,44 +8465,49 @@ interface ClickActivation {
   changed: boolean;
 }
 
-/** The state a click activates on a checkbox or radio, applied before the click event runs. */
-function preClickActivate(target: Node): ClickActivation | null {
+/** The checkbox or radio a click at `target` activates, or null when it activates none. */
+function activationBox(target: Node): HTMLInputElement | null {
   let n: Node | null = target;
   while (n !== null) {
     if (n instanceof HTMLInputElement) {
       const kind = controlKind(n.type);
-      if (kind === CONTROL_CHECKBOX || kind === CONTROL_RADIO) {
-        const act: ClickActivation = { el: n, checked: n.checked, indeterminate: n.indeterminate, groupPrev: null, changed: false };
-        if (kind === CONTROL_RADIO) {
-          if (!n.checked) {
-            // A radio's click takes the group's checkedness: the one that had it is unchecked
-            // now, so only this radio is left checked.
-            const group: HTMLInputElement[] = [];
-            radioGroup(n, group);
-            for (const o of group) {
-              if (o === n || !o.checked) continue;
-              act.groupPrev = o;
-              o.checked = false;
-            }
-            n.checked = true;
-            act.changed = true;
-          }
-        } else {
-          // A half-checked box goes the rest of the way to checked, and clearing the half state
-          // is a change of its own.
-          const next = n.indeterminate ? true : !n.checked;
-          act.changed = next !== n.checked || n.indeterminate;
-          n.indeterminate = false;
-          n.checked = next;
-        }
-        return act;
-      }
-      return null;
+      return kind === CONTROL_CHECKBOX || kind === CONTROL_RADIO ? n : null;
     }
     if (n instanceof HTMLButtonElement) return null;
     n = n.parentNode;
   }
   return null;
+}
+
+/** The state a click activates on a checkbox or radio, applied before the click event runs. */
+function preClickActivate(target: Node): ClickActivation | null {
+  const box = activationBox(target);
+  if (box === null) return null;
+  const act: ClickActivation = { el: box, checked: box.checked, indeterminate: box.indeterminate, groupPrev: null, changed: false };
+  const kind = controlKind(box.type);
+  if (kind === CONTROL_RADIO) {
+    if (!box.checked) {
+      // A radio's click takes the group's checkedness: the one that had it is unchecked now, so
+      // only this radio is left checked.
+      const group: HTMLInputElement[] = [];
+      radioGroup(box, group);
+      for (const o of group) {
+        if (o === box || !o.checked) continue;
+        act.groupPrev = o;
+        o.checked = false;
+      }
+      box.checked = true;
+      act.changed = true;
+    }
+  } else {
+    // A half-checked box goes the rest of the way to checked, and clearing the half state is a
+    // change of its own.
+    const next = box.indeterminate ? true : !box.checked;
+    act.changed = next !== box.checked || box.indeterminate;
+    box.indeterminate = false;
+    box.checked = next;
+  }
+  return act;
 }
 
 /** The input and change events a completed click activation sends. */
@@ -8328,7 +8528,9 @@ function cancelClickActivation(act: ClickActivation): void {
 
 /**
  * Dispatches a click at `target` and runs what it activates: a checkbox or radio is toggled
- * before the click event, the event is dispatched, and a canceled event puts the toggle back.
+ * before the click event (the pre-click activation steps), the event is dispatched, and a
+ * canceled event puts the toggle back. `element.click()` runs the same steps, as WPT's checkbox
+ * tests and Chrome do: a listener sees the new checkedness, and preventDefault() restores it.
  */
 export function dispatchClick(target: Node, makeEvent: () => MouseEvent, user: boolean): boolean {
   const act = preClickActivate(target);
@@ -8340,25 +8542,6 @@ export function dispatchClick(target: Node, makeEvent: () => MouseEvent, user: b
     runClickDefault(target, user);
   }
   return accepted;
-}
-
-function activateControl(el: HTMLInputElement): void {
-  if (controlDisabled(el)) return;
-  if (controlKind(el.type) === CONTROL_RADIO) {
-    // A radio that is already checked stays checked and sends no event.
-    if (el.checked) return;
-    const group: HTMLInputElement[] = [];
-    radioGroup(el, group);
-    for (const other of group) if (other !== el) other.checked = false;
-    el.checked = true;
-  } else {
-    // A half-checked box goes the rest of the way to checked, as a browser does.
-    const next = el.indeterminate ? true : !el.checked;
-    el.indeterminate = false;
-    el.checked = next;
-  }
-  dispatch(trusted(new Event("input", { bubbles: true })), el);
-  dispatch(trusted(new Event("change", { bubbles: true })), el);
 }
 
 /**
@@ -8401,7 +8584,7 @@ export function runClickDefault(target: Node, user: boolean = false): void {
   let link: Node | null = target;
   while (link !== null && !(link instanceof HTMLAnchorElement)) link = link.parentNode;
   if (link !== null && link.hasAttribute("href")) {
-    followLinkHook(link.getAttribute("href") ?? "", link.getAttribute("target"));
+    followLinkHook(link.getAttribute("href") ?? "", link.getAttribute("target"), link.getAttribute("rel"));
     return;
   }
   // A menuitem's command is its click's default action, as an invoker's: the command event goes
@@ -10142,7 +10325,9 @@ function noteSheetAttr(el: Element, name: string, value: string | null): void {
       setCompiledSheetMediaByIndex(el.sheetIndex, value === null ? "" : value);
     }
   } else if (name === "disabled" && el.localName === "link" && el instanceof HTMLLinkElement) {
-    setCompiledSheetOffByIndex(el.sheetIndex, value !== null);
+    // A link out of the document keeps its rules stood down whatever the attribute says; the
+    // insertion that brings it back reads the attribute again.
+    setCompiledSheetOffByIndex(el.sheetIndex, value !== null || !el.isConnected);
   }
 }
 
@@ -11522,6 +11707,30 @@ export function materializeText(node: Node): void {
   node.flat = null;
 }
 
+/**
+ * Gives an element whose content is one run of text the #text child a browser has, with the style
+ * that run lays out with: the text a selection point names has to draw like any other. A run
+ * materialize makes without this has no display at all (a text node's values start empty), so an
+ * inline box holding it collapses to nothing until some later pass happens to style it.
+ */
+export function materializeTextForRead(node: Node): void {
+  if (node.nodeType !== 1 || node.ownText === "" || hasRealChild(node)) return;
+  const el = node as Element;
+  materializeText(el);
+  const t = el.ownTextNode;
+  if (t === null) return;
+  // The point a read makes in this frame needs the characters now, whether or not a style pass
+  // follows; the run lays out with its own text from here.
+  t.layoutText = t.ownText;
+  if (!el.isConnected) return;
+  if (!isTablePart(el) && !textDataMovesStyle(el)) {
+    computeStyles(t, el);
+    invalidateLayout(el);
+    return;
+  }
+  invalidateStyle();
+}
+
 /** A text node. Its data is the text layout formats, so a change repaints the page. */
 /**
  * The boxes a node's children stand for. A shadow host's content is the shadow tree, and each
@@ -12191,22 +12400,26 @@ export class TreeWalker {
   get [Symbol.toStringTag](): string { return "TreeWalker"; }
   readonly root: Node;
   readonly whatToShow: number;
-  readonly filter: NodeFilterLike | NodeFilterObject | null;
+  // The filter is kept as the page gave it (`any` on purpose): WebIDL reads acceptNode when a
+  // node is tested, so a typed field here would have the build check or copy it at construction.
+  readonly filter: any;
   private current: Node;
   /** Where the walk is; assigning a non-Node throws, as the DOM's currentNode does. */
   get currentNode(): Node {
     return this.current;
   }
-  set currentNode(value: Node) {
+  // `any` on purpose: a page's JavaScript may pass anything, and the WebIDL conversion below —
+  // not the compiler's argument guard — decides the error, so a non-Node is a TypeError.
+  set currentNode(value: any) {
     this.current = requireNode(value, "TreeWalker.currentNode");
   }
 
-  constructor(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
-    filter: NodeFilterLike | NodeFilterObject | null = null) {
+  constructor(root: any, whatToShow: any = NodeFilter.SHOW_ALL,
+    filter: any = null) {
     this.root = requireNode(root, "TreeWalker");
     // A null whatToShow is WebIDL's 0, not the default: it asks for no node type at all.
     this.whatToShow = whatToShow === null ? 0 : whatToShow;
-    this.filter = filter === undefined ? null : filter;
+    this.filter = filter === undefined ? null : requireNodeFilter(filter, "createTreeWalker");
     this.current = this.root;
   }
 
@@ -12217,8 +12430,7 @@ export class TreeWalker {
     if ((this.whatToShow & bit) === 0) return NodeFilter.FILTER_SKIP;
     const filter = this.filter;
     if (filter === null) return NodeFilter.FILTER_ACCEPT;
-    if (typeof filter === "function") return filter(node);
-    return filter.acceptNode(node);
+    return filterAnswer(filter, node);
   }
 
   /**
@@ -12414,7 +12626,8 @@ export class NodeIterator {
   get [Symbol.toStringTag](): string { return "NodeIterator"; }
   readonly root: Node;
   readonly whatToShow: number;
-  readonly filter: NodeFilterLike | NodeFilterObject | null;
+  // Kept as the page gave it, as the walker's is above.
+  readonly filter: any;
   private refNode: Node;
   private refBefore: boolean;
   /** The candidate reference while a traversal runs; a filter that removes nodes adjusts it. */
@@ -12428,12 +12641,12 @@ export class NodeIterator {
     return this.refBefore;
   }
 
-  constructor(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
-    filter: NodeFilterLike | NodeFilterObject | null = null) {
+  constructor(root: any, whatToShow: any = NodeFilter.SHOW_ALL,
+    filter: any = null) {
     this.root = requireNode(root, "NodeIterator");
     // A null whatToShow is WebIDL's 0: it asks for no node type at all.
     this.whatToShow = whatToShow === null ? 0 : whatToShow;
-    this.filter = filter === undefined ? null : filter;
+    this.filter = filter === undefined ? null : requireNodeFilter(filter, "createNodeIterator");
     this.refNode = this.root;
     this.refBefore = true;
     liveIterators.push(this);
@@ -12450,8 +12663,7 @@ export class NodeIterator {
     if ((this.whatToShow & bit) === 0) return NodeFilter.FILTER_SKIP;
     const filter = this.filter;
     if (filter === null) return NodeFilter.FILTER_ACCEPT;
-    if (typeof filter === "function") return filter(node);
-    return filter.acceptNode(node);
+    return filterAnswer(filter, node);
   }
 
   /** The node after `node` in tree order, staying inside the root's subtree. */
@@ -12690,6 +12902,7 @@ export function dispatch(event: Event, target: Node): boolean {
   event.windowCaptureRan = false;
   event.windowBubbleRan = false;
   event.pathItems = [];
+  event.pathWindow = null;
   event.target = null;
   const related = event.relatedSource;
   const relatedAtTarget = related === null ? null : retarget(related, target);
@@ -12757,6 +12970,7 @@ export function dispatch(event: Event, target: Node): boolean {
   const reachesWindow = host !== null && (root === document ||
     (event.composed && root instanceof ShadowRoot && root.host.isConnected));
   if (reachesWindow) {
+    event.pathWindow = host!.windowObject();
     event.windowCaptureRan = true;
     // The window sits above the document in the path, so its listeners see the target and the
     // related target the outermost path item shows, as a browser's do.
@@ -12981,7 +13195,8 @@ export function setFocus(el: Element | null, visible?: boolean): void {
         el.state = ring ? el.state | P.S_FOCUS_VISIBLE : el.state & ~P.S_FOCUS_VISIBLE;
         if (el.state !== was) restyleForState(el, P.S_FOCUS_VISIBLE);
       }
-      invalidatePaint();
+      // Only the ring's own box changed, so the repaint stays inside the focused element.
+      markPaintDirty(el);
     }
     return;
   }
@@ -13006,7 +13221,8 @@ export function setFocus(el: Element | null, visible?: boolean): void {
   // A blur handler may have focused something else; a browser keeps that focus, and the call
   // that lost it in passing does not take it back.
   if (prev !== null && focusState.el !== null) {
-    invalidatePaint();
+    markPaintDirty(prev);
+    if (focusState.el !== prev) markPaintDirty(focusState.el);
     return;
   }
   // A focusout handler may have taken the element out of the page: a browser leaves the document
@@ -13014,7 +13230,7 @@ export function setFocus(el: Element | null, visible?: boolean): void {
   if (el !== null && !el.isConnected) {
     focusState.el = null;
     if (focusChangedHook !== null) focusChangedHook();
-    invalidatePaint();
+    if (prev !== null) markPaintDirty(prev);
     return;
   }
   if (el !== null) {
@@ -13036,7 +13252,9 @@ export function setFocus(el: Element | null, visible?: boolean): void {
     dispatch(trusted(new FocusEvent("focusin", { bubbles: true, composed: true, relatedTarget: prev })), el);
   }
   if (focusChangedHook !== null) focusChangedHook();
-  invalidatePaint();
+  // A focus move repaints the two rings, not the page: each element's own box carries its ring.
+  if (prev !== null) markPaintDirty(prev);
+  if (el !== null) markPaintDirty(el);
 }
 
 // ---------------------------------------------------------------------------
@@ -13080,6 +13298,34 @@ export function clearTopLayer(): void {
 /** Whether the element paints from the top layer rather than where it sits in the tree. */
 export function isInTopLayer(el: Node): boolean {
   return el instanceof Element && el.pseudoKind === P.PE_NONE && topLayer.indexOf(el) >= 0;
+}
+
+/**
+ * A close request: Escape asks the topmost thing that closes on it, one per press. A modal
+ * dialog takes it as a cancelable cancel event first and, unless a listener cancels, closes with
+ * the close steps and an empty return value, as a close a person asks for does. An open auto
+ * popover takes it as its light dismiss. A manual popover and the rest of the top layer take no
+ * part, so the request reaches the newest popover or modal dialog under them. Returns whether
+ * one took the request.
+ */
+export function requestClose(): boolean {
+  for (let i = topLayer.length - 1; i >= 0; i--) {
+    const el = topLayer[i];
+    // A dialog element can carry the popover attribute too: what the top layer holds is then its
+    // popover, whose close request is the light dismiss, not the dialog's close steps.
+    if ((el.state & P.S_POPOVER_OPEN) !== 0 && el.popover === "auto") {
+      hidePopoverNow(el);
+      return true;
+    }
+    if (el instanceof HTMLDialogElement) {
+      if (!el.open || MODAL_DIALOGS.get(el) !== true) continue;
+      // A listener that cancels the cancel event keeps the dialog open, and the request is spent.
+      if (!dispatch(trusted(new Event("cancel", { cancelable: true })), el)) return true;
+      el.close("");
+      return true;
+    }
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -13152,17 +13398,6 @@ export function lightDismissPopovers(target: Node | null): void {
     if (insideNode(el, target) || isInvokerFor(el, target)) continue;
     hidePopoverNow(el);
   }
-}
-
-/** Escape closes the newest open auto popover, one per press. Returns whether one closed. */
-export function dismissPopover(): boolean {
-  for (let i = openPopovers.length - 1; i >= 0; i--) {
-    if (openPopovers[i].popover === "auto") {
-      hidePopoverNow(openPopovers[i]);
-      return true;
-    }
-  }
-  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -13878,7 +14113,9 @@ export class HTMLInputElement extends HTMLElement {
   }
   set placeholder(v: string) {
     this.setAttribute("placeholder", v);
-    invalidatePaint();
+    // The field draws its own placeholder (or not): its box repaints, not the page — and a field
+    // that isn't in the document paints nothing at all.
+    if (this.isConnected) markPaintDirty(this);
   }
   get type(): string {
     // type is an ASCII case-insensitive enumerated attribute: type="PASSWORD" is the password
@@ -13888,7 +14125,9 @@ export class HTMLInputElement extends HTMLElement {
   }
   set type(v: string) {
     this.setAttribute("type", v);
-    invalidatePaint();
+    // The field's own box changes what it draws (a checkbox, bullets, date segments), so its box
+    // repaints rather than the page, and a field not in the document paints nothing.
+    if (this.isConnected) markPaintDirty(this);
   }
   get name(): string {
     const v = this.getAttribute("name");
@@ -14297,7 +14536,9 @@ export class HTMLCanvasElement extends HTMLElement {
     if (this.context2d !== null) this.context2d.resize(this.pixelWidth, this.pixelHeight);
     if (this.contextGL !== null) this.contextGL.resize(this.pixelWidth, this.pixelHeight);
     this.lOwnChanged = true;
-    invalidateLayout(this);
+    // A canvas outside the document has no box in the page to lay out: its size is its bitmap's,
+    // and a page that samples one isn't repainting anything of its own for it.
+    if (this.isConnected) invalidateLayout(this);
   }
 
   setAttribute(name: string, value: string | number | boolean): void {
@@ -14319,8 +14560,10 @@ export class HTMLCanvasElement extends HTMLElement {
   getContext(kind: string, attributes?: WebGLContextAttributes | null): CanvasRenderingContext2D | WebGL2RenderingContext | null {
     if (kind === "2d") {
       if (this.contextGL !== null || this.contextGLFailed) return null;
+      const canvas = canvasFeatures();
+      if (canvas === null) return null;
       if (this.context2d === null) {
-        this.context2d = createContext(this.pixelWidth, this.pixelHeight);
+        this.context2d = canvas.createContext(this.pixelWidth, this.pixelHeight);
         // A draw on it damages the canvas box, not the page (style.ts's damage machinery).
         this.context2d.canvasEl = this;
       }
@@ -14329,9 +14572,11 @@ export class HTMLCanvasElement extends HTMLElement {
     if (kind === "webgl2") {
       // A second request for a different kind of context is null, as on the web.
       if (this.context2d !== null) return null;
+      const gl = webglFeatures();
+      if (gl === null) return null;
       if (this.contextGL === null && !this.contextGLFailed) {
-        this.contextGL = createWebGL2Context(this, this.pixelWidth, this.pixelHeight,
-                                             attributes === undefined ? null : attributes);
+        this.contextGL = gl.createWebGL2Context(this, this.pixelWidth, this.pixelHeight,
+                                                attributes === undefined ? null : attributes);
         if (this.contextGL === null) this.contextGLFailed = true;
       }
       return this.contextGL;
@@ -14876,6 +15121,11 @@ export class AbstractRange {
   /** The tree the range lives in: the document, a shadow root, or the control's root. */
   get rangeRoot(): Node {
     return document;
+  }
+  /** The text the range covers. The base answers none; a Range overrides this with its text,
+   *  and naming it here keeps the type callable for code that iterates ranges. */
+  toString(): string {
+    return "";
   }
 }
 
@@ -15641,8 +15891,6 @@ function fragmentRects(holder: Node, node: Node, from: number, to: number): DOMR
   // own text is its text in this model, so a text node is matched through its parent.
   const owner: Node = node.isTextNode && node.parentElement !== null ? node.parentElement : node;
   const origin = viewportOrigin(holder);
-  const size = node.sv[P.P_FONT_SIZE];
-  const weight = node.sv[P.P_FONT_WEIGHT];
   const out: DOMRect[] = [];
   let at = 0;
   let line = -1;
@@ -15665,11 +15913,13 @@ function fragmentRects(holder: Node, node: Node, from: number, to: number): DOMR
       line = holder.fragLine[i];
       top = holder.fragTop[i] + fontBoxLeading(node);
     }
-    // The part of this fragment the range holds, measured from its start.
+    // The part of this fragment the range holds, measured from its start in the face the piece
+    // was laid out in: its style carries the family, weight and spacing the layout used.
     const a = Math.max(from, start) - start;
     const b = Math.min(to, at) - start;
-    const x0 = holder.fragX[i] + (a > 0 ? measure(text.slice(0, a), size, weight) : 0);
-    const x1 = holder.fragX[i] + (b < text.length ? measure(text.slice(0, b), size, weight) : holder.fragW[i]);
+    const style = holder.fragStyle[i];
+    const x0 = holder.fragX[i] + (a > 0 ? textWidth(style, text.slice(0, a)) : 0);
+    const x1 = holder.fragX[i] + (b < text.length ? textWidth(style, text.slice(0, b)) : holder.fragW[i]);
     if (x0 < left) left = x0;
     if (x1 > right) right = x1;
   }
@@ -15689,8 +15939,6 @@ function ownTextRects(parent: Node, node: Node, from: number, to: number): DOMRe
   if (holder === null) return [];
   const origin = viewportOrigin(holder);
   const lh = lineHeightPx(holder);
-  const size = holder.sv[P.P_FONT_SIZE];
-  const weight = holder.sv[P.P_FONT_WEIGHT];
   const text = node.ownText;
   const vturn = holder.vtext !== 0;
   const m = usedWritingMode(holder);
@@ -15718,8 +15966,10 @@ function ownTextRects(parent: Node, node: Node, from: number, to: number): DOMRe
     let tx = ind;
     if (align === P.T_CENTER) tx = ind + (availW - holder.lineWidths[i]) / 2;
     else if (align === P.T_RIGHT) tx = ind + availW - holder.lineWidths[i];
-    const x0 = tx + measure(line.slice(0, s), size, weight);
-    const x1 = tx + measure(line.slice(0, e), size, weight);
+    // The run is measured in the box's own face, the one its lines were laid out in; measuring it
+    // in some default face would move every offset inside the line while leaving its total right.
+    const x0 = tx + textWidth(node, line.slice(0, s));
+    const x1 = tx + textWidth(node, line.slice(0, e));
     if (vturn) {
       // The font box sits inside the line box by the upper leading, on the block-start side here,
       // and the block offset is measured from that side whichever way the frame's block axis runs.
@@ -16283,6 +16533,11 @@ export class Document extends Node {
     return elementAnimations(this.documentElement, true);
   }
 
+  /** The timeline every animation in the document runs on, as Chrome's document.timeline is. */
+  get timeline(): DocumentTimeline {
+    return documentTimeline;
+  }
+
   /** The element the page scrolls with: the root element, as in a standards-mode document. */
   get scrollingElement(): HTMLElement {
     return this.documentElement;
@@ -16516,6 +16771,12 @@ export class Document extends Node {
 
   // The tags whose own class the runtime builds (and whose own APIs they carry) name it in the
   // return type, as lib.dom's overloads do; every other tag is a plain HTMLElement.
+  // The order is lib.dom's: the generic overload first, so a call whose tag is an `any` (a
+  // JavaScript helper's parameter, say) answers the union of every tag's class instead of the
+  // first literal overload's class, then any string, then the literal tags (deprecated in
+  // lib.dom) that keep `createElement("a")` typed as HTMLAnchorElement.
+  createElement<K extends keyof HTMLElementTagNameMap>(tag: K): HTMLElementTagNameMap[K];
+  createElement(tag: string): HTMLElement;
   createElement(tag: "a"): HTMLAnchorElement;
   createElement(tag: "area"): HTMLAreaElement;
   createElement(tag: "base"): HTMLBaseElement;
@@ -16594,7 +16855,6 @@ export class Document extends Node {
   createElement(tag: "blockquote"): HTMLQuoteElement;
   createElement(tag: "source"): HTMLSourceElement;
   createElement(tag: "track"): HTMLTrackElement;
-  createElement(tag: string): HTMLElement;
   // The implementation names the element type its callers get from the overloads above. Typed
   // rather than untyped so a value crossing to a Node island carries the element's own class
   // (exact-class selection), rather than an untyped dynamic value keyed as HTMLElement.
@@ -16817,13 +17077,13 @@ export class Document extends Node {
   }
   /** A walker over `root`'s subtree, taking only the node types `whatToShow` names and what
    *  `filter` accepts. Every document makes walkers the same way, as a browser's does. */
-  createTreeWalker(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
-    filter: NodeFilterLike | NodeFilterObject | null = null): TreeWalker {
+  createTreeWalker(root: any, whatToShow: any = NodeFilter.SHOW_ALL,
+    filter: any = null): TreeWalker {
     return new TreeWalker(root, whatToShow, filter);
   }
   /** A cursor over `root`'s subtree in document order, taking the types and filter a walker does. */
-  createNodeIterator(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
-    filter: NodeFilterLike | NodeFilterObject | null = null): NodeIterator {
+  createNodeIterator(root: any, whatToShow: any = NodeFilter.SHOW_ALL,
+    filter: any = null): NodeIterator {
     return new NodeIterator(root, whatToShow, filter);
   }
   /** A query from the document searches the whole tree, root element included, and its :scope

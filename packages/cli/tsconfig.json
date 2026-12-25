@@ -1,7 +1,11 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "types": ["node"]
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "@native/features": ["./runtime/features-default.ts"]
+    }
   },
   "include": ["scripts/**/*.ts", "compiler/**/*.ts", "shared/**/*.ts", "runtime/**/*.ts", "tests/**/*.ts"]
 }

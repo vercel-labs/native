@@ -311,6 +311,13 @@ inner.addEventListener("click", (e) => {
 log("handler props " + String("onclick" in inner) + " " + String("onnothing" in inner));
 inner.onclick = function (this: Node) { log("onclick this=" + String(this === inner)); };
 
+// --- A tag the checker can't narrow (a JavaScript helper's parameter is untyped): the call
+// answers the union of every tag's class, as lib.dom types it, so a conditional between a text
+// node and such an element can hold any element class rather than asserting the first overload's.
+const tagFromJs: any = "table";
+const maybeNode = tagFromJs === "text" ? document.createTextNode("t") : document.createElement(tagFromJs);
+log("any tag " + (maybeNode as any).nodeName);
+
 // --- A promise, as a batched renderer commits, writes text that the next step reads
 const late = document.createTextNode("");
 paint.appendChild(late);
@@ -365,6 +372,7 @@ const EXPECTED_LOG = [
   "template clone 2 [<template><span>t</span>x</template>]",
   "mutations taken 1 data-k",
   "handler props true false",
+  "any tag TABLE",
   "mutations [attr data-k old=null,attr data-k old=1,kids +1 -0,text [kk] old=k,kids +0 -1,attr data-k old=2]",
   "mutations stopped 6",
   "rect 0 20 200 20 200 40 client 0 0",

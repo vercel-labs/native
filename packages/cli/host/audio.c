@@ -32,6 +32,7 @@
 #endif
 
 #include "audio.h"
+#include "audio-decode-plan.h"
 
 // ---------------------------------------------------------------------------
 // Sizes
@@ -1430,15 +1431,33 @@ static void render_device_frames(AudioContext *c, float *out, int frames) {
 }
 
 // A context without an output device still needs its clock: a silent thread renders at the
-// device rate so currentTime advances, events fire, and source commands are drained.
+// device rate so currentTime advances, events fire, and source commands are drained. The clock
+// follows the monotonic time the context has been running, not the number of times this thread
+// was scheduled: a loaded host may leave it asleep for longer than a quantum, and an audio clock
+// that fell behind there would report a playhead the page already passed.
 static void *null_audio_thread(void *arg) {
   AudioContext *c = (AudioContext *)arg;
   const int chunk = 512;
   float buffer[512 * 2];
   double rate = c->device_rate > 0 ? c->device_rate : c->rate;
   double seconds = (double)chunk / rate;
+  // At most this much time is caught up in one pass, so a long suspension does not render a
+  // burst of silence when it resumes.
+  const double owedCap = 8.0 * chunk;
+  struct timespec last;
+  clock_gettime(CLOCK_MONOTONIC, &last);
+  double owed = 0;
   while (!atomic_load_explicit(&c->thread_stop, memory_order_acquire)) {
-    render_device_frames(c, buffer, chunk);
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    double elapsed = (double)(now.tv_sec - last.tv_sec) + (double)(now.tv_nsec - last.tv_nsec) / 1e9;
+    last = now;
+    if (atomic_load_explicit(&c->running, memory_order_acquire)) owed += elapsed * rate;
+    if (owed > owedCap) owed = owedCap;
+    while (owed >= chunk) {
+      render_device_frames(c, buffer, chunk);
+      owed -= chunk;
+    }
     sleep_seconds(seconds);
   }
   return NULL;
@@ -1674,6 +1693,13 @@ static AudioContext *context_new(int offline, double rate) {
 }
 
 int32_t host_audio_context_create(double rate, int32_t offline) {
+  // A real-time context may name no rate, leaving the device to pick one; every other context and
+  // rate has to be one the engine actually runs at.
+  if (rate == 0.0) {
+    if (offline) return -1;
+  } else if (!audio_rate_valid(rate)) {
+    return -1;
+  }
   AudioContext *c = context_new(offline, rate);
   if (c == NULL) return -1;
   if (!offline) {
@@ -2053,27 +2079,55 @@ void host_audio_biquad_type(int32_t id, int32_t node, int32_t type) {
   cmd_push(c, &cmd);
 }
 
-int32_t audio_buffer_new(AudioContext *c, int channels, int frames, double rate) {
-  if (c == NULL || channels < 1 || channels > 2 || frames < 0) return -1;
-  int id = -1;
+static int buffer_find_slot(const AudioContext *c) {
   for (int i = 1; i < AUDIO_MAX_BUFFERS; i++) {
-    if (c->buffers[i] == NULL) { id = i; break; }
+    if (c->buffers[i] == NULL) return i;
   }
+  return -1;
+}
+
+/** Stores a buffer at a free slot, taking ownership of the channel data it is given on success. */
+static int32_t buffer_store(AudioContext *c, int channels, int frames, double rate, float *left,
+                            float *right) {
+  int id = buffer_find_slot(c);
   if (id < 0) return -1;
   AudioBufferData *b = (AudioBufferData *)calloc(1, sizeof(AudioBufferData));
   if (b == NULL) return -1;
   b->channels = channels;
   b->frames = frames;
   b->rate = rate > 0 ? rate : c->rate;
+  b->data[0] = left;
+  b->data[1] = right;
+  c->buffers[id] = b;
+  return id;
+}
+
+int32_t audio_buffer_new(AudioContext *c, int channels, int frames, double rate) {
+  if (c == NULL || channels < 1 || channels > 2 || frames < 0) return -1;
+  if (buffer_find_slot(c) < 0) return -1;
+  float *data[2] = {NULL, NULL};
   for (int ch = 0; ch < channels; ch++) {
-    b->data[ch] = (float *)calloc((size_t)frames, sizeof(float));
-    if (b->data[ch] == NULL) {
-      audio_buffer_free(b);
+    data[ch] = (float *)calloc((size_t)frames, sizeof(float));
+    if (data[ch] == NULL) {
+      free(data[0]);
+      free(data[1]);
       return -1;
     }
   }
-  c->buffers[id] = b;
+  int32_t id = buffer_store(c, channels, frames, rate, data[0], data[1]);
+  if (id < 0) {
+    free(data[0]);
+    free(data[1]);
+  }
   return id;
+}
+
+int32_t audio_buffer_adopt(AudioContext *c, int channels, int frames, double rate, float *left,
+                           float *right) {
+  if (c == NULL || channels < 1 || channels > 2 || frames < 0 || left == NULL) return -1;
+  if (channels == 1 && right != NULL) return -1;
+  if (channels == 2 && (right == NULL || right == left)) return -1;
+  return buffer_store(c, channels, frames, rate, left, right);
 }
 
 AudioBufferData *audio_buffer_get(AudioContext *c, int32_t id) {

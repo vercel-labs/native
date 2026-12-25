@@ -11,6 +11,7 @@
 // store or an index walks those records one at a time in the direction asked for.
 
 import { existsSync, readdirSync, unlinkSync } from "node:fs";
+import { registerNetwork } from "./net-registry.ts";
 import { join } from "node:path";
 import { Blob, Event } from "./dom.ts";
 import { plainBytes } from "./bytes.ts";
@@ -1700,3 +1701,6 @@ export const indexedDB = {
   deleteDatabase(name: string): IDBOpenDBRequest { return factory().deleteDatabase(name); },
   databases(): Promise<{ name: string; version: number }[]> { return factory().databases(); },
 };
+
+registerNetwork("indexedDB", indexedDB);
+registerNetwork("IDBKeyRange", IDBKeyRange);

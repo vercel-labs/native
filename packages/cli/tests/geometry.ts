@@ -16,10 +16,17 @@ body { margin: 0; }
 #tall { height: 200px; }
 #hider { width: 60px; }
 #hidden { width: 40px; height: 10px; }
+#infl { display: block; height: 5px; }
+#incell { display: block; height: 5px; }
+#infix { display: block; height: 5px; }
+#fixwrap { position: fixed; top: 150px; left: 250px; width: 20px; height: 20px; }
 </style></head><body>
 <div id="box"><div id="inner"></div></div>
 <div id="scroller"><div id="tall"></div></div>
 <div id="hider"><div id="hidden"></div></div>
+<div id="flow"><span id="infl"></span></div>
+<table id="tbl"><tr><td id="cell"><span id="incell"></span></td></tr></table>
+<div id="fixwrap"><span id="infix"></span></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -32,6 +39,11 @@ const inner = document.getElementById("inner") as HTMLElement;
 const scroller = document.getElementById("scroller") as HTMLElement;
 const hider = document.getElementById("hider") as HTMLElement;
 const hiddenEl = document.getElementById("hidden") as HTMLElement;
+const flowEl = document.getElementById("flow") as HTMLElement;
+const inCell = document.getElementById("incell") as HTMLElement;
+const cell = document.getElementById("cell") as HTMLElement;
+const inFix = document.getElementById("infix") as HTMLElement;
+const fixWrap = document.getElementById("fixwrap") as HTMLElement;
 
 const seen: string[] = [];
 const observer = new ResizeObserver((entries) => {
@@ -78,6 +90,14 @@ requestAnimationFrame(() => {
     log("hidden " + hiddenEl.offsetWidth + "x" + hiddenEl.offsetHeight + " client " +
       hiddenEl.clientWidth + "x" + hiddenEl.clientHeight + " parent " +
       String(hiddenEl.offsetParent === null));
+
+    // CSSOM View: a static in-flow box under the body is measured from the body's frame (so its
+    // offset agrees with its rect), a table cell is the offset parent of what it holds, and the
+    // nearest positioned ancestor — here a fixed box — is one.
+    log("flow parent " + String(flowEl.offsetParent === (document.body as unknown as Element)) +
+      " rect " + String(Math.abs(flowEl.offsetTop - flowEl.getBoundingClientRect().top) < 1));
+    log("cell parent " + String(inCell.offsetParent === (cell as unknown as Element)));
+    log("fixed parent " + String(inFix.offsetParent === (fixWrap as unknown as Element)));
   });
 });
 `;
@@ -94,6 +114,9 @@ const EXPECTED_LOG = [
   "window after 0 0",
   "before hide 40x10",
   "hidden 0x0 client 0x0 parent true",
+  "flow parent true rect true",
+  "cell parent true",
+  "fixed parent true",
   "resize [inner 50x20 box 50x20; inner 80x20 box 80x20]",
 ];
 

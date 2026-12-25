@@ -16,22 +16,15 @@
 // Set-Cookie header is readable through the response's headers.
 
 import { plainBytes } from "./bytes.ts";
+import { registerNetwork } from "./net-registry.ts";
 import { hostFileRead, hostFileSize } from "./host.ts";
 import { Blob, File, FormData, dictBool, dictUnsignedLong, eventInitArg, eventTypeArg } from "./dom.ts";
 import { objectUrlBlob } from "./url.ts";
+import { fetchFor } from "./network-bridge.ts";
 
-/** The directory the page was built from: what a page-relative URL resolves against. */
-let appDir = "";
+import { fetchAppDir, fetchSiteDir, setFetchBase } from "./fetch-base.ts";
 
-/** A dev build's public directory: what a site-root URL ("/cover.png") resolves against. A
- *  bundled build leaves it empty, since the public files are in the bundle's own root. */
-let siteDir = "";
-
-/** Records the directory page-relative URLs resolve against, and a dev build's public one. */
-export function setFetchBase(dir: string, site: string = ""): void {
-  appDir = dir;
-  siteDir = site;
-}
+export { setFetchBase };
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -770,10 +763,12 @@ function fileFor(url: string): string {
     }
     return percentDecode(path);
   }
+  const appDir = fetchAppDir();
   if (appDir === "") return "";
   // A "/" URL names the site root: the public directory in a dev build, and the bundle in a
   // bundled one. A page-relative URL resolves against the page's own directory. ".." stops at
   // that root rather than climbing into the directory above.
+  const siteDir = fetchSiteDir();
   const base = clean.startsWith("/") && siteDir !== "" ? siteDir : appDir;
   const path = normalizePath(percentDecode(clean));
   return base.replace(/\/+$/, "") + path;
@@ -1131,9 +1126,11 @@ async function networkFetch(request: Request): Promise<Response> {
     signal: signal === null ? undefined : signal,
     body: body === null ? undefined : body,
   };
+  // The jar's fetch stands in for the host's when one is installed, carrying and storing cookies;
+  // otherwise the host's own is used. It also takes the credentials mode the jar reads.
   let native: any;
   try {
-    native = await globalThis.fetch(request.url.trim(), init);
+    native = await fetchFor(request.credentials)(request.url.trim(), init);
   } catch (e) {
     const name = e === null || e === undefined ? "" : (e as { name?: string }).name;
     if (name === "AbortError") throw abortError();
@@ -1154,3 +1151,9 @@ async function networkFetch(request: Request): Promise<Response> {
   }
   return Response._fromNative(native, request.redirect, verified);
 }
+
+registerNetwork("fetch", fetch);
+registerNetwork("Headers", Headers);
+registerNetwork("Request", Request);
+registerNetwork("ProgressEvent", ProgressEvent);
+registerNetwork("resolveAssetPath", resolveAssetPath);

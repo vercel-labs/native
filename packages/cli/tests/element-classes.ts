@@ -53,7 +53,8 @@ log("elements " + String(form.elements.length) + " " + String(form.length));
 // --- labels
 log("label control " + String(nameLabel.control === name) + " " + String(wrapLabel.control === agree) +
   " " + nameLabel.htmlFor);
-log("labels " + String(name.labels.length) + " " + String(name.labels[0] === nameLabel));
+const labels = name.labels!;
+log("labels " + String(labels.length) + " " + String(labels[0] === nameLabel));
 
 // --- values and defaults
 log("value " + name.value + " " + name.defaultValue + " " + name.textLength);

@@ -23,7 +23,9 @@ html, body { margin: 0; height: 100%; }
 </body></html>`;
 
 const SCRIPT = `
-const name = (n: EventTarget | null): string => {
+// target/currentTarget are the dispatch target's own union in this runtime: a node, the window,
+// or a plain event target.
+const name = (n: EventTarget | Node | Window | null): string => {
   if (n === null) return "-";
   if (n === document) return "document";
   const el = n as Element;

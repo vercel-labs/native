@@ -200,14 +200,28 @@ function areaRect(area: Element, box: Element, clientW: number, clientH: number)
   return { l, t, r: l + area.w + ml + mr, b: t + area.h + mt + mb };
 }
 
-/** Collects the snap areas under a box, in flat-tree order, with their alignments resolved. */
-function collectAreas(box: Element, node: Node, portW: number, portH: number, out: AreaData[]): void {
-  const clientW = box.clientWidth;
-  const clientH = box.clientHeight;
+/**
+ * Collects the snap areas under a box, in flat-tree order, with their alignments resolved. A box
+ * that aligns on neither axis is not a snap area, so it only contributes the areas below it; the
+ * container's client size is the same at every depth and is read once by `findSnap`.
+ */
+function collectAreas(
+  box: Element,
+  node: Node,
+  clientW: number,
+  clientH: number,
+  portW: number,
+  portH: number,
+  out: AreaData[],
+): void {
   for (const kid of boxKids(node)) {
     if (!kid.isElementNode) continue;
     const el = kid as Element;
     if (el.pseudoKind !== P.PE_NONE) continue;
+    if (el.sv[P.P_SCROLL_SNAP_ALIGN] === AXIS_NONE && el.sv[P.P_SCROLL_SNAP_ALIGN_INLINE] === AXIS_NONE) {
+      collectAreas(box, el, clientW, clientH, portW, portH, out);
+      continue;
+    }
     const rect = areaRect(el, box, clientW, clientH);
     const al = areaAlign(box, el, rect, portW, portH);
     out.push({
@@ -218,7 +232,7 @@ function collectAreas(box: Element, node: Node, portW: number, portH: number, ou
       x: capturedBy(el, box, true),
       y: capturedBy(el, box, false),
     });
-    collectAreas(box, el, portW, portH, out);
+    collectAreas(box, el, clientW, clientH, portW, portH, out);
   }
 }
 
@@ -380,7 +394,7 @@ function findSnap(box: Element, x: number, y: number, snapX: boolean, snapY: boo
   const thresholdX = kind[1] === 2 ? (portX[1] - portX[0]) * PROXIMITY_RATIO : Number.POSITIVE_INFINITY;
   const thresholdY = kind[1] === 2 ? (portY[1] - portY[0]) * PROXIMITY_RATIO : Number.POSITIVE_INFINITY;
   const list: AreaData[] = [];
-  collectAreas(box, box, portX[1] - portX[0], portY[1] - portY[0], list);
+  collectAreas(box, box, box.clientWidth, box.clientHeight, portX[1] - portX[0], portY[1] - portY[0], list);
   const candX = canX ? candidates(list, true, pair, portX, portY, max) : [];
   const candY = canY ? candidates(list, false, pair, portX, portY, max) : [];
   const storedX = box.snapAreaX;
