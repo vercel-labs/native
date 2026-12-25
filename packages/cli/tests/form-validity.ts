@@ -31,6 +31,13 @@ const PAGE = `<!doctype html>
 <textarea id="tlong" maxlength="2"></textarea>
 <input id="full" maxlength="2">
 <textarea id="tfull" maxlength="2"></textarea>
+<input id="ime" minlength="5">
+<textarea id="imearea" minlength="4"></textarea>
+<input id="imecancel" minlength="5" value="xy">
+<form id="fime">
+  <input id="imef" name="imef" minlength="5">
+  <button id="imego">Go</button>
+</form>
 <input id="badnum" type="number">
 <form id="f">
   <input id="fpat" name="fpat" pattern="[a-z]+" value="ABC">
@@ -391,6 +398,10 @@ let nvSubmits = 0;
 nv.addEventListener("submit", (e) => { nvSubmits++; e.preventDefault(); });
 nv.requestSubmit();
 eq("novalidate submits", nvSubmits, 1);
+// A composition an input method commits is the user's edit, so it blocks a submission too.
+const fime = document.getElementById("fime") as HTMLFormElement;
+let imeSubmits = 0;
+fime.addEventListener("submit", (e) => { imeSubmits++; e.preventDefault(); });
 
 // --- after the steps: what a user's typing did
 (document.getElementById("report") as HTMLElement).addEventListener("click", () => {
@@ -430,12 +441,31 @@ eq("novalidate submits", nvSubmits, 1);
   eq("script write clears tooShort", flags(short), "valid");
   tshort.value = "x";
   eq("script write clears textarea tooShort", flags(tshort), "valid");
+  // Text an input method commits is the user's own edit, though it arrives through the value
+  // setter, so minlength constrains it and the form it sits in refuses to submit.
+  const ime = byId("ime");
+  eq("ime commit value", ime.value, "ab");
+  eq("ime commit flags", flags(ime), "tooShort");
+  eq("ime commit :invalid", ime.matches(":invalid"), true);
+  eq("ime commit message", ime.validationMessage,
+    "Please lengthen this text to 5 characters or more (you are currently using 2 characters).");
+  const imearea = document.getElementById("imearea") as HTMLTextAreaElement;
+  eq("ime textarea commit flags", flags(imearea), "tooShort");
+  // A cancelled composition leaves the value it started from, which is no edit at all.
+  const imecancel = byId("imecancel");
+  eq("ime cancel value", imecancel.value, "xy");
+  eq("ime cancel flags", flags(imecancel), "valid");
+  const imef = byId("imef");
+  eq("ime form field flags", flags(imef), "tooShort");
+  eq("ime form blocked", imeSubmits, 0);
   log("passed " + passed);
 });
 `;
 
 // #short gets two characters, #long six (it keeps three), #tlong a script's long value less one,
-// #tshort one character, #badnum text that isn't a number, then #go tries to submit #f.
+// #tshort one character, #badnum text that isn't a number, an input method composes two characters
+// into #ime and commits them, three into #imearea, and starts and cancels one over #imecancel's
+// value, then #imego tries to submit #fime and #go tries to submit #f.
 const STEPS = [
   "click #short", "type ab",
   "click #long", "type abcdef",
@@ -443,13 +473,17 @@ const STEPS = [
   "click #tshort", "type x",
   "click #full", "type x",
   "click #tfull", "type x",
+  "click #ime", "compose ab", "commit ab",
+  "click #imearea", "compose xyz", "commit xyz",
+  "click #imecancel", "compose ab", "cancelcompose",
   "click #badnum", "type 1e",
   "click #fpat", "click #go",
+  "click #imef", "compose ab", "commit ab", "click #imego",
   "click #report",
 ].join(" | ");
 
 // Every eq() the script makes; a run that skips one fails the count.
-const EXPECTED_PASSED = 410;
+const EXPECTED_PASSED = 419;
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
