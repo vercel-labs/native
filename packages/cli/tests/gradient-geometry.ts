@@ -10,6 +10,9 @@
 //  - a stop outside the line still decides the arc a polar space takes: clipping the list to the
 //    line before it is sampled would leave the interior of an `in hsl longer hue` ramp on the wrong
 //    side of the wheel.
+//  - a repeating pattern whose stops sit far outside the line, close enough together that the
+//    copies' indices pass 2^53, is drawn as one colour: no double can step from one copy to the
+//    next out there, so the tiling counts its copies instead and gives up on the pattern.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -82,6 +85,9 @@ function decodePng(path: string): Image {
 // #e: `closest-corner` from the same centre, sized from `closest-side` (50/50 = 1).
 // #f: the ramp of #a in `hsl longer hue`, whose arc runs red → green → blue: the stops outside the
 // line still shape the mix inside it, so the interior stays on that arc.
+// #g: a pattern whose two stops sit 2^53 lines' worth outside the box, one unit apart. Its copies
+// are addressed by indices no double can count up from, so the tile is the pattern's average
+// colour, as a period too fine for the stop budget already is.
 const PAGE = `<!doctype html>
 <html><head><meta name="native-window" content="width=480, height=400"><style>
 body { margin: 0; background: #ffffff; }
@@ -98,9 +104,11 @@ div { position: absolute; left: 0; }
      background-image: radial-gradient(ellipse closest-corner at 50px 50px, #ff0000, #0000ff); }
 #f { top: 170px; width: 100px; height: 20px;
      background-image: linear-gradient(to right in hsl longer hue, #ff0000 -50%, #0000ff 150%); }
+#g { top: 200px; left: 400px; width: 60px; height: 100px;
+     background-image: repeating-linear-gradient(to right, #ff0000 -900719925474099200%, #0000ff -900719925474099100%); }
 </style></head><body>
 <div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div><div id="e"></div>
-<div id="f"></div>
+<div id="f"></div><div id="g"></div>
 </body></html>`;
 
 // A pixel is close enough when each channel is within `tol`: the rasterizer samples a device pixel
@@ -119,8 +127,10 @@ const b = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { enco
 if (b.status !== 0) throw new Error(`build failed\n${b.stderr}`);
 
 const png = join(dir, "out.png");
-const r = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_SNAPSHOT: png } });
-if (r.status !== 0) throw new Error(`render failed\n${r.stderr}`);
+// The render is bounded: a tiling loop that cannot end would otherwise hold this test, and the
+// suite that runs it, for as long as the machine stays up.
+const r = spawnSync(exe, [], { encoding: "utf8", timeout: 120000, env: { ...process.env, NATIVE_SNAPSHOT: png } });
+if (r.status !== 0) throw new Error(`render failed${r.error === undefined ? "" : ` (${r.error.message})`}\n${r.stderr}`);
 const img = decodePng(png);
 
 let failed = 0;
@@ -151,6 +161,10 @@ check("farthest-corner's neighbour is a circle when the sides are square", near(
 // (green) and three quarters is 180, so the line's ends and its middle all lie on that one arc.
 check("a longer hue arc runs unbroken through the line's ends", near(img, 50, 180, [0, 255, 0]));
 check("a longer hue arc keeps its quarter point", near(img, 25, 180, [128, 255, 0]));
+// The 60px pattern of #g repeats 2^53 copies away from the box, where a double can no longer add
+// one to an index: the tile is the pattern's average colour, and the same at both ends of the box.
+check("a pattern past the indices a double counts tiles as one colour", near(img, 405, 250, [128, 0, 128]));
+check("a pattern past the indices a double counts stays flat", near(img, 455, 250, [128, 0, 128]));
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

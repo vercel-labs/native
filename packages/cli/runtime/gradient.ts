@@ -239,10 +239,17 @@ function colorAt(colors: number[], pos: number[], x: number, space: number, hue:
   return mix(colors[i], colors[i + 1], (x - f0) / (f1 - f0), space, hue);
 }
 
+/** The largest index a double still counts up from by one: past 2^53, `k + 1` is `k`. */
+const MAX_INDEX = 9007199254740992;
+
 /**
  * A repeating gradient's stops tiled across the line: one copy per period from before the start
  * to after the end, clipped to 0..1. A period too short for the host's stop budget (a few pixels
- * at most) fades into its average colour instead.
+ * at most) fades into its average colour instead, and so does one the line cannot resolve: a
+ * period finer than the spacing of two doubles at a stop's own position, or one whose copies
+ * would run past `MAX_INDEX`, where a double stops counting and the tiling would never end.
+ * The copies are counted once, before the loop, whose step is that count and not the index
+ * itself — the far-away index is exactly what cannot be stepped through.
  */
 function repeatStops(colors: number[], pos: number[], space: number, hue: number): { colors: number[]; pos: number[] } {
   const n = pos.length;
@@ -251,7 +258,13 @@ function repeatStops(colors: number[], pos: number[], space: number, hue: number
   if (!(period > 0)) return { colors: [colors[n - 1], colors[n - 1]], pos: [0, 1] };
   const k0 = Math.floor((0 - first) / period) - 1;
   const k1 = Math.ceil((1 - first) / period) + 1;
-  if ((k1 - k0 + 1) * n > MAX_STOPS - 8) {
+  // The copies the line needs, as an integer count the loop walks by one. `copies` is not a
+  // number when the indices overflowed, and a period below the stops' own spacing leaves the
+  // two ends indistinguishable, so every one of those draws a single colour rather than tile.
+  const copies = k1 - k0 + 1;
+  const unresolvable = !(first + period > first) || !(last - period < last) || !(copies >= 1) ||
+    k0 <= -MAX_INDEX || k1 >= MAX_INDEX || copies * n > MAX_STOPS - 8;
+  if (unresolvable) {
     // Average one period in premultiplied alpha, sampling the middle of small slices of it.
     let ar = 0, ag = 0, ab = 0, aa = 0;
     const samples = 24;
@@ -278,7 +291,8 @@ function repeatStops(colors: number[], pos: number[], space: number, hue: number
   };
   const outC: number[] = [at(0)];
   const outP: number[] = [0];
-  for (let k = k0; k <= k1; k++) {
+  for (let c = 0; c < copies; c++) {
+    const k = k0 + c;
     for (let i = 0; i < n; i++) {
       const p = pos[i] + k * period;
       if (p <= 0 || p > 1) continue;
