@@ -147,6 +147,9 @@ export function compositionEnd(text?: string): void {
   if (node === null) return;
   const final = text === undefined ? marked : text;
   if (final !== marked) show(final);
+  // The text an input method commits is the user's own edit, though it arrives through the value
+  // setter: minlength and maxlength constrain it, as they do the text a keyboard inserts.
+  if (node.value !== prefix + suffix) node.lastChangedByUser = true;
   clear();
   compositionEvent("compositionend", final, node);
   inputEvent(node, "insertFromComposition", false);
