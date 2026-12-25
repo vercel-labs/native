@@ -162,15 +162,19 @@ const CELL_STOP = new Set(["table", "tbody", "thead", "tfoot", "tr"]);
 const SECTION_STOP = new Set(["table", "tbody", "thead", "tfoot"]);
 
 export function decodeEntities(s: string): string {
-  return s.replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z][a-z0-9]+);/gi, (m, name: string) => {
-    if (name[0] === "#") {
-      const code = name[1] === "x" || name[1] === "X" ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : m;
-    }
-    // The names are case-sensitive: `&amp;` and `&AMP;` are both references, `&Amp;` is not.
-    const chars = NAMED_ENTITIES[name];
-    return chars === undefined ? m : chars;
-  });
+  // A numeric reference decodes with or without its closing semicolon: leaving the semicolon out is
+  // a parse error, but the character is still emitted (HTML, 13.2.5.79, the
+  // missing-semicolon-after-character-reference parse error). A named reference needs it.
+  return s.replace(/&(?:#(x[0-9a-f]+|[0-9]+);?|([a-z][a-z0-9]+);)/gi,
+    (m, num: string | undefined, named: string | undefined) => {
+      if (num !== undefined) {
+        const code = num[0] === "x" || num[0] === "X" ? parseInt(num.slice(1), 16) : parseInt(num, 10);
+        return Number.isFinite(code) && code <= 0x10ffff ? String.fromCodePoint(code) : m;
+      }
+      // The names are case-sensitive: `&amp;` and `&AMP;` are both references, `&Amp;` is not.
+      const chars = NAMED_ENTITIES[named as string];
+      return chars === undefined ? m : chars;
+    });
 }
 
 /**
