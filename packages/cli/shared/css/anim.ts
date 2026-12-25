@@ -19,9 +19,22 @@ export const animRows: RowTable = new RowTable();
 /**
  * @keyframes blocks: one row per block, `[name id, offset, property, value, unit, ...]`. The
  * offsets are sorted by the engine, so a sheet may write them in any order; several rows share a
- * name id, and a later @keyframes of the same name replaces the earlier one when it is compiled.
+ * name id, and the definition of a name that applies is the only one whose blocks are in the
+ * table: the build resolves that when it finishes the document, and a runtime sheet as its
+ * layers and rules change (see runtime/sheets.ts).
  */
 export const animKeyframes: RowTable = new RowTable();
+
+/**
+ * Bumped whenever the blocks of a name change at runtime — a sheet was written, rewritten or
+ * removed — so the animation engine drops the blocks it cached for the names (see blocksFor in
+ * runtime/animation.ts).
+ */
+export let keyframesRevision = 0;
+
+export function noteKeyframesChanged(): void {
+  keyframesRevision++;
+}
 
 /**
  * The names animation-name and @keyframes use, in id order. The build registers the ones its

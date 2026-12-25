@@ -36,7 +36,7 @@ import { hostBackingScale, hostFontAscentDevice, hostFontDescentDevice, hostFont
 import { mediaMatches } from "./media.ts";
 import { containerMatches } from "./container.ts";
 import { hintDecls } from "./hints.ts";
-import { ADOPTED, getSheetFonts, refreshSheet, runtimeContainerRules, runtimeRulesExist, runtimeRulesReachBeyond, runtimeStyleQueryRules, setCompiledSheetMediaSink, setCompiledSheetOffSink, setCounterStyleSink, setSheetContent, sheetLayerRank, sheetLayerTotal } from "./sheets.ts";
+import { ADOPTED, getSheetFonts, markNameRulesDirty, refreshSheet, runtimeContainerRules, runtimeRulesExist, runtimeRulesReachBeyond, runtimeStyleQueryRules, setCompiledSheetMediaSink, setCompiledSheetOffSink, setCounterStyleSink, setNameRuleEnv, setSheetContent, settleNameRules, sheetLayerRank, sheetLayerTotal } from "./sheets.ts";
 import type { CSSStyleSheet, SheetRule } from "./sheets.ts";
 import { registrationCount, registeredProperty, registrations } from "./registered.ts";
 import { viewport } from "./viewport.ts";
@@ -2935,6 +2935,9 @@ function computeStyleCoreInner(el: Node, parent: Node | null): PrepassNode | nul
     activeSheets = [];
     collectSheets(document.documentElement, activeSheets, null);
     for (const s of ADOPTED) activeSheets.push({ sheet: s, scope: null });
+    // The @property and @keyframes rules resolve against the sheets this pass applies, before any
+    // value reads a registration or an animation reads its blocks.
+    settleNameRules(activeSheets);
     counterState.clear();
     reversedInitials = null;
     if (!runningPrepass && hasReversedCounters()) {
@@ -4555,9 +4558,15 @@ function ensureRuleState(): void {
   for (let i = 0; i < tables.ruleSheet.length; i++) ruleState.push(RULE_APPLIES);
 }
 
+/** Which sheets of the build stand down (`disabled`, or their element left the document), by index. */
+let sheetOffState: boolean[] = [];
+
 /** A compiled sheet joined the cascade or left it: a script disabled or re-enabled the sheet. */
 export function setCompiledSheetOff(sheet: number, off: boolean): void {
   if (sheet < 0) return;
+  while (sheetOffState.length <= sheet) sheetOffState.push(false);
+  if (sheetOffState[sheet] !== off) markNameRulesDirty();
+  sheetOffState[sheet] = off;
   ensureRuleState();
   for (let r = 0; r < tables.ruleSheet.length; r++) {
     if (tables.ruleSheet[r] !== sheet) continue;
@@ -4576,6 +4585,7 @@ export function disableCompiledSheet(nodeIndex: number): void {
   if (sheet < 0) return;
   ensureRuleState();
   for (let r = 0; r < tables.ruleSheet.length; r++) if (tables.ruleSheet[r] === sheet) ruleState[r] = RULE_TAKEN_OVER;
+  markNameRulesDirty();
   invalidateStyle();
 }
 
@@ -4594,6 +4604,7 @@ export function setCompiledSheetMedia(sheet: number, media: string): void {
   if (sheet < 0) return;
   while (sheetMediaOverride.length <= sheet) sheetMediaOverride.push(undefined);
   sheetMediaOverride[sheet] = media;
+  markNameRulesDirty();
   invalidateStyle();
 }
 
@@ -4601,12 +4612,20 @@ export function setCompiledSheetMedia(sheet: number, media: string): void {
 export function resetDisabledSheets(): void {
   ruleState = [];
   sheetMediaOverride = [];
+  sheetOffState = [];
 }
 
 // The CSSOM's `disabled` on a compiled sheet takes its rules in and out of the cascade here, and
 // its media condition is what its rules are tested against.
 setCompiledSheetOffSink(setCompiledSheetOff);
 setCompiledSheetMediaSink(setCompiledSheetMedia);
+// The @property and @keyframes rules of the build compete only while their sheet applies, which
+// these answer (see settleNameRules in sheets.ts).
+setNameRuleEnv({
+  media: (query: string): boolean => mediaMatches(query),
+  sheetOff: (sheet: number): boolean => sheet < sheetOffState.length && sheetOffState[sheet],
+  sheetMedia: (sheet: number): string => sheetMediaOf(sheet),
+});
 
 /** The declarations an SVG element's presentation attributes stand for, as a hint in the cascade. */
 function applyHintDecls(el: Element, sv: Float64Array, su: Float64Array, important: boolean): void {

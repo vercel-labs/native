@@ -50,7 +50,7 @@ import { fileInputHooks } from "../feature-hooks.ts";
 import { FEATURE_FILE_INPUT } from "@native/features";
 import { pointer } from "./pointer.ts";
 import { clearSmoothScrolls } from "./smooth.ts";
-import { clearAdopted, refreshSheet, setSheetLiveSink, resetRuntimeLayers } from "../sheets.ts";
+import { clearAdopted, loadCompiledNameRules, refreshSheet, resetNameRules, seedRuntimeLayers, setSheetLiveSink, resetRuntimeLayers } from "../sheets.ts";
 import { applyWindowEnvironment, applyWindowOptions, clearAllTimers, resetLoadGate, resetWindowState, window, reportUnhandledRejection } from "../window.ts";
 import { installProcessStubs } from "../process-stubs.ts";
 import { clearLiveCollections, clearLiveRanges, setValueRangeGeometryHook } from "../dom.ts";
@@ -279,6 +279,22 @@ export interface AppTables {
   propertyInherits: boolean[];
   /** Each registration's initial value, or "" for the guaranteed-invalid one. */
   propertyInitials: string[];
+  /**
+   * Every @property rule, losers included, with [sheet, layer, ordinal] and its @media condition,
+   * and every @keyframes rule as [name id, sheet, layer, ordinal, winner, ...blocks of a loser]:
+   * the runtime settles each name from these (runtime/sheets.ts). Absent from an older build.
+   */
+  propertyRuleNames?: string[];
+  propertyRuleSyntaxes?: string[];
+  propertyRuleInherits?: boolean[];
+  propertyRuleInitials?: string[];
+  propertyRulePlaces?: number[][];
+  propertyRuleMedia?: string[];
+  keyframeRules?: number[][];
+  keyframeRuleMedia?: string[];
+  /** The cascade layers the build's sheets declare, by id: parent (-1 top level) and name. */
+  layerParents?: number[];
+  layerNames?: string[];
 }
 
 export const config = { title: "", width: 800, height: 600, windowOptions: "" };
@@ -562,6 +578,13 @@ export function registerFontFaces(t: AppTables): void {
  * sets it, and lets it inherit only when the rule says so.
  */
 export function registerProperties(t: AppTables): void {
+  // A runtime sheet's layers continue the build's, so a runtime `@layer` of a name the build's
+  // sheets declared is that same layer (CSS Cascade 5, §6.4).
+  if (t.layerParents !== undefined && t.layerNames !== undefined) seedRuntimeLayers(t.layerParents, t.layerNames);
+  // The build lists every @property and @keyframes rule, losers included, and the runtime settles
+  // each name from them together with the runtime sheets' rules (see sheets.ts); an older build's
+  // tables list only the winners, which register as they are.
+  if (loadCompiledNameRules(t)) return;
   for (let i = 0; i < t.propertyNames.length; i++) {
     const initial = t.propertyInitials[i];
     registerCompiledProperty(t.propertyNames[i], t.propertySyntaxes[i], t.propertyInherits[i],
@@ -809,6 +832,7 @@ export function resetPage(): void {
   resetTargetText();
   clearAdopted();
   resetRuntimeLayers();
+  resetNameRules();
   clearLiveCollections();
   clearLiveRanges();
   clearRegistrations();

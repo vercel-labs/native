@@ -14,6 +14,7 @@ import { readTables as readTableFile, readToken, watchFiles } from "./dev-watch.
 import { onFirstFrame } from "./frame-ready.ts";
 import { showCoverage } from "./dev-overlay.ts";
 import { startInspector } from "./inspect.ts";
+import { loadCompiledNameRules } from "../sheets.ts";
 import { installErrorReporting } from "./source-map.ts";
 
 /** The compiled nodes, in the current tables' order, and the tables they were built from. */
@@ -397,6 +398,8 @@ function reload(): void {
   if (tables === null) return;
   const next = readTableFile(files, tables);
   applyTables(next);
+  // The keyframes table was replaced, so the @property and @keyframes rules are read again too.
+  loadCompiledNameRules(next);
   registerNewFonts(next);
   if (document.titleText !== next.title) document.title = next.title;
   nodes = applyNodes(next, tables);

@@ -9,14 +9,14 @@ import { LayerRegistry } from "../shared/css/layers.ts";
 import { parseDeclarationBlock, skipString } from "../shared/css/declarations.ts";
 import { parseSelector, splitTopLevel } from "../shared/css/selectors.ts";
 import { COMB_ADJACENT, COMB_GENERAL } from "../shared/css/types.ts";
-import { animKeyframes, animNames, wideCode } from "../shared/css/anim.ts";
+import { animKeyframes, animNames, noteKeyframesChanged, wideCode } from "../shared/css/anim.ts";
 import { longhandIds } from "../shared/css/shorthands.ts";
 import type { ContentContext, Decl, FontContext, Selector } from "../shared/css/types.ts";
 import { invalidateStyle, stateUsage } from "./invalidation.ts";
 import { decodeCounterStyle, encodeCounterStyle, parseCounterStyle } from "../shared/css/counter-styles.ts";
 import { parsePropertyRule } from "../shared/css/property.ts";
 import type { PropertyRegistration } from "../shared/css/property.ts";
-import { addRuntimeProperty, removeRuntimeProperty } from "./registered.ts";
+import { clearRuleProperty, setRuleProperty } from "./registered.ts";
 import type { CounterStyleSpec } from "../shared/css/counter-styles.ts";
 
 /** One style rule of a runtime sheet: its selectors, declarations and @media condition. */
@@ -47,6 +47,341 @@ export function sheetLayerTotal(): number {
 export function resetRuntimeLayers(): void {
   runtimeLayers = new LayerRegistry();
   runtimeLayerOrder = null;
+}
+
+/**
+ * A name-defining rule the build compiled (`@property`, `@keyframes`): the sheet it came from (-1
+ * for the UA sheet), its layer (an id the runtime layers share, see seedRuntimeLayers), its ordinal
+ * (which advances in document order through each sheet) and the @media condition it is inside.
+ */
+interface CompiledNameRule {
+  name: string;
+  sheet: number;
+  layer: number;
+  ordinal: number;
+  media: string;
+}
+
+interface CompiledProperty extends CompiledNameRule { rule: PropertyRegistration; }
+interface CompiledFrames extends CompiledNameRule { blocks: number[][]; }
+
+/**
+ * The `@property` and `@keyframes` rules of the build, losers included. They resolve in one
+ * cascade with the rules of the runtime sheets: a name takes the rule in the highest-priority
+ * layer, then the one in the sheet that comes last, then the last one in that sheet (CSS Cascade
+ * 5, §6.1 and §6.4). Only a rule whose sheet applies takes part: a sheet in the document or adopted
+ * by it, not disabled, whose media and the rule's own @media condition hold (CSSOM, §6.1). The
+ * losers stay listed because a winner whose sheet stops applying hands the name back to them.
+ */
+const compiledProps: CompiledProperty[] = [];
+const compiledFrames: CompiledFrames[] = [];
+/** The sheet objects of the build's <style> elements, by sheet index: a taken-over one counts as a runtime sheet. */
+const compiledSheetObjects: Map<number, CSSStyleSheet> = new Map();
+/**
+ * The rule each name settled on, so a pass that changes nothing registers nothing: a registration
+ * or a block list stands for the one rule that holds it.
+ */
+const propWinner: Map<string, PropertyRegistration> = new Map();
+const frameWinner: Map<string, number[][]> = new Map();
+/** The rows each `@keyframes` name has in the engine now, so a definition that loses takes them back. */
+const frameRows: Map<string, number[]> = new Map();
+/** Something a name's winner depends on changed: a sheet's text, `disabled`, media or layers. */
+let nameRulesDirty = false;
+/** Whether a runtime sheet ever held a name-defining rule; until one does, only the build's count. */
+let runtimeNameRules = false;
+/** Whether the last settle tested a condition, which a resize or a media change can flip. */
+let nameRulesConditional = false;
+/** The runtime sheets holding name-defining rules at the last settle, in cascade order. */
+let nameRuleSheets: CSSStyleSheet[] = [];
+
+/** What the style engine knows of the build's sheets: whether one stood down, and its media. */
+interface NameRuleEnv {
+  media(query: string): boolean;
+  sheetOff(sheet: number): boolean;
+  sheetMedia(sheet: number): string;
+}
+let nameRuleEnv: NameRuleEnv | null = null;
+
+/** The style engine hands over its media evaluator and its view of the build's sheets at load time. */
+export function setNameRuleEnv(env: NameRuleEnv): void {
+  nameRuleEnv = env;
+}
+
+/** Something a name's winner depends on changed; the next style pass settles the names again. */
+export function markNameRulesDirty(): void {
+  nameRulesDirty = true;
+}
+
+/** Forgets the name-defining rules of the page that just left, as the next page brings its own. */
+export function resetNameRules(): void {
+  compiledProps.length = 0;
+  compiledFrames.length = 0;
+  compiledSheetObjects.clear();
+  propWinner.clear();
+  frameWinner.clear();
+  frameRows.clear();
+  nameRulesDirty = false;
+  runtimeNameRules = false;
+  nameRulesConditional = false;
+  nameRuleSheets = [];
+}
+
+/** The runtime layers start as the build's: a runtime `@layer base` is the build's `base` (CSS Cascade 5, §6.4). */
+export function seedRuntimeLayers(parents: readonly number[], names: readonly string[]): void {
+  runtimeLayers = new LayerRegistry();
+  runtimeLayers.restore(parents, names);
+  runtimeLayerOrder = null;
+}
+
+/** The build's tables, as far as the name-defining rules go. */
+export interface CompiledNameTables {
+  animKeyframes: number[][];
+  propertyRuleNames?: string[];
+  propertyRuleSyntaxes?: string[];
+  propertyRuleInherits?: boolean[];
+  propertyRuleInitials?: string[];
+  propertyRulePlaces?: number[][];
+  propertyRuleMedia?: string[];
+  keyframeRules?: number[][];
+  keyframeRuleMedia?: string[];
+}
+
+/**
+ * Reads the build's name-defining rules, registers the `@property` rule each name settles on and
+ * notes which definition the keyframes table already holds. Returns false for tables that list no
+ * rules (an older build), whose winners the caller registers itself.
+ */
+export function loadCompiledNameRules(t: CompiledNameTables): boolean {
+  const names = t.propertyRuleNames;
+  const places = t.propertyRulePlaces;
+  const rows = t.keyframeRules;
+  if (names === undefined || places === undefined || rows === undefined) return false;
+  // A dev build's reload brings new tables: the keyframes table holds the new build's winners, so
+  // what the old rules put there is forgotten, and every name is settled again.
+  compiledProps.length = 0;
+  compiledFrames.length = 0;
+  frameRows.clear();
+  frameWinner.clear();
+  const syntaxes = t.propertyRuleSyntaxes ?? [];
+  const inherits = t.propertyRuleInherits ?? [];
+  const initials = t.propertyRuleInitials ?? [];
+  const propMedia = t.propertyRuleMedia ?? [];
+  for (let i = 0; i < names.length; i++) {
+    const place = places[i] ?? [-1, -1, i];
+    const initial = initials[i] ?? "";
+    compiledProps.push({
+      name: names[i], sheet: place[0], layer: place[1], ordinal: place[2], media: propMedia[i] ?? "",
+      rule: { name: names[i], syntax: syntaxes[i] ?? "*", inherits: inherits[i] === true, initialValue: initial === "" ? null : initial },
+    });
+  }
+  const frameMedia = t.keyframeRuleMedia ?? [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const nameId = row[0];
+    const name = animNames.name(nameId);
+    if (name === "") continue;
+    const blocks: number[][] = [];
+    const winner = row[4] === 1;
+    if (winner) {
+      // The build put the winner's blocks in the engine's table; the definition keeps a copy, and
+      // the name keeps the ids of those rows, so a runtime winner can take them out again.
+      const ids: number[] = [];
+      for (let id = 0; id < t.animKeyframes.length; id++) {
+        const r = t.animKeyframes[id];
+        if (r.length < 2 || r[0] !== nameId) continue;
+        ids.push(id);
+        if (r[1] >= 0) blocks.push(r.slice(1));
+      }
+      frameRows.set(name, ids);
+    } else {
+      let k = 5;
+      while (k < row.length) {
+        const len = row[k];
+        blocks.push(row.slice(k + 1, k + 1 + len));
+        k += 1 + len;
+      }
+    }
+    compiledFrames.push({ name, sheet: row[1], layer: row[2], ordinal: row[3], media: frameMedia[i] ?? "", blocks });
+    if (winner) frameWinner.set(name, blocks);
+  }
+  settleNames(nameRuleSheets);
+  // The next style pass settles them again, once the media the conditions read are known.
+  nameRulesDirty = true;
+  return true;
+}
+
+/** Whether `media` holds; a non-empty condition makes the settle depend on it. */
+function nameMediaHolds(media: string): boolean {
+  if (media === "") return true;
+  nameRulesConditional = true;
+  return nameRuleEnv === null ? true : nameRuleEnv.media(media);
+}
+
+/** Whether a rule of the build applies: its sheet is in the cascade, under media that hold. */
+function compiledRuleApplies(rule: CompiledNameRule): boolean {
+  if (rule.sheet >= 0) {
+    // A <style> a script took over cascades as a runtime sheet, with the rules its text has now.
+    const own = compiledSheetObjects.get(rule.sheet);
+    if (own !== undefined && own.ownerNode !== null && own.ownerNode !== undefined && own.ownerNode.compiledSheet !== true) return false;
+    if (nameRuleEnv !== null) {
+      if (nameRuleEnv.sheetOff(rule.sheet)) return false;
+      if (!nameMediaHolds(nameRuleEnv.sheetMedia(rule.sheet))) return false;
+    }
+  }
+  return nameMediaHolds(rule.media);
+}
+
+/** Where the sheets a script adds sort among the build's, which all come before them in the cascade. */
+const RUNTIME_SHEET_BASE = 1 << 24;
+
+/**
+ * Where a runtime sheet's rules sort among the build's: a `<style>` of the build keeps the place of
+ * the sheet the build compiled it as, whichever text it holds now, since rewriting it leaves its
+ * document position alone; a sheet a script built comes after every sheet of the build.
+ */
+function sheetNamePlace(sheet: CSSStyleSheet, s: number): number {
+  return sheet.compiled >= 0 ? sheet.compiled : RUNTIME_SHEET_BASE + s;
+}
+
+/** Where a rule sits in the cascade: its layer's rank, its sheet's place, and its place in the sheet. */
+interface NamePlace {
+  rank: number;
+  sheet: number;
+  ordinal: number;
+}
+
+/** Whether a rule at (`rank`, `sheet`, `ordinal`) beats the one at `seen`: a higher layer, then a later sheet, then a later rule. */
+function beats(rank: number, sheet: number, ordinal: number, seen: NamePlace): boolean {
+  return rank > seen.rank || (rank === seen.rank && (sheet > seen.sheet || (sheet === seen.sheet && ordinal >= seen.ordinal)));
+}
+
+interface PropBest extends NamePlace { reg: PropertyRegistration; }
+interface FrameBest extends NamePlace { blocks: number[][]; }
+
+function offerProp(best: Map<string, PropBest>, reg: PropertyRegistration, layer: number, sheet: number, ordinal: number): void {
+  const rank = sheetLayerRank(layer);
+  const seen = best.get(reg.name);
+  if (seen === undefined) best.set(reg.name, { reg, rank, sheet, ordinal });
+  else if (beats(rank, sheet, ordinal, seen)) {
+    seen.reg = reg;
+    seen.rank = rank;
+    seen.sheet = sheet;
+    seen.ordinal = ordinal;
+  }
+}
+
+function offerFrames(best: Map<string, FrameBest>, name: string, blocks: number[][], layer: number, sheet: number, ordinal: number): void {
+  const rank = sheetLayerRank(layer);
+  const seen = best.get(name);
+  if (seen === undefined) best.set(name, { blocks, rank, sheet, ordinal });
+  else if (beats(rank, sheet, ordinal, seen)) {
+    seen.blocks = blocks;
+    seen.rank = rank;
+    seen.sheet = sheet;
+    seen.ordinal = ordinal;
+  }
+}
+
+/**
+ * Settles every name against the build's rules and the runtime sheets `sheets`, which are the ones
+ * in the cascade, in its order. A name whose winner changed registers the new rule or puts the new
+ * definition's blocks in the engine; a name nothing defines any more drops what it had.
+ */
+function settleNames(sheets: CSSStyleSheet[]): void {
+  nameRulesConditional = false;
+  const props: Map<string, PropBest> = new Map();
+  const frames: Map<string, FrameBest> = new Map();
+  for (const rule of compiledProps) {
+    if (compiledRuleApplies(rule)) offerProp(props, rule.rule, rule.layer, rule.sheet, rule.ordinal);
+  }
+  for (const rule of compiledFrames) {
+    if (compiledRuleApplies(rule)) offerFrames(frames, rule.name, rule.blocks, rule.layer, rule.sheet, rule.ordinal);
+  }
+  for (let s = 0; s < sheets.length; s++) {
+    const sheet = sheets[s];
+    if (sheet.disabledFlag) continue;
+    const place = sheetNamePlace(sheet, s);
+    for (const entry of sheet.properties) {
+      if (nameMediaHolds(entry.media)) offerProp(props, entry.rule, entry.layer, place, entry.ordinal);
+    }
+    for (const entry of sheet.frames) {
+      if (nameMediaHolds(entry.media)) offerFrames(frames, entry.name, entry.blocks, entry.layer, place, entry.ordinal);
+    }
+  }
+  let changed = false;
+  for (const [name, best] of props) {
+    if (propWinner.get(name) === best.reg) continue;
+    propWinner.set(name, best.reg);
+    setRuleProperty(best.reg.name, best.reg.syntax, best.reg.inherits, best.reg.initialValue);
+    changed = true;
+  }
+  for (const name of Array.from(propWinner.keys())) {
+    if (props.has(name)) continue;
+    propWinner.delete(name);
+    clearRuleProperty(name);
+    changed = true;
+  }
+  let framesChanged = false;
+  for (const [name, best] of frames) {
+    if (frameWinner.get(name) === best.blocks) continue;
+    frameWinner.set(name, best.blocks);
+    putFrames(name, best.blocks);
+    framesChanged = true;
+  }
+  for (const name of Array.from(frameWinner.keys())) {
+    if (frames.has(name)) continue;
+    frameWinner.delete(name);
+    putFrames(name, null);
+    framesChanged = true;
+  }
+  if (framesChanged) noteKeyframesChanged();
+  if (changed || framesChanged) invalidateStyle();
+}
+
+/** Replaces the blocks `name` has in the engine with `blocks` ([offset, ...] each), or with none. */
+function putFrames(name: string, blocks: number[][] | null): void {
+  const had = frameRows.get(name);
+  if (had !== undefined) {
+    for (const id of had) animKeyframes.remove(id);
+    frameRows.delete(name);
+  }
+  if (blocks === null) return;
+  const id = animNames.register(name);
+  const ids: number[] = [];
+  if (blocks.length === 0) {
+    // An empty @keyframes still defines an animation: one that exists and moves nothing.
+    ids.push(animKeyframes.append([id, -1]));
+  } else {
+    for (const block of blocks) {
+      const row: number[] = [id];
+      for (const n of block) row.push(n);
+      ids.push(animKeyframes.append(row));
+    }
+  }
+  frameRows.set(name, ids);
+}
+
+/**
+ * Settles the names again at the start of a style pass, when something they depend on may have
+ * moved: `active` is the pass's runtime sheets in cascade order, so a sheet inserted, removed,
+ * adopted or dropped from adoptedStyleSheets shows here. A pass that changed none of it, on a
+ * page whose rules test no condition, costs a walk of the sheet list.
+ */
+export function settleNameRules(active: readonly { sheet: CSSStyleSheet }[]): void {
+  if (compiledProps.length === 0 && compiledFrames.length === 0 && !runtimeNameRules) return;
+  const sheets: CSSStyleSheet[] = [];
+  if (runtimeNameRules) {
+    for (const entry of active) {
+      const sheet = entry.sheet;
+      if ((sheet.properties.length > 0 || sheet.frames.length > 0) && sheets.indexOf(sheet) < 0) sheets.push(sheet);
+    }
+  }
+  let changed = nameRulesDirty || nameRulesConditional || sheets.length !== nameRuleSheets.length;
+  for (let i = 0; !changed && i < sheets.length; i++) changed = sheets[i] !== nameRuleSheets[i];
+  if (!changed) return;
+  nameRulesDirty = false;
+  nameRuleSheets = sheets;
+  settleNames(sheets);
 }
 
 export interface SheetRule {
@@ -85,6 +420,28 @@ export interface PropertyEntry {
   rule: PropertyRegistration;
   /** Where the rule sits in the sheet's text. */
   pos: number;
+  /** The cascade layer the rule is inside (an id in the runtime layers), or -1 unlayered. */
+  layer: number;
+  /** The rule's place among the sheet's rules in document order, which orders two rules of one sheet. */
+  ordinal: number;
+  /** The @media condition the rule is inside, the sheet's own media included, or "". */
+  media: string;
+}
+
+/** One `@keyframes` rule a runtime sheet holds, in the layer it is inside. */
+export interface FrameEntry {
+  /** The name the rule defines. */
+  name: string;
+  /** The cascade layer the rule is inside, or -1 unlayered. */
+  layer: number;
+  /** The blocks, each `[offset, property, value, unit, ...]` in text order. */
+  blocks: number[][];
+  /** Where the rule sits in the sheet's text. */
+  pos: number;
+  /** The rule's place among the sheet's rules in document order, which orders two rules of one sheet. */
+  ordinal: number;
+  /** The @media condition the rule is inside, the sheet's own media included, or "". */
+  media: string;
 }
 
 /** An `@counter-style` rule of a runtime sheet, as the CSSOM's CSSCounterStyleRule shows it. */
@@ -906,6 +1263,8 @@ export class CSSStyleSheet {
   counters: CounterRule[] = [];
   /** The `@property` rules this sheet holds, so a rewrite can drop the registrations it made. */
   properties: PropertyEntry[] = [];
+  /** The `@keyframes` rules this sheet holds, so a rewrite can drop the blocks they defined. */
+  frames: FrameEntry[] = [];
   cssRules: Facade[] = [];
   /** The counter style names this sheet put in the engine, so a rewrite can take them back. */
   counterNames: string[] = [];
@@ -943,6 +1302,8 @@ export class CSSStyleSheet {
     const off = Boolean(value);
     if (off === this.disabledFlag) return;
     this.disabledFlag = off;
+    // A disabled sheet's @property and @keyframes rules stop competing for their names (CSSOM, §6.1).
+    if (this.properties.length > 0 || this.frames.length > 0) markNameRulesDirty();
     if (this.compiled >= 0 && compiledOffSink !== null) {
       // A sheet whose element is out of the document keeps its rows stood down whatever this flag
       // says; the insertion that brings the element back reads the flag again.
@@ -953,6 +1314,8 @@ export class CSSStyleSheet {
   }
   /** The text the current rules came from, so a <style> is parsed again only when it changes. */
   source = "";
+  /** Whether the sheet's text has been parsed once, so a later change is a script's rewrite. */
+  parsedOnce = false;
 
   constructor() {
     this.media.sheet = this;
@@ -1075,8 +1438,14 @@ export class CSSStyleSheet {
     if (gone instanceof CSSPropertyRule) {
       const i = this.properties.indexOf(gone.entry);
       if (i >= 0) this.properties.splice(i, 1);
-      removeRuntimeProperty(gone.entry.rule.name);
+      // The rule leaves the sheet, and its name is settled again against the rules that still
+      // apply: deleting a rule that lost leaves the winner registered. A sheet the build compiled
+      // becomes a runtime sheet, as it does for a deleted style rule, so its compiled rules stand
+      // down and the rules its CSSOM still lists compete in their place.
       this.cssRules.splice(at, 1);
+      runtimeNameRules = true;
+      markNameRulesDirty();
+      makeLive(this);
       invalidateStyle();
       return;
     }
@@ -1102,18 +1471,22 @@ export class CSSStyleSheet {
     const compiled = this.ownerNode !== null && this.ownerNode !== undefined && this.ownerNode.compiledSheet === true;
     this.source = text;
     this.sourceMedia = media;
+    this.parsedOnce = true;
     const parsed = parseRulesText(text, media);
     // A sheet the build compiled keeps its rules in the compiled tables, which the style engine
     // indexes; its text is parsed here only for the CSSOM, until a script makes it live.
     if (!compiled) noteRuntimeRules(parsed.rules);
     this.styleRules = parsed.rules;
     this.counters = parsed.counters;
-    // A `@property` rule registers the property it names as the sheet parses, and the registration
-    // goes with the rule when the sheet is rewritten without it.
-    const properties = scanPropertyRules(text);
-    for (const p of this.properties) removeRuntimeProperty(p.rule.name);
-    for (const p of properties) addRuntimeProperty(p.rule.name, p.rule.syntax, p.rule.inherits, p.rule.initialValue);
-    this.properties = properties;
+    // The `@property` and `@keyframes` rules the sheet held leave with its old text, and the names
+    // are settled again at the next style pass against every sheet that applies (CSS Cascade 5,
+    // §6.4). A sheet the build compiled competes with the build's copies of its rules until a
+    // script takes it over.
+    const hadNameRules = this.properties.length > 0 || this.frames.length > 0;
+    this.properties = parsed.props;
+    this.frames = parsed.frames;
+    if (parsed.props.length > 0 || parsed.frames.length > 0) runtimeNameRules = true;
+    if (!compiled && (hadNameRules || runtimeNameRules)) markNameRulesDirty();
     const facades: Facade[] = [];
     // A top-level @container block is one rule the CSSOM shows, with its own rules inside it.
     const inside = new Set<number>();
@@ -1150,7 +1523,7 @@ export class CSSStyleSheet {
       facade.parentStyleSheet = this;
       facades.push(facade);
     }
-    for (const p of properties) {
+    for (const p of parsed.props) {
       const facade = new CSSPropertyRule(p);
       facade.parentStyleSheet = this;
       facades.push(facade);
@@ -1247,6 +1620,7 @@ export function refreshSheet(owner: any): void {
     // A <style> the build compiled carries the index of its sheet (NODE_SHEET), which is how a
     // script that disables the sheet takes its rules out of the cascade.
     sheet.compiled = typeof owner.sheetIndex === "number" ? owner.sheetIndex : -1;
+    if (sheet.compiled >= 0) compiledSheetObjects.set(sheet.compiled, sheet);
     OWNER_SHEETS.set(owner, sheet);
     owner.sheet = sheet;
   }
@@ -1259,7 +1633,13 @@ export function refreshSheet(owner: any): void {
   const text: string = owner.textContent;
   const media: string = owner.getAttribute("media") ?? "";
   if (media !== sheet.sourceMedia) sheet.media.items = splitMediaQueries(media);
-  if (text !== sheet.source || media !== sheet.sourceMedia) sheet.setSource(text, media);
+  if (text !== sheet.source || media !== sheet.sourceMedia) {
+    // A script that rewrites a <style> the build compiled takes it over, as a CSSOM edit does: the
+    // build's copies of its rules stand down, its @property and @keyframes rules among them, and
+    // the rules of the new text cascade in their place.
+    if (sheet.parsedOnce && text !== sheet.source && owner.compiledSheet === true) makeLive(sheet);
+    sheet.setSource(text, media);
+  }
 }
 
 /** Finds the <style> elements in a subtree just added to the document and parses them. */
@@ -1338,63 +1718,39 @@ function queryText(query: string): string {
   return query.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
+/** Where a sheet's parse sends the rules it finds, one list per kind. */
+export interface ParsedSheet {
+  rules: SheetRule[];
+  counters: CounterRule[];
+  blocks: ContainerBlock[];
+  /** The `@property` rules, with the layer each is in. */
+  props: PropertyEntry[];
+  /** The `@keyframes` rules, with the layer each is in. */
+  frames: FrameEntry[];
+}
+
+/**
+ * The ordinal the next name-defining rule of the sheet being parsed takes: it advances once per
+ * rule in document order, whatever block the rule sits in, so two rules of one sheet compare by
+ * where they are in the whole text rather than by an offset into the block that holds them.
+ */
+let nameOrdinal = 0;
+
 /** Parses a sheet, or the text insertRule() was given, into rules. */
-export function parseRulesText(src: string, media: string, keepEmpty: boolean = false): { rules: SheetRule[]; counters: CounterRule[]; blocks: ContainerBlock[] } {
+export function parseRulesText(src: string, media: string, keepEmpty: boolean = false): ParsedSheet {
   // Comments are blanked out, keeping offsets and newlines, as the compiler does.
   src = src.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
   // XHTML viewers wrap sheets in CDATA sections, which the XML parser removes before CSS sees it.
   src = src.replace(/<!\[CDATA\[/g, (m) => " ".repeat(m.length)).replace(/\]\]>/g, (m) => " ".repeat(m.length));
-  const rules: SheetRule[] = [];
-  const counters: CounterRule[] = [];
-  const blocks: ContainerBlock[] = [];
-  parseBlock(src, media, "", rules, counters, -1, keepEmpty, blocks);
-  return { rules, counters, blocks };
+  const parsed: ParsedSheet = { rules: [], counters: [], blocks: [], props: [], frames: [] };
+  nameOrdinal = 0;
+  parseBlock(src, media, "", parsed.rules, parsed, -1, keepEmpty);
+  return parsed;
 }
 
-/**
- * The top-level `@property` rules of a sheet, in the order they are written. They register custom
- * properties rather than styling anything, so they are not part of the sheet's style rules; the
- * CSSOM shows them among the rules all the same.
- */
-function scanPropertyRules(src: string): PropertyEntry[] {
-  const text = src.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
-  const out: PropertyEntry[] = [];
-  let i = 0;
-  let depth = 0;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === '"' || ch === "'") {
-      i = skipString(text, i);
-      continue;
-    }
-    if (ch === "{") {
-      depth++;
-      i++;
-      continue;
-    }
-    if (ch === "}") {
-      if (depth > 0) depth--;
-      i++;
-      continue;
-    }
-    if (ch === "@" && depth === 0 && /^@property\b/i.test(text.slice(i, i + 10))) {
-      const open = text.indexOf("{", i);
-      if (open < 0) break;
-      const close = findClose(text, open);
-      const parsed = parsePropertyRule(text.slice(i + 9, open), text.slice(open + 1, close));
-      if (parsed.rule !== null) out.push({ rule: parsed.rule, pos: i });
-      i = close + 1;
-      continue;
-    }
-    i++;
-  }
-  return out;
-}
-
-/** Registers one `@keyframes` rule a runtime sheet holds, as rows the animation engine steps. */
-function registerKeyframes(name: string, body: string): void {
-  const id = animNames.register(name);
-  let registered = 0;
+/** Reads the blocks of one `@keyframes` rule: `[offset, property, value, unit, ...]` each. */
+function readKeyframeBlocks(body: string): number[][] {
+  const out: number[][] = [];
   let i = 0;
   while (i < body.length) {
     const open = findOpen(body, i);
@@ -1430,16 +1786,12 @@ function registerKeyframes(name: string, body: string): void {
         if (Number.isFinite(n)) offset = n / 100;
       }
       if (offset < 0) continue;
-      const outRow: number[] = [id, offset];
+      const outRow: number[] = [offset];
       for (const n of row) outRow.push(n);
-      animKeyframes.register(outRow);
-      registered++;
+      out.push(outRow);
     }
   }
-  // A @keyframes whose blocks name nothing still defines an animation: it exists and moves
-  // nothing, which is what an empty rule says.
-  if (registered === 0) animKeyframes.register([id, -1]);
-  invalidateStyle();
+  return out;
 }
 
 /**
@@ -1494,8 +1846,9 @@ function containerNameAndQuery(text: string): { name: string; query: string } {
 }
 
 function parseBlock(src: string, media: string, container: string, out: SheetRule[],
-  counters: CounterRule[], layer: number = -1, keepEmpty: boolean = false,
-  blocks: ContainerBlock[] = []): void {
+  found: ParsedSheet, layer: number = -1, keepEmpty: boolean = false): void {
+  const counters = found.counters;
+  const blocks = found.blocks;
   let i = 0;
   while (i < src.length) {
     while (i < src.length && /\s/.test(src[i])) i++;
@@ -1521,7 +1874,7 @@ function parseBlock(src: string, media: string, container: string, out: SheetRul
       if (name === "media" && open < src.length) {
         const close = findClose(src, open);
         const query = queryText(m === null ? "" : src.slice(i + m[0].length, open));
-        parseBlock(src.slice(open + 1, close), media === "" ? query : media + " and " + query, container, out, counters, layer, keepEmpty, blocks);
+        parseBlock(src.slice(open + 1, close), media === "" ? query : media + " and " + query, container, out, found, layer, keepEmpty);
         i = close + 1;
         continue;
       }
@@ -1534,7 +1887,7 @@ function parseBlock(src: string, media: string, container: string, out: SheetRul
           const close = findClose(src, open);
           const inner = prelude === "" ? runtimeLayers.anonymous(layer) : runtimeLayers.declare(layer, prelude);
           runtimeLayerOrder = null;
-          parseBlock(src.slice(open + 1, close), media, container, out, counters, inner, keepEmpty, blocks);
+          parseBlock(src.slice(open + 1, close), media, container, out, found, inner, keepEmpty);
           i = close + 1;
           continue;
         }
@@ -1557,7 +1910,7 @@ function parseBlock(src: string, media: string, container: string, out: SheetRul
         if (container === "") {
           // A top-level block is also a rule the CSSOM shows: its own rules sit inside it.
           const start = out.length;
-          parseBlock(src.slice(open + 1, close), media, query, out, counters, layer, keepEmpty, []);
+          parseBlock(src.slice(open + 1, close), media, query, out, { rules: [], counters: found.counters, blocks: [], props: found.props, frames: found.frames }, layer, keepEmpty);
           const end = out.length;
           const split = containerNameAndQuery(written);
           blocks.push({ name: split.name, query: split.query, body: src.slice(open + 1, close), pos: i, start, end });
@@ -1579,18 +1932,27 @@ function parseBlock(src: string, media: string, container: string, out: SheetRul
         continue;
       }
       if (name === "keyframes" || name === "-webkit-keyframes") {
-        // A @keyframes a script adds registers its blocks, so an animation-name that names it
-        // starts one: the same tables the build fills. A later rule of the same name doesn't
-        // replace the blocks of an earlier one; the stylesheet's animation wins over the runtime's.
+        // A @keyframes a script adds defines its blocks in the layer it is in, so an animation-name
+        // that names it starts one: a rule of the name in the highest-priority layer applies, and
+        // the last rule in a layer, once the sheet's own text is parsed (CSS Cascade 5, §6.4).
         if (open < src.length) {
           const close = findClose(src, open);
           const raw = src.slice(i + (m === null ? 1 : m[0].length), open).trim();
           const kfName = raw.length >= 2 && (raw[0] === '"' || raw[0] === "'") && raw[raw.length - 1] === raw[0]
             ? raw.slice(1, -1) : raw;
-          if (kfName !== "") registerKeyframes(kfName, src.slice(open + 1, close));
+          if (kfName !== "") found.frames.push({ name: kfName, layer, blocks: readKeyframeBlocks(src.slice(open + 1, close)), pos: i, ordinal: nameOrdinal++, media });
           i = close + 1;
           continue;
         }
+      }
+      if (name === "property" && open < src.length) {
+        // The rule registers a custom property rather than styling anything; it is collected with
+        // its layer, so a higher-priority layer's rule takes the name over (CSS Cascade 5, §6.4).
+        const close = findClose(src, open);
+        const parsed = parsePropertyRule(src.slice(i + (m === null ? 1 : m[0].length), open), src.slice(open + 1, close));
+        if (parsed.rule !== null) found.props.push({ rule: parsed.rule, pos: i, layer, ordinal: nameOrdinal++, media });
+        i = close + 1;
+        continue;
       }
       // Other at-rules are skipped: the runtime has no imports or font faces.
       if (semi < 0 || open < semi) i = findClose(src, open) + 1;

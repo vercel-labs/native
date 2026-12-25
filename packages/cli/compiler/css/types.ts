@@ -9,11 +9,6 @@ export { GENERIC_FAMILIES } from "../../shared/css/types.ts";
 export { COMB_DESCENDANT, COMB_CHILD, COMB_ADJACENT, COMB_GENERAL } from "../../shared/css/types.ts";
 export type { ChainLink, Compound, Selector } from "../../shared/css/types.ts";
 
-/**
- * What the compiler does with @keyframes: a rule starts a fresh set of blocks for its name
- * (a later @keyframes of the same name replaces the earlier one), and each block adds the
- * declarations at one offset, where 0 is `from` and 1 is `to`.
- */
 /** Where `@counter-style` rules go: each is compiled to the string the runtime reads back. */
 export interface CounterStyleContext {
   style(encoded: string): void;
@@ -21,9 +16,28 @@ export interface CounterStyleContext {
   name(name: string): number;
 }
 
+/**
+ * What the compiler does with @keyframes: each rule starts a definition of its own, in the layer
+ * and under the @media condition it is in, and each block adds the declarations at one offset of
+ * the rule being read, where 0 is `from` and 1 is `to`. Which definition of a name applies is
+ * decided once the whole document is parsed (CSS Cascade 5, §6.4).
+ */
 export interface KeyframesContext {
-  rule(name: string): void;
+  rule(name: string, layer: number, media: string): void;
   block(name: string, offset: number, decls: Decl[]): void;
+}
+
+/**
+ * A name-defining rule the parser collected (`@property --x`) with the cascade layer it is inside
+ * and the @media condition it applies under: the layer order decides which rule of a name wins,
+ * and the last one in a layer, rather than the order the rules appear in (CSS Cascade 5, §6.4).
+ */
+export interface NameRule<T> {
+  rule: T;
+  /** The cascade layer the rule is inside (an id in the sheet's LayerRegistry), or -1 unlayered. */
+  layer: number;
+  /** The @media condition the rule is inside, or "" outside any. */
+  media: string;
 }
 
 export interface CssRule {
