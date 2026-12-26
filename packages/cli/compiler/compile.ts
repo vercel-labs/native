@@ -1838,12 +1838,19 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
   const band = (origin: string, important: boolean): number =>
     important ? (origin === "ua" ? 5 : origin === "inline" ? 4 : 3)
       : (origin === "ua" ? 0 : origin === "inline" ? 2 : 1);
+  // A presentational hint is in no cascade layer: CSS Cascade 5 places it in a special-purpose
+  // author presentational-hint origin that sorts below the author origin (§6.5, and §6.1 for the
+  // sorting order), so a declaration in any layer — named, anonymous, nested, or unlayered —
+  // outranks it. Its layer position is below the first layer; layer ids in a LayerRegistry are
+  // never negative, so it can't clash with one, and -1 keeps its old meaning of "unlayered".
+  const LAYER_HINT = -2;
   // Within the author origin, a later layer outranks an earlier one for normal declarations, and
   // the rule is reversed for important ones; unlayered rules sit in an implicit final layer, so
   // they beat every layer normally and lose to every layer when important.
   const layerRank = (l: number, important: boolean): number =>
-    l < 0 ? (important ? 0 : layerOrder.count)
-      : important ? layerOrder.count - layerOrder.key[l] : layerOrder.key[l];
+    l === LAYER_HINT ? -1
+      : l < 0 ? (important ? 0 : layerOrder.count)
+        : important ? layerOrder.count - layerOrder.key[l] : layerOrder.key[l];
   // The bands are wide enough that a layer position never reaches the next importance band, and
   // specificity (ids*10000 + classes*100 + types) never reaches the next layer.
   const rankOf = (rule: CssRule, important: boolean, spec: number): number =>
@@ -1923,19 +1930,21 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
       }
     }
     // Presentational hints (an <img>'s width/height attributes): author origin with zero
-    // specificity, before every author rule, as the HTML rendering section defines them.
+    // specificity, below every author rule and every layer, in the hint origin CSS Cascade 5
+    // §6.5 defines.
     const hintDecls = hints[at];
     if (pseudo === P.PE_NONE && hintDecls.length > 0) {
       const sel: Selector = { tag: null, id: null, root: false, classes: [], states: 0, nthStart: [], nthEnd: [], attrs: [], nots: [], has: [], chain: [], specificity: 0, pseudo: P.PE_NONE, pseudoName: "", text: "[attrs]" };
-      const hintRule: CssRule = { selectors: [], decls: hintDecls, order: -1, origin: "author", file: htmlFile, line: srcLine, col: srcCol, media: "", layer: -1, container: "", scope: "", starting: false };
+      const hintRule: CssRule = { selectors: [], decls: hintDecls, order: -1, origin: "author", file: htmlFile, line: srcLine, col: srcCol, media: "", layer: LAYER_HINT, container: "", scope: "", starting: false };
       cands.push({ sel, rule: hintRule, decls: hintDecls, important: false, rank: rankOf(hintRule, false, 0) });
     }
     // The slot an SVG element keeps for its presentation attributes: it sits where a hint does
-    // in the cascade, zero specificity below the author rules, and holds no declarations of its
-    // own (the runtime fills them from the attributes the element carries at the time).
+    // in the cascade, zero specificity below every author rule and every layer, and holds no
+    // declarations of its own (the runtime fills them from the attributes the element carries at
+    // the time).
     if (pseudo === P.PE_NONE && hintSlots[at]) {
       const sel: Selector = { tag: null, id: null, root: false, classes: [], states: 0, nthStart: [], nthEnd: [], attrs: [], nots: [], has: [], chain: [], specificity: 0, pseudo: P.PE_NONE, pseudoName: "", text: "[attrs]" };
-      const slotRule: CssRule = { selectors: [], decls: [], order: -1, origin: "author", file: htmlFile, line: srcLine, col: srcCol, media: "", layer: -1, container: "", scope: "", starting: false };
+      const slotRule: CssRule = { selectors: [], decls: [], order: -1, origin: "author", file: htmlFile, line: srcLine, col: srcCol, media: "", layer: LAYER_HINT, container: "", scope: "", starting: false };
       cands.push({ sel, rule: slotRule, decls: [], important: false, rank: rankOf(slotRule, false, 0), hint: true });
     }
 
