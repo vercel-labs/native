@@ -60,10 +60,18 @@ function withAlpha(color: number, alpha: number): number {
   return (color & 0xffffff00) + Math.max(0, Math.min(255, Math.round(a * Math.max(0, Math.min(1, alpha)))));
 }
 
+/** The stops of a gradient as the host's definition writes them, at the alpha they were last
+ *  drawn with. A picture draws every shape that uses one gradient at the same alpha, so the text is
+ *  made once per gradient rather than once per shape. */
+const stopTexts: WeakMap<number[], { alpha: number; text: string }> = new WeakMap();
+
 /** The stops of a host gradient definition, each colour's alpha scaled by `alpha`. */
 function stopText(stops: number[], alpha: number): string {
+  const hit = stopTexts.get(stops);
+  if (hit !== undefined && hit.alpha === alpha) return hit.text;
   let out = "";
   for (let i = 0; i + 1 < stops.length; i += 2) out += ";" + withAlpha(stops[i], alpha) + "," + stops[i + 1];
+  stopTexts.set(stops, { alpha, text: out });
   return out;
 }
 

@@ -39,6 +39,7 @@ import { emitPath, viewMatrix, mul, IDENTITY, type PathSink } from "../shared/sv
 import { layoutText, type TextPiece } from "../shared/svg-text.ts";
 import { bboxOf, PAINT_GRADIENT, type SvgGradient } from "../shared/svg-paint.ts";
 import { drawGradient } from "./svg-paint.ts";
+import { releaseLater } from "./deferred-release.ts";
 
 /** One compiled SVG image, parsed and given a bitmap the first time it is drawn. */
 export interface SvgProgram {
@@ -59,6 +60,11 @@ export interface SvgProgram {
   canvas: number;
   pixelsW: number;
   pixelsH: number;
+  /** For a picture whose memory is bounded (a data: SVG a page set): asked for the bytes before the
+   *  bitmap grows (false refuses, and the picture isn't drawn), told when it shrinks or goes. */
+  reserve: ((bytes: number) => boolean) | null;
+  /** What the bitmap holds, in bytes, as last reserved. */
+  bitmapBytes: number;
 }
 
 /** Parses a compiled program; null for the empty string (an image that isn't an SVG). */
@@ -82,8 +88,42 @@ export function parseSvgProgram(program: string): SvgProgram | null {
     w: data[0], h: data[1], has: data[2],
     view: hasView ? [data[4], data[5], data[6], data[7]] : null,
     align: data[8], slice: data[9] !== 0, records: data[10], gradients, recordsAt: i,
-    data, canvas: -1, pixelsW: 0, pixelsH: 0,
+    data, canvas: -1, pixelsW: 0, pixelsH: 0, reserve: null, bitmapBytes: 0,
   };
+}
+
+// Bitmaps programs no longer need. The host has no call that destroys a canvas, so a program that
+// is dropped (a data: SVG that fell out of the runtime's cache, or a table that was replaced)
+// hands its canvas back here, shrunk to one pixel so the host frees its pixels, and the next
+// program rasterized takes it rather than asking the host for another one. The number of canvases
+// the host holds for SVG images is then the most programs ever drawn at once, not the number of
+// pictures a page has ever set.
+const spareCanvases: number[] = [];
+
+/**
+ * Gives a program's bitmap back for another program to use; the program itself may still be
+ * drawn, and takes a bitmap again if it is. The frame that drew the picture still names the bitmap,
+ * so it only goes back once a later full paint has recorded over that list (see
+ * deferred-release.ts): a canvas resized or handed to another picture before then would paint the
+ * wrong one in the earlier picture's place.
+ */
+export function releaseSvgProgram(p: SvgProgram): void {
+  if (p.reserve !== null && p.bitmapBytes > 0) p.reserve(-p.bitmapBytes);
+  p.bitmapBytes = 0;
+  if (p.canvas < 0) return;
+  const canvas = p.canvas;
+  p.canvas = -1;
+  p.pixelsW = 0;
+  p.pixelsH = 0;
+  releaseLater(() => {
+    hostCanvasResize(canvas, 1, 1);
+    spareCanvases.push(canvas);
+  });
+}
+
+/** How many bitmaps are waiting to be reused: what a test reads. */
+export function spareSvgCanvases(): number {
+  return spareCanvases.length;
 }
 
 // The host path calls are the sink a record's path operations replay into; the id is the bitmap
@@ -254,8 +294,21 @@ function rasterizeFitted(p: SvgProgram, fit: number[], w: number, h: number, alp
     ph = Math.max(1, Math.ceil(ph * shrink));
     fit = [fit[0] * shrink, fit[1] * shrink, fit[2] * shrink, fit[3] * shrink, fit[4] * shrink, fit[5] * shrink];
   }
+  // A bounded picture reserves its bitmap before it is made or grown, and gives back what a smaller
+  // one no longer needs.
+  const bytes = pw * ph * 4;
+  if (p.reserve !== null && bytes !== p.bitmapBytes) {
+    if (!p.reserve(bytes - p.bitmapBytes)) return -1;
+    p.bitmapBytes = bytes;
+  }
   if (p.canvas < 0) {
-    p.canvas = hostCanvasCreate(pw, ph);
+    const spare = spareCanvases.pop();
+    if (spare === undefined) {
+      p.canvas = hostCanvasCreate(pw, ph);
+    } else {
+      p.canvas = spare;
+      hostCanvasResize(spare, pw, ph);
+    }
   } else if (pw !== p.pixelsW || ph !== p.pixelsH) {
     hostCanvasResize(p.canvas, pw, ph);
   }

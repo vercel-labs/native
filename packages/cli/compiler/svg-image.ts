@@ -26,13 +26,15 @@
 import { readFileSync } from "node:fs";
 import type { Diagnostics } from "./diagnostics.ts";
 import { parseHtml, type HElement } from "./html.ts";
-import { compileDeclarations, type Decl } from "./css.ts";
+import { compileDeclarations } from "./css/declarations.ts";
+import type { Decl } from "./css/types.ts";
 import * as P from "../shared/props.ts";
 import { mul, invert, transformOps, parseTransform, parseViewBox, parseAspectRatio, shapePath, viewMatrix,
   localName, numList, svgLengths, type AttrGet } from "../shared/svg.ts";
 import { bboxOf, PAINT_GRADIENT, parseGradient, paintUrlIndex, type GradientLookup, type SvgGradient } from "../shared/svg-paint.ts";
 import { GENERIC_FAMILIES, genericFamily, type FontContext } from "../shared/css/types.ts";
 import { dashRows } from "../shared/css/dasharray.ts";
+import { markInternTables, rollbackInternTables } from "../shared/css/rows.ts";
 import { anchorOf } from "../shared/svg-text.ts";
 
 /** Attributes that paint an SVG element, as a zero-specificity declaration before style="". */
@@ -62,6 +64,97 @@ interface Ctx {
   byId: Map<string, HElement>;
   /** How deep a chain of <use> elements is, so a cycle stops instead of recursing forever. */
   useDepth: number;
+  /** How much <use> references have drawn so far, across the whole file (see charge): a depth
+   *  limit alone still lets each level reference the one below it many times, which multiplies. */
+  useExpanded: number;
+  /** How much of the tree the compile has walked in all, references, clip paths and bounding
+   *  boxes included (see charge). */
+  walked: number;
+  /** How many numbers the program holds so far: every record, each with its own copy of the clip
+   *  paths it inherits, and the gradient table (see emit). */
+  emitted: number;
+  /** The gradients read so far, by id (null for an id that names none), and the table index each
+   *  gradient got at each opacity: a gradient a thousand shapes use is read and added once. */
+  gradients: Map<string, SvgGradient | null>;
+  gradientUses: Map<string, number>;
+}
+
+/** The most a file's <use> references may draw in all, in elements (an element with long
+ *  attributes or text counts once per 64 characters of them, so a reference to one huge path
+ *  costs what it parses). A real icon sheet reuses a symbol a few hundred times. */
+export const MAX_USE_EXPANSION = 20000;
+
+/** The most elements the compile of one file may walk in all, by the same measure: a clip path or
+ *  a group's bounding box is walked again for every element that needs it. */
+export const MAX_SVG_WALK = 2_000_000;
+
+/** The most numbers one file's draw program may hold. A record carries its own copy of every clip
+ *  path it inherits, so nested clips multiply what each shape costs. */
+export const MAX_SVG_PROGRAM_NUMBERS = 4_000_000;
+
+/** Thrown when a file is past one of the budgets above: the compile stops at once, and the file is
+ *  a broken image rather than a partly drawn one. */
+class SvgBudgetError extends Error {}
+
+/** What one element costs to walk: 1, plus 1 per 64 characters of its attributes and direct
+ *  text, and 1 for each processing instruction among its children (a walk of the element looks at
+ *  them, and a reference walks the element again on every use). Measured once per element. */
+const useWeights = new WeakMap<HElement, number>();
+function useWeight(el: HElement): number {
+  let weight = useWeights.get(el);
+  if (weight === undefined) {
+    let chars = 0;
+    let instructions = 0;
+    for (const value of el.attrs.values()) chars += value.length;
+    for (const kid of el.children) {
+      if (kid.kind === "pi") instructions++;
+      else if (kid.kind === "text") chars += kid.text.length;
+    }
+    weight = 1 + Math.floor(chars / 64) + instructions;
+    useWeights.set(el, weight);
+  }
+  return weight;
+}
+
+/**
+ * Charges an element the compile is about to walk, whether it draws it, measures it for a bounding
+ * box or collects it into a clip path or a text: to the file's walk budget always, and to its
+ * reference budget too when a <use> reference is what reached it. Throws once either is spent.
+ */
+function charge(ctx: Ctx, el: HElement): void {
+  const weight = useWeight(el);
+  ctx.walked += weight;
+  if (ctx.useDepth > 0) ctx.useExpanded += weight;
+  if (ctx.walked > MAX_SVG_WALK || ctx.useExpanded > MAX_USE_EXPANSION) throw new SvgBudgetError();
+}
+
+/** Charges `units` of walking that isn't an element drawn (a gradient's lookups and stops). */
+function chargeWalk(ctx: Ctx, units: number): void {
+  ctx.walked += units;
+  if (ctx.walked > MAX_SVG_WALK) throw new SvgBudgetError();
+}
+
+/** Charges `count` numbers the program is about to hold, before they are made; throws once the
+ *  file is past its program budget. */
+function emit(ctx: Ctx, count: number): void {
+  ctx.emitted += count;
+  if (ctx.emitted > MAX_SVG_PROGRAM_NUMBERS) throw new SvgBudgetError();
+}
+
+/** Appends `items` to `out` one at a time: a long path is more numbers than a call can take as
+ *  spread arguments. */
+function append(out: number[], items: readonly number[]): void {
+  for (let i = 0; i < items.length; i++) out.push(items[i]!);
+}
+
+/** How many numbers a record's copies of its clip paths take (see clipNumbers). */
+function clipSize(clips: ClipShape[]): number {
+  let size = 0;
+  for (const c of clips) {
+    size += 2;
+    for (const part of c.parts) size += part.ops.length;
+  }
+  return size;
 }
 
 /** The paint state that inherits down the tree, plus the element's own opacity. */
@@ -140,6 +233,7 @@ function clipRef(el: HElement): string {
 function contentBBox(el: HElement, ctx: Ctx): number[] {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   const walk = (node: HElement, m: number[]): void => {
+    charge(ctx, node);
     const name = localName(node.tag);
     const t = node.attrs.get("transform");
     const m2 = t !== undefined && t.trim() !== "" ? mul(m, parseTransform(t)) : m;
@@ -178,6 +272,7 @@ function withClips(el: HElement, m: number[], clips: ClipShape[], ctx: Ctx,
   const rule = (target.attrs.get("clip-rule") ?? "").trim().toLowerCase() === "evenodd" ? 1 : 0;
   const parts: ClipPart[] = [];
   const walk = (node: HElement, mm: number[]): void => {
+    charge(ctx, node);
     const name = localName(node.tag);
     const t = node.attrs.get("transform");
     const m2 = t !== undefined && t.trim() !== "" ? mul(mm, parseTransform(t)) : mm;
@@ -273,25 +368,48 @@ export function compileSvgImage(file: string, diags: Diagnostics): SvgImage | nu
       const name = localName(el.tag);
       return name === "lineargradient" ? 0 : name === "radialgradient" ? 1 : null;
     },
+    // A gradient's attributes are read through its href chain, one lookup per attribute and link:
+    // each lookup is charged, and the element itself once by its size, before anything is parsed.
     attrs: (id) => {
       const el = byId.get(id);
-      return el === undefined ? null : (name: string) => el.attrs.get(name) ?? null;
+      chargeWalk(ctx, 1);
+      if (el === undefined) return null;
+      if (!attrsCharged.has(el)) {
+        attrsCharged.add(el);
+        chargeWalk(ctx, useWeight(el));
+      }
+      return (name: string) => el.attrs.get(name) ?? null;
     },
-    stops: (id) => {
+    // An element's stops are read once whatever names them (gradients that inherit one element's
+    // stops through href share the list, an empty one included), and every child looked at on the
+    // way is charged, stop or not, before the list is made.
+    stops: (id, limit) => {
+      const cached = stopLists.get(id);
+      if (cached !== undefined) return cached;
       const el = byId.get(id);
       const out: ((name: string) => string | null)[] = [];
-      if (el === undefined) return out;
-      for (const kid of el.children) {
-        if (kid.kind === "element" && localName(kid.tag) === "stop") {
-          out.push((name: string) => kid.attrs.get(name) ?? null);
+      if (el !== undefined) {
+        for (const kid of el.children) {
+          if (out.length >= limit) break;
+          if (kid.kind !== "element") {
+            chargeWalk(ctx, 1);
+            continue;
+          }
+          chargeWalk(ctx, useWeight(kid));
+          if (localName(kid.tag) === "stop") out.push((name: string) => kid.attrs.get(name) ?? null);
         }
       }
+      stopLists.set(id, out);
       return out;
     },
   };
+  const stopLists: Map<string, ((name: string) => string | null)[]> = new Map();
+  const attrsCharged: Set<HElement> = new Set();
   const paintIds: string[] = [];
+  const paintIndex: Map<string, number> = new Map();
   const ctx: Ctx = {
-    file, diags, vw, vh, paintIds, lookup, grads: [], gradCount: 0, gradAt: new Map(), byId, useDepth: 0,
+    file, diags, vw, vh, paintIds, lookup, grads: [], gradCount: 0, gradAt: new Map(), byId, useDepth: 0, useExpanded: 0,
+    walked: 0, emitted: 0, gradients: new Map(), gradientUses: new Map(),
     // The file's declarations name no app resources: a paint server is the only one it has.
     fonts: {
       family: (name) => genericFamily(name) ?? P.FF_SYSTEM,
@@ -306,15 +424,32 @@ export function compileSvgImage(file: string, diags: Diagnostics): SvgImage | nu
       areaList: () => -1,
       filter: () => -1,
       paint: (id) => {
-        const at = paintIds.indexOf(id);
-        if (at >= 0) return at;
+        const at = paintIndex.get(id);
+        if (at !== undefined) return at;
         paintIds.push(id);
+        paintIndex.set(id, paintIds.length - 1);
         return paintIds.length - 1;
       },
     },
   };
   const body: number[] = [];
-  const records = draw(svg, INITIAL, [1, 0, 0, 1, 0, 0], 1, body, ctx);
+  let records: number;
+  // The file's style="" attributes and presentation attributes go through the page's own CSS
+  // parser, which interns what it parses (a dash pattern, a calc() expression, a transform) in
+  // tables the whole process shares. The program keeps none of those ids: every value is resolved
+  // into it here. So whatever the compile interned is taken back when it ends, refused or not, and
+  // a page that sets a stream of SVG images grows none of the tables its own styles use.
+  const mark = markInternTables();
+  try {
+    records = draw(svg, INITIAL, [1, 0, 0, 1, 0, 0], 1, body, ctx);
+  } catch (error) {
+    if (!(error instanceof SvgBudgetError)) throw error;
+    diags.warn(file, 1, 1, "this SVG image draws more than one image may (its references, clip paths or shapes " +
+      "are too many or too large), so it is left undrawn");
+    return null;
+  } finally {
+    rollbackInternTables(mark);
+  }
   const out: number[] = [number(iw), number(ih), has, program === null ? 0 : 1,
     ...(program === null ? [0, 0, 0, 0] : program), align, slice ? 1 : 0, records, ctx.gradCount,
     ...ctx.grads, ...body];
@@ -404,6 +539,10 @@ function styleAt(el: HElement, inherited: State, ctx: Ctx): Styled {
 
 function draw(el: HElement, inherited: State, m: number[], alpha: number, out: number[], ctx: Ctx): number {
   const name = localName(el.tag);
+  // Everything a reference draws counts against the file's budget, however it is nested, and a
+  // walk that finds nothing to draw (a `defs`, a `title`) is still a visit: charging only what
+  // paints would let a file of empty elements referenced again and again cost nothing to walk.
+  charge(ctx, el);
   if (SKIPS.has(name)) return 0;
   const get: AttrGet = (n) => el.attrs.get(n) ?? null;
   const style = styleAt(el, inherited, ctx);
@@ -432,13 +571,18 @@ function draw(el: HElement, inherited: State, m: number[], alpha: number, out: n
   if (name === "text") {
     const pieces = collectPieces(el, s, ctx);
     if (pieces.length === 0) return 0;
-    out.push(1, ...m2.map(number), number(a), anchorOf(attrOrStyle(el, "text-anchor")),
-      s.clips.length, ...clipNumbers(s.clips, m2), pieces.length);
+    let size = 11 + clipSize(s.clips);
+    for (const p of pieces) size += 13 + p.text.length;
+    emit(ctx, size);
+    out.push(1, ...m2.map(number), number(a), anchorOf(attrOrStyle(el, "text-anchor")), s.clips.length);
+    clipNumbers(s.clips, m2, out);
+    out.push(pieces.length);
     for (const p of pieces) {
       const chars = Array.from(p.text, (c) => c.codePointAt(0) ?? 0);
       out.push(p.x === null ? 0 : 1, number(p.x ?? 0), p.y === null ? 0 : 1, number(p.y ?? 0),
         number(p.dx), number(p.dy), number(p.size), p.font, p.fill, p.stroke, number(p.width),
-        number(p.alpha), chars.length, ...chars);
+        number(p.alpha), chars.length);
+      append(out, chars);
     }
     return 1;
   }
@@ -453,21 +597,30 @@ function draw(el: HElement, inherited: State, m: number[], alpha: number, out: n
   // The clip paths' operations go into the record in this shape's own user space, so the
   // runtime clips and draws under one transform. Each clip is one path, and the runtime
   // intersects them in the order they are nested in.
+  // The record's size is known before any of it is made: the budget is charged first.
+  emit(ctx, 19 + s.dash.length + clipSize(s.clips) + ops.length);
   out.push(0, ...m2.map(number), fill, stroke,
-    number(width), s.cap, s.join, s.dash.length, number(s.dashOffset), ...s.dash.map(number),
-    s.rule, number(a), s.clips.length, ...clipNumbers(s.clips, m2), ops.length, ...ops.map(number));
+    number(width), s.cap, s.join, s.dash.length, number(s.dashOffset));
+  append(out, s.dash.map(number));
+  out.push(s.rule, number(a), s.clips.length);
+  clipNumbers(s.clips, m2, out);
+  out.push(ops.length);
+  for (let i = 0; i < ops.length; i++) out.push(number(ops[i]!));
   return 1;
 }
 
-/** A record's clip paths: each one's rule and its operations, in the record's own user space. */
-function clipNumbers(clips: ClipShape[], m2: number[]): number[] {
-  const out: number[] = [];
+/** Appends a record's clip paths to `out`: each one's rule and its operations, in the record's
+ *  own user space. */
+function clipNumbers(clips: ClipShape[], m2: number[], out: number[]): void {
   for (const c of clips) {
-    const clipOps: number[] = [];
-    for (const part of c.parts) clipOps.push(...transformOps(part.ops, mul(invert(m2), part.m)));
-    out.push(c.rule, clipOps.length, ...clipOps.map(number));
+    let count = 0;
+    for (const part of c.parts) count += part.ops.length;
+    out.push(c.rule, count);
+    for (const part of c.parts) {
+      const ops = transformOps(part.ops, mul(invert(m2), part.m));
+      for (let i = 0; i < ops.length; i++) out.push(number(ops[i]!));
+    }
   }
-  return out;
 }
 
 /** One stretch of text in a record: where the pen starts for it, and how it is drawn. */
@@ -550,6 +703,7 @@ function collectPieces(el: HElement, s: State, ctx: Ctx): Piece[] {
       if (kid.kind === "pi") continue;
       const name = localName(kid.tag);
       if (name !== "tspan" && name !== "a" && name !== "text") continue;
+      charge(ctx, kid);
       const inner = styleAt(kid, st, ctx);
       if (inner.hidden) continue;
       visit(kid, inner.s, alpha * inner.opacity);
@@ -577,6 +731,8 @@ function drawUse(el: HElement, s: State, m: number[], alpha: number, out: number
   const name = localName(target.tag);
   let count = 0;
   ctx.useDepth++;
+  // The referenced element itself is drawn once per reference, symbol roots included.
+  charge(ctx, target);
   if (name === "symbol" || name === "svg") {
     const w = absLen(el.attrs.get("width")) ?? absLen(target.attrs.get("width")) ?? ctx.vw;
     const h = absLen(el.attrs.get("height")) ?? absLen(target.attrs.get("height")) ?? ctx.vh;
@@ -608,11 +764,29 @@ function paintRecord(ctx: Ctx, value: number, opacity: number): number {
   if (value > P.PAINT_URL) return painted(value, opacity);
   const id = ctx.paintIds[paintUrlIndex(value)];
   if (id === undefined) return P.PAINT_NONE;
-  const kind = ctx.lookup.kind(id);
-  if (kind === null) return P.PAINT_NONE;
-  const g = parseGradient(kind, id, ctx.lookup, ctx.vw, ctx.vh);
+  // Each use costs its lookup; the gradient itself is read once per file, whatever uses it, and
+  // what reading it walks is charged as it goes (see the lookup in compileSvgImage), a read that
+  // finds no gradient included.
+  chargeWalk(ctx, 1);
+  let g = ctx.gradients.get(id);
+  if (g === undefined) {
+    const kind = ctx.lookup.kind(id);
+    g = kind === null ? null : parseGradient(kind, id, ctx.lookup, ctx.vw, ctx.vh);
+    ctx.gradients.set(id, g);
+    // Turning the stops into the gradient's own list is work of its own.
+    if (g !== null) chargeWalk(ctx, g.stops.length / 2);
+  }
   if (g === null) return P.PAINT_NONE;
-  return PAINT_GRADIENT - gradientIndex(ctx, g, opacity);
+  const key = id + "|" + opacity;
+  let index = ctx.gradientUses.get(key);
+  if (index === undefined) {
+    index = gradientIndex(ctx, g, opacity);
+    ctx.gradientUses.set(key, index);
+  }
+  // The table holds the gradient once, but every record that paints with it hands the host its
+  // stops again when the picture is drawn: that work is the record's, so the record is charged it.
+  emit(ctx, g.stops.length);
+  return PAINT_GRADIENT - index;
 }
 
 /** The index of a gradient in the program's table, adding it when it isn't there yet. */
@@ -627,8 +801,9 @@ function gradientIndex(ctx: Ctx, g: SvgGradient, opacity: number): number {
   const key = row.join(",");
   const hit = ctx.gradAt.get(key);
   if (hit !== undefined) return hit;
+  emit(ctx, row.length);
   ctx.gradAt.set(key, ctx.gradCount);
-  ctx.grads.push(...row);
+  append(ctx.grads, row);
   return ctx.gradCount++;
 }
 

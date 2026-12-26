@@ -943,7 +943,8 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `x`/`y`/`dx`/`dy`, `font-family`, `font-size`, `font-weight`, `font-style`, `fill`, `stroke` and the rest of the paint properties,
   so one text can mix sizes and colours. `text-anchor` (`start`, `middle`, `end`) moves a run of text to its anchor point. The glyphs
   follow the element's `transform` and are clipped by its `clip-path` like a shape.
-- **SVG images:** a local `.svg` file named by an `<img src>` or a CSS `url()` (in a stylesheet or a `style=""` attribute) is compiled at build
+- **SVG images:** a local `.svg` file or a `data:image/svg+xml` URL (base64, or URL-encoded as in
+  `data:image/svg+xml,%3Csvg…` and `data:image/svg+xml;utf8,<svg…>`) named by an `<img src>` or a CSS `url()` (in a stylesheet or a `style=""` attribute) is compiled at build
   time into a draw program — the same geometry and paint the inline `<svg>` painter draws, so the shapes, groups, transforms, the path grammar,
   `viewBox` with `preserveAspectRatio`, `fill`/`stroke`/their opacities/`stroke-width`/`stroke-linecap`/`stroke-linejoin`/`stroke-dasharray`/`stroke-dashoffset`/`fill-rule`/`opacity`
   the gradients those paints name (`url(#id)`), `<use>`/`<symbol>` references, `clip-path`/`<clipPath>` clipping and `<text>` with its
@@ -1170,7 +1171,14 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `.app`'s Resources on macOS, a `<executable>.resources` directory beside the executable elsewhere. Each keeps the
   place it had in the app, so a page-relative URL still names it; two files with the same name in different
   directories stay apart, a query or fragment in a URL is not part of the file's name, and a `data:` image gets a
-  file of its own. A `public` directory beside the page is the site root, as it is in the web's build tools: every
+  file of its own — decoded while the build runs (base64 or percent-encoded), or when a script assigns one to
+  an `<img>` or a background, a border image, a mask or a cursor at run time. The build and the runtime accept the
+  same URLs: a payload of up to 16 MiB, a PNG, JPEG, GIF, BMP, WebP, ICO or AVIF whose header declares at most
+  16384 pixels a side and 32 Mi pixels in all (every GIF frame together; bytes that are none of these formats are no
+  image), base64 whose padding (when present) completes its last quantum, and for
+  an SVG a document whose root element is `<svg>`; anything else leaves the image unloaded. A page keeps the
+  64 data: URLs its scripts set most recently, up to 256 MiB of decoded pictures; an image still showing one that
+  fell out keeps its picture. A `public` directory beside the page is the site root, as it is in the web's build tools: every
   file in it is copied to the bundle's root as it is, so a URL a script builds at run time (`cover.src =
   "/covers/" + name`) names one. A dev build keeps the source paths and copies nothing; its `/` URLs resolve
   against `public/`. `srcset` selection isn't implemented yet,

@@ -311,11 +311,12 @@ const paintLookup: GradientLookup = {
     const el = ids === null ? undefined : ids.get(id);
     return el === undefined ? null : (name: string) => el.getAttribute(name);
   },
-  stops(id: string) {
+  stops(id: string, limit: number) {
     const el = ids === null ? undefined : ids.get(id);
     const out: ((name: string) => string | null)[] = [];
     if (el === undefined) return out;
     for (const kid of el.kids) {
+      if (out.length >= limit) break;
       // The guard comes first: a text node is not an Element, and a downcast is checked.
       if (!kid.isElementNode) continue;
       const stop = kid as Element;

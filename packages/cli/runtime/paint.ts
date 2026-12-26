@@ -27,6 +27,7 @@ import { hasMask, pushMask } from "./mask.ts";
 import { hostFocusRingColor } from "./host.ts";
 import { hostPaintIndex, hostPaintReplay } from "./host.ts";
 import { retained, noteSpecial, beginFullPaint, endFullPaint, damagedPaint, referencePaint } from "./retained.ts";
+import { beginReleasePaint, flushReleases } from "./deferred-release.ts";
 import { systemColorValue } from "./system-colors.ts";
 import { registeredHighlights } from "./highlights.ts";
 import { targetTextSpan } from "./target-text.ts";
@@ -4511,6 +4512,7 @@ function recordFull(root: Node, present: boolean): void {
   if (present) {
     if (damageVerify.on) referencePaint();
     else beginFullPaint();
+    beginReleasePaint();
   } else {
     referencePaint();
   }
@@ -4535,6 +4537,7 @@ function recordFull(root: Node, present: boolean): void {
     hostPaintReplay(0, replayAllCount);
     hostPresent(widthOf(root), heightOf(root));
     endFullPaint();
+    flushReleases();
     endSelectionPaint();
     return;
   }
@@ -4565,6 +4568,7 @@ function recordFull(root: Node, present: boolean): void {
     hostPresent(widthOf(root), heightOf(root));
     endOwnRecord();
     endFullPaint();
+    flushReleases();
   }
   endSelectionPaint();
 }

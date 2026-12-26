@@ -8,7 +8,8 @@ import { inputIndexAt } from "../layout.ts";
 import { rangeValueAt } from "../controls.ts";
 import { hitTest, topLayerOrigin, caret, textAreaIndexAt, dateSegmentAtPoint, dateIconContains } from "../paint.ts";
 import { openDatePicker, datePickerPress, datePickerRelease, datePickerContains, isDatePickerOpen } from "../date-picker.ts";
-import { hostSetCursor, hostSetCursorImage, MOD_META, MOD_SHIFT, MOD_ALT, MOD_CTRL } from "../host.ts";
+import { hostImageFailed, hostImageReady, hostSetCursor, hostSetCursorImage, MOD_META, MOD_SHIFT, MOD_ALT, MOD_CTRL } from "../host.ts";
+import { holdImagePath, imageFileId, imageFilePath, whenImageReady } from "../images.ts";
 import { appRegionAt, dragWindow } from "./titlebar.ts";
 import { selectPopupPointerDown, selectPopupPointerMove, selectPopupPointerUp } from "../select-popup.ts";
 import { beginSelectionAt, endSelectionDrag, extendSelectionTo, selectParagraphAt, selectWordAt } from "../selection.ts";
@@ -20,7 +21,8 @@ import { showContextMenu } from "../menus.ts";
 
 export const pointer = {
   hovered: [] as Node[], pressed: null as Node | null, down: false, cursor: -1,
-  /** The image cursor the pointer shows: its IMAGE_FILES id and hotspot, or -1 for a keyword. */
+  /** The image cursor the pointer shows: the host's id for its decoded picture and its hotspot,
+   *  or -1 for a keyword. */
   cursorImage: -1, cursorX: 0, cursorY: 0,
   /** Where the pointer last was, and the modifiers it last carried, for the boundary events a
    *  crossing sends when the code that answers it also moves the window or scrolls the page. */
@@ -146,23 +148,53 @@ export function updateHover(target: Node | null): void {
   updateCursor(target);
 }
 
+/** The element the cursor was last updated for, and a cursor image whose decode is still running:
+ *  when it lands the cursor is updated again, for whatever is under the pointer then. */
+let cursorTarget: Node | null = null;
+let pendingCursorImage = -1;
+/** Stops the wait for that decode, when the cursor asks for another picture first. */
+let cancelCursorWait: (() => void) | null = null;
+
 /** Shows the cursor `target` asks for, when it differs from the one the pointer already shows. */
 function updateCursor(target: Node | null): void {
+  cursorTarget = target;
   const cursor = target !== null ? target.sv[P.P_CURSOR] : P.C_DEFAULT;
   // A `cursor: url(…)` image wins over the keyword; its hotspot is in the image's pixels.
-  const image = target !== null ? target.sv[P.P_CURSOR_IMAGE] : -1;
+  // The style holds an image handle (see images.ts); the host makes a cursor from its own decode of
+  // that file, so the handle is resolved to that decode here. One that names nothing any more (a
+  // dropped data: URL) or a file the host can't decode leaves the keyword cursor, as a browser
+  // falls back when a cursor image can't load.
+  const handle = target !== null ? target.sv[P.P_CURSOR_IMAGE] : -1;
+  const decode = handle >= 0 ? imageFileId(handle, true) : -1;
+  // A host that decodes on a thread of its own has no pixels for a cursor until the decode lands:
+  // the keyword cursor shows until then, and the image once it is there.
+  const pending = decode >= 0 && hostImageReady(decode) === 0;
+  if (pending && pendingCursorImage !== decode) {
+    if (cancelCursorWait !== null) cancelCursorWait();
+    pendingCursorImage = decode;
+    cancelCursorWait = whenImageReady(decode, () => {
+      if (pendingCursorImage !== decode) return;
+      pendingCursorImage = -1;
+      cancelCursorWait = null;
+      updateCursor(cursorTarget);
+    });
+  }
+  const image = decode >= 0 && !pending && hostImageFailed(decode) === 0 ? decode : -1;
   const hx = target !== null ? target.sv[P.P_CURSOR_IMAGE_X] : 0;
   const hy = target !== null ? target.sv[P.P_CURSOR_IMAGE_Y] : 0;
   if (image >= 0) {
     if (image !== pointer.cursorImage || hx !== pointer.cursorX || hy !== pointer.cursorY) {
+      // The cursor holds its picture as an element does, so it stays while the cursor shows it.
+      holdImagePath(pointer, imageFilePath(handle));
       pointer.cursorImage = image;
       pointer.cursorX = hx;
       pointer.cursorY = hy;
       pointer.cursor = -1;
       hostSetCursorImage(image, hx, hy);
     }
-  } else if (cursor !== pointer.cursor) {
+  } else if (cursor !== pointer.cursor || pointer.cursorImage >= 0) {
     pointer.cursor = cursor;
+    holdImagePath(pointer, "");
     pointer.cursorImage = -1;
     hostSetCursor(cursor);
   }

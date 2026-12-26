@@ -48,7 +48,7 @@ import { runCommandHook } from "./command-hook.ts";
 import { ROW_GROUP, ROW_OPTION, closeSelectPopup, openSelectPopup, selectPopupSerial } from "./select-popup.ts";
 import type { SelectPopupRow } from "./select-popup.ts";
 import { isQuirks } from "./quirk.ts";
-import { decodedImageNow, imageId, imageSizeById, resolveImageSource, whenImageReady } from "./images.ts";
+import { decodedImageNow, holdImagePath, imageId, imageSizeById, resolveImageSource, svgProgramForPath, whenImageReady } from "./images.ts";
 import { borderBottom, borderTop, display, isReplaced, len, scriptScrollsX, scriptScrollsY, zeroIfNaN, padV } from "./layout/box-model.ts";
 import { appendedSubtreeStylesAlone, restyleForState, fontBoxHeight, fontBoxLeading, computeStyles, fontKey, lineAlign, lineHeightPx, selectorMatches, usedWritingMode } from "./style.ts";
 import { letterSpacingPx, spacingPx, textWidth, wordSpacingPx } from "./layout/text.ts";
@@ -5111,6 +5111,8 @@ export class Element extends Node {
     if (this.styleDecl !== null && this.styleDecl.present) copy.setStyleText(this.styleDecl.cssText);
     copy.hiddenFlag = this.hiddenFlag;
     copy.imagePath = this.imagePath;
+    // A copy shows the same picture, so it holds it as the original does.
+    holdImagePath(copy, copy.imagePath);
     // A copy matches the selectors at its new place in the tree, like a node made at runtime.
     copy.dynamic = true;
     copy.rulesStale = true;
@@ -6918,6 +6920,14 @@ export class HTMLImageElement extends HTMLElement {
   private loading = false;
   /** Counts the loads started: a load whose source was replaced has nothing to report. */
   private loadSerial = 0;
+  /** What holds the picture a load in flight is for (see holdImagePath in images.ts); the element
+   *  itself holds the one it shows. */
+  private readonly loadHold: object = {};
+  /** Stops the load in flight from waiting, when a newer source replaces it. */
+  private cancelLoad: (() => void) | null = null;
+  /** The intrinsic [width, height] of an SVG source, which is drawn from its compiled program
+   *  rather than decoded by the host (so it has no decoded id); null for any other source. */
+  private svgSize: number[] | null = null;
 
   /** The alternative text: the `alt` attribute, "" when it has none, as a browser reads it. */
   get alt(): string {
@@ -6950,6 +6960,11 @@ export class HTMLImageElement extends HTMLElement {
         return;
       }
       const path = resolveImageSource(this.source);
+      // An SVG's pixels are its compiled program, ready as soon as the source resolves to one.
+      if (path !== "" && svgProgramForPath(path) !== null) {
+        setTimeout(() => resolve(), 0);
+        return;
+      }
       const id = path === "" ? -1 : imageId(path, true);
       whenImageReady(id, (ok: boolean) => {
         if (ok && id >= 0) resolve();
@@ -6987,13 +7002,15 @@ export class HTMLImageElement extends HTMLElement {
 
   /** A browser's complete: no source, or the load has finished (or failed). */
   get complete(): boolean {
-    return this.source === "" || (!this.loading && this.decoded >= 0);
+    return this.source === "" || (!this.loading && (this.decoded >= 0 || this.svgSize !== null));
   }
 
   get naturalWidth(): number {
+    if (this.svgSize !== null) return this.svgSize[0];
     return this.decoded < 0 ? 0 : imageSizeById(this.decoded)[0];
   }
   get naturalHeight(): number {
+    if (this.svgSize !== null) return this.svgSize[1];
     return this.decoded < 0 ? 0 : imageSizeById(this.decoded)[1];
   }
 
@@ -7031,35 +7048,90 @@ export class HTMLImageElement extends HTMLElement {
    * error) once its pixels are ready: a browser paints an image only when it has decoded it.
    */
   private startLoad(): void {
-    if (this.source === "") return;
-    const path = resolveImageSource(this.source);
-    const id = path === "" ? -1 : imageId(path, true);
+    // Every new source supersedes the load before it, even an empty one, so a load still in
+    // flight for the old source never lands: it stops waiting now, so the picture it waited on can
+    // go (and a decode still running for it be cancelled) rather than stay pinned until it lands.
     const serial = ++this.loadSerial;
-    this.loading = true;
+    if (this.cancelLoad !== null) {
+      this.cancelLoad();
+      this.cancelLoad = null;
+    }
+    const wasSvg = this.svgSize !== null;
+    this.svgSize = null;
+    if (this.source === "") {
+      // No source: nothing is loading and nothing of the old picture is left to paint or report.
+      this.loading = false;
+      holdImagePath(this.loadHold, "");
+      this.dropLoadedImage();
+      return;
+    }
+    const path = resolveImageSource(this.source);
+    // The picture being loaded is held from now on, apart from the one the element still shows,
+    // so neither is released while the element may yet paint or report it.
+    holdImagePath(this.loadHold, path);
+    // An SVG is drawn from its compiled program, not decoded by the host: it has no image id, and
+    // its pixels are ready as soon as the program is. A data: SVG a script set was compiled into
+    // one by images.ts, so it loads and paints like a file the build resolved.
+    const program = path === "" ? null : svgProgramForPath(path);
+    const svg = program !== null;
+    const id = path === "" || svg ? -1 : imageId(path, true);
+    // An SVG is complete at once, with the size its program gives (300 by 150 for what the file
+    // leaves out, as a browser reports it); its load event still lands a turn later.
+    this.svgSize = program === null ? null : [program.w, program.h];
+    this.loading = !svg;
+    // A source that can't resolve has already failed, and one replacing an SVG must not go on
+    // painting the old program while it loads: either way the old picture goes now.
+    if (path === "" || (wasSvg && !svg)) this.dropLoadedImage();
     // A host that decoded the file as it answered has the pixels now, so the element reports them
     // at once: a WebGL texture uploaded from it in this same turn reads the picture rather than
     // the blank an image with no data leaves. The load itself still lands a turn later, as a
     // browser's does, so a listener added after the src still sees it.
-    const ready = path === "" ? -1 : decodedImageNow(path);
-    if (ready >= 0) {
-      this.decoded = ready;
+    const ready = path === "" || svg ? -1 : decodedImageNow(path);
+    if (ready >= 0 || svg) {
+      this.setDecoded(ready);
       this.imagePath = path;
+      holdImagePath(this, path);
       this.lOwnChanged = true;
       invalidateLayout(this);
     }
-    whenImageReady(id, (ok: boolean) => {
+    this.cancelLoad = whenImageReady(id, (ok: boolean) => {
       // A later src replaced this load, so this one never lands.
       if (serial !== this.loadSerial) return;
+      this.cancelLoad = null;
       this.loading = false;
-      this.decoded = ok && id >= 0 ? id : -1;
-      if (this.decoded >= 0) {
+      this.setDecoded(ok && id >= 0 ? id : -1);
+      if (svg || this.decoded >= 0) {
         // Paint and layout find the decoded image by the element's file, as a markup <img> does.
         this.imagePath = path;
+        holdImagePath(this, path);
         this.lOwnChanged = true;
         invalidateLayout(this);
+      } else {
+        // A failed load leaves a broken image, not the picture of the source it replaced.
+        this.dropLoadedImage();
       }
-      this.dispatchEvent(new Event(this.decoded >= 0 ? "load" : "error"));
+      // The load is over: the element holds what it shows, and nothing else.
+      holdImagePath(this.loadHold, "");
+      this.dispatchEvent(new Event(svg || this.decoded >= 0 ? "load" : "error"));
     });
+  }
+
+  /** Shows the host's decode `id` (-1 for none). */
+  private setDecoded(id: number): void {
+    this.decoded = id;
+  }
+
+  /** Forgets the picture an earlier load left: its decoded id, SVG size and the file paint and
+   *  layout draw, so complete and the natural size stop reporting it. */
+  private dropLoadedImage(): void {
+    this.setDecoded(-1);
+    this.svgSize = null;
+    holdImagePath(this, "");
+    if (this.imagePath !== "") {
+      this.imagePath = "";
+      this.lOwnChanged = true;
+      invalidateLayout(this);
+    }
   }
 }
 
@@ -11375,6 +11447,7 @@ function upgradeOne(el: Element, ctor: CustomElementConstructor): Element | null
   if (el.styleDecl !== null && el.styleDecl.present) made.setStyleText(el.styleDecl.cssText);
   made.hiddenFlag = el.hiddenFlag;
   made.imagePath = el.imagePath;
+  holdImagePath(made, made.imagePath);
   made.dynamic = el.dynamic;
   made.rulesStale = el.rulesStale;
   made.inlineDefault = el.inlineDefault;
