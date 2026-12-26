@@ -3,6 +3,7 @@
 // (shared/css/), so a script-set declaration and a style attribute compile alike.
 
 import { document, Element, Node, ShadowRoot } from "./dom.ts";
+import type { UsedTrack } from "./dom.ts";
 import { parseSelector, setStrictListArguments, splitTopLevel } from "../shared/css/selectors.ts";
 import { highlights } from "./highlights.ts";
 import * as P from "../shared/props.ts";
@@ -39,7 +40,7 @@ import { viewport } from "./viewport.ts";
 import { rowLength } from "./layout/box-model.ts";
 import { registerShadow, shadowList } from "./shadows.ts";
 import { areaList, lineNamesText, nameText, placementRow, registerAreaList, registerPlacement, registerTrackList, registerTrackName, trackList } from "./grid.ts";
-import type { TrackSize } from "./grid.ts";
+import type { Track, TrackSize } from "./grid.ts";
 import { registerBorderImageRow } from "./border-image.ts";
 import { paintUrlAt, registerPaintUrl } from "./svg-paint.ts";
 import { paintUrlIndex } from "../shared/svg-paint.ts";
@@ -422,6 +423,30 @@ function numberText(n: number): string {
   return r === 0 ? "0" : String(r);
 }
 
+/** The names two adjacent line-name sets give the line they share, each one once. */
+function lineNamesJoin(a: string[], b: string[]): string[] {
+  const out = a.slice();
+  for (const n of b) if (!out.includes(n)) out.push(n);
+  return out;
+}
+
+/**
+ * A resolved track listing: every used track as its px size, with the line names that separate
+ * them. The names of the lines either side of a track make up one bracketed set, and the names
+ * after the last track follow it (CSS Grid 1 §7.2.6).
+ */
+function usedTracksText(list: UsedTrack[]): string {
+  const parts: string[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const names = i === 0 ? list[0].names : lineNamesJoin(list[i - 1].endNames, list[i].names);
+    if (names.length > 0) parts.push("[" + names.join(" ") + "]");
+    parts.push(numberText(list[i].size) + "px");
+  }
+  const end = list[list.length - 1].endNames;
+  if (end.length > 0) parts.push("[" + end.join(" ") + "]");
+  return parts.join(" ");
+}
+
 function lengthText(v: number, u: number): string {
   if (u === P.U_PCT) return numberText(v) + "%";
   if (u === P.U_VW) return numberText(v) + "vw";
@@ -525,6 +550,20 @@ function hasLayoutBox(el: Node): boolean {
   }
   if (display === P.D_INLINE) return isReplaced(el);
   return true;
+}
+
+/**
+ * Whether the element is a grid container that layout has taken through the grid algorithm: a box
+ * of its own, in the document, laid out as a grid or with grid lanes. Only such a box has the used
+ * track sizes a track listing resolves to; every other element — detached, `display: none`,
+ * `display: contents`, or displaying as something else — reports the computed value instead
+ * (CSS Grid 1 §7.2.6).
+ */
+function hasUsedTracks(el: Node): boolean {
+  const display = el.sv[P.P_DISPLAY];
+  if (display !== P.D_GRID && display !== P.D_INLINE_GRID &&
+    display !== P.D_GRID_LANES && display !== P.D_INLINE_GRID_LANES) return false;
+  return el.isConnected && hasLayoutBox(el);
 }
 
 /**
@@ -989,20 +1028,53 @@ function trackSizeText(s: TrackSize): string {
   return s.u === P.U_AUTO ? "fit-content(auto)" : "fit-content(" + lengthText(s.v, s.u) + ")";
 }
 
-/** A grid track list as CSS text: `none`, or each track, a plain size standing for its own
- * minmax() (the way browsers print one). */
+/** A line-name set as CSS: `[a b]`, or nothing when the line has no names. */
+function lineNamesCss(names: string[] | undefined): string {
+  return names === undefined || names.length === 0 ? "" : "[" + names.join(" ") + "]";
+}
+
+/** The names on the line a track ends on: inside an `auto-fill`/`auto-fit` repetition they are the
+ *  names its last entry carries, which print before the `repeat()` closes. */
+function trackEndNames(t: Track): string[] | undefined {
+  const r = t.repeat;
+  if (r === undefined || r.entries.length === 0) return t.endNames;
+  return trackEndNames(r.entries[r.entries.length - 1]);
+}
+
+/** One track of a computed listing as CSS: the names on the line it starts on, then its size —
+ *  or, for an `auto-fill`/`auto-fit` repetition, the `repeat()` it was written as. */
+function trackCss(t: Track): string {
+  const names = lineNamesCss(t.names);
+  const prefix = names === "" ? "" : names + " ";
+  if (t.repeat !== undefined) {
+    const entries = t.repeat.entries;
+    const body = entries.map(trackCss).join(" ");
+    const end = entries.length === 0 ? "" : lineNamesCss(trackEndNames(entries[entries.length - 1]));
+    return prefix + "repeat(" + (t.repeat.fit ? "auto-fit" : "auto-fill") + ", " +
+      body + (end === "" ? "" : " " + end) + ")";
+  }
+  // A bare `<flex>` is minmax(auto, <flex>), which browsers print as the factor alone.
+  const a = t.min.kind === P.GT_AUTO && t.max.kind === P.GT_FR ? trackSizeText(t.max) : trackSizeText(t.min);
+  const b = trackSizeText(t.max);
+  return prefix + (a === b ? a : "minmax(" + a + ", " + b + ")");
+}
+
+/**
+ * A computed grid track list as CSS text: `none`, or each track as it was written, a plain size
+ * standing for its own minmax() (the way browsers print one), with the line names on the lines
+ * around them. An `auto-fill`/`auto-fit` repetition keeps its `repeat()`: how many copies fit is
+ * a used value, which only a laid-out grid reports (CSS Grid 1 §7.2.6).
+ */
 function trackText(id: number): string {
   const tracks = trackList(id);
   if (tracks === null) return "none";
   let out = "";
   for (const t of tracks) {
-    // A bare `<flex>` is minmax(auto, <flex>), which browsers print as the factor alone.
-    const a = t.min.kind === P.GT_AUTO && t.max.kind === P.GT_FR ? trackSizeText(t.max) : trackSizeText(t.min);
-    const b = trackSizeText(t.max);
     if (out !== "") out += " ";
-    out += a === b ? a : "minmax(" + a + ", " + b + ")";
+    out += trackCss(t);
   }
-  return out;
+  const end = lineNamesCss(tracks[tracks.length - 1].endNames);
+  return end === "" ? out : out + " " + end;
 }
 
 /** A `box-shadow` value as CSS text: `none`, or the shadows as color, offsets, blur, spread and
@@ -1368,17 +1440,16 @@ export class StyleDeclaration {
     }
     const corner = RADIUS_NAMES.indexOf(prop);
     if (corner >= 0) return this.cornerText(corner);
-    // A template with an `auto-fill` or `auto-fit` repeat prints the tracks the last layout
-    // resolved it to, since how many copies fit is only known once the box has been laid out.
+    // A grid container reports the tracks it used, each one in pixels and with the line names
+    // between them; that listing is the resolved value of a track listing (CSS Grid 1 §7.2.6,
+    // CSSOM resolved values). Only a box that is laid out as a grid has a used listing: an element
+    // with no box of its own, one outside the document, or one that lays out as anything else —
+    // a block it became after a `display` change, say — keeps its computed value.
     if (prop === "grid-template-columns" || prop === "grid-template-rows") {
       const id = P.propertyId(prop);
-      if (id >= 0 && this.el.su[id] === P.U_LIST) {
-        const list = trackList(this.el.sv[id]);
-        const repeats = list !== null && list.some((t) => t.repeat !== undefined);
-        const used = prop === "grid-template-columns" ? this.el.gridUsedCols : this.el.gridUsedRows;
-        if (repeats && used.length > 0) {
-          return used.map((px) => numberText(Math.round(px * 100) / 100) + "px").join(" ");
-        }
+      if (this.computed && id >= 0 && this.el.su[id] === P.U_LIST && hasUsedTracks(this.el)) {
+        const used = prop === "grid-template-columns" ? this.el.gridUsedColTracks : this.el.gridUsedRowTracks;
+        if (used !== null && used.length > 0) return usedTracksText(used);
       }
     }
     // One property, two slots: the block and inline alignments print as one pair.
