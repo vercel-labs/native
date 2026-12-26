@@ -74,7 +74,7 @@ import type { EventInit, PathItem, CustomEventInit } from "./events.ts";
 export { Event, CustomEvent, ErrorEvent, MessageEvent, trusted, eventTypeArg, eventInitArg, dictBool, dictString };
 export type { EventInit, PathItem, CustomEventInit };
 // The style-sheet classes a script builds and reads, re-exported with the DOM that owns them.
-export { CSSRule, CSSCounterStyleRule, CSSMediaRule, CSSStyleSheet, MediaList } from "./sheets.ts";
+export { CSSRule, CSSCounterStyleRule, CSSMediaRule, CSSNestedDeclarations, CSSStyleSheet, MediaList } from "./sheets.ts";
 
 // Public API of the style object; re-exported here so user code finds it with the DOM.
 export { getComputedStyle } from "./cssom.ts";

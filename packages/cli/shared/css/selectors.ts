@@ -92,6 +92,22 @@ export function splitTopLevel(s: string, sep: string): string[] {
   return out;
 }
 
+/** True when `text` names `:has(` outside every parenthesis, bracket and string. */
+function hasAtTopLevel(text: string): boolean {
+  let depth = 0;
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\") { i++; continue; }
+    if (quote !== "") { if (ch === quote) quote = ""; continue; }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === "(" || ch === "[") { depth++; continue; }
+    if (ch === ")" || ch === "]") { depth--; continue; }
+    if (depth === 0 && ch === ":" && text.slice(i + 1, i + 5).toLowerCase() === "has(") return true;
+  }
+  return false;
+}
+
 /** Index just past the bracket or parenthesis matching the one at `open`. */
 function findCloseOf(s: string, open: number): number {
   const opener = s[open];
@@ -310,6 +326,8 @@ function fragBuilds(frag: Frag, dom: boolean): boolean {
 /** Compounds scanned during the outer parse, so a nested argument is scanned once however many
  *  passes ask about it (the forgiving pass, the specificity pass and the build). */
 const scanMemo = new Map<string, Scan | null>();
+/** The memo keys whose compound is invalid rather than unsupported, so a memo hit reports it too. */
+const scanInvalid = new Set<string>();
 
 /** Parses a compound (no combinators) into simple selectors, :is()/:where() and :not(). */
 function scanCompound(text: string, inNot: boolean, allowPseudo: boolean = false, dom: boolean = false, shadow: boolean = false): Scan | null {
@@ -317,9 +335,19 @@ function scanCompound(text: string, inNot: boolean, allowPseudo: boolean = false
   // would have used can never be read as flags, nor flags as part of the text.
   const key = `${inNot ? 1 : 0}${allowPseudo ? 1 : 0}${dom ? 1 : 0}${shadow ? 1 : 0}${strictListArguments ? 1 : 0}:${text}`;
   const hit = scanMemo.get(key);
-  if (hit !== undefined) return hit;
-  if (scanMemo.size > 4096) scanMemo.clear();
+  if (hit !== undefined) {
+    if (scanInvalid.has(key)) parseSawInvalid = true;
+    return hit;
+  }
+  if (scanMemo.size > 4096) {
+    scanMemo.clear();
+    scanInvalid.clear();
+  }
+  const before = parseSawInvalid;
+  parseSawInvalid = false;
   const made = scanCompoundFresh(text, inNot, allowPseudo, dom, shadow);
+  if (parseSawInvalid) scanInvalid.add(key);
+  parseSawInvalid = before || parseSawInvalid;
   scanMemo.set(key, made);
   return made;
 }
@@ -469,6 +497,9 @@ function scanCompoundFresh(text: string, inNot: boolean, allowPseudo: boolean, d
           // A relative selector starts with an optional combinator, then a complex selector.
           const lead = /^([>+~])?\s*([\s\S]*)$/.exec(a);
           const body = lead === null ? "" : lead[2].trim();
+          // :has() can't be nested in :has() (Selectors 4 §4.5): a selector that writes one
+          // directly in the argument is invalid.
+          if (hasAtTopLevel(body)) { parseSawInvalid = true; return null; }
           const frag = body === "" ? null : scanFrag(body, dom, shadow);
           if (frag === null) return null;
           if (strictListArguments) {
