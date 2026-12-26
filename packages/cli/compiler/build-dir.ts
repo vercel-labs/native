@@ -6,14 +6,25 @@
 // anything is written and each write lands through a fresh exclusive temporary name and a rename.
 // A link found at a name the build is about to use is unlinked, never followed: what it pointed at
 // keeps its files.
+//
+// The directory and every directory below it that a build makes is 0700, and every file it writes
+// is 0600: what a build generates is for the user who ran it and nothing else on the machine. A
+// directory that is already there keeps the mode it has.
 
 import { randomUUID } from "node:crypto";
-import { copyFileSync, constants, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, constants, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { assertInsideOutput, lstatIfPresent, removeTree } from "./bundle.ts";
 
 /** The build directory's name in an app directory. */
 export const BUILD_DIR_NAME = ".native";
+
+/** The mode every directory a build makes gets: the build's own files are read by the user who ran
+ *  the build, and nothing else needs to reach them. */
+const DIRECTORY_MODE = 0o700;
+
+/** The mode every file a build writes under the build directory gets, for the same reason. */
+const FILE_MODE = 0o600;
 
 /** How many fresh temporary names a write tries before it gives up. */
 const TEMP_ATTEMPTS = 8;
@@ -31,7 +42,7 @@ function ensureDirectory(path: string): void {
     const held = lstatIfPresent(path);
     if (held === null) {
       try {
-        mkdirSync(path);
+        mkdirSync(path, { mode: DIRECTORY_MODE });
         return;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
@@ -88,10 +99,11 @@ function placeTemp(tmp: string, file: string): void {
 
 /**
  * The app's build directory, made when it is missing and checked before anything writes into it.
- * `.native` must be a real directory: a symbolic link (or a Windows junction, which Node reports
- * as one) or a file at that name is refused, because every later write would land wherever it
- * points. A link above the app directory is fine: a project under `/tmp` or `/var` reaches its
- * `.native` through the system's own links, and the directory still resolves to the app's own.
+ * A directory it makes is 0700, and one that is already there keeps the mode it has. `.native`
+ * must be a real directory: a symbolic link (or a Windows junction, which Node reports as one) or
+ * a file at that name is refused, because every later write would land wherever it points. A link
+ * above the app directory is fine: a project under `/tmp` or `/var` reaches its `.native` through
+ * the system's own links, and the directory still resolves to the app's own.
  */
 export function prepareBuildDir(appDir: string): string {
   const root = resolve(appDir);
@@ -99,7 +111,7 @@ export function prepareBuildDir(appDir: string): string {
   let held = lstatIfPresent(dir);
   if (held === null) {
     try {
-      mkdirSync(dir);
+      mkdirSync(dir, { mode: DIRECTORY_MODE });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
@@ -129,7 +141,7 @@ export function ensureBuildRoot(dir: string): string {
   const root = resolve(dir);
   const held = lstatIfPresent(root);
   if (held === null) {
-    mkdirSync(root, { recursive: true });
+    mkdirSync(root, { recursive: true, mode: DIRECTORY_MODE });
     return root;
   }
   if (held.isSymbolicLink() || !held.isDirectory()) {
@@ -162,10 +174,10 @@ export function ensureBuildSubdir(buildDir: string, rel: string): string {
   return path;
 }
 
-/** Writes `data` to `file` under the build directory, replacing what is there. The parent chain is
- *  made real first, a directory at the file's name is removed, and the bytes land through a fresh
- *  exclusive temporary name and a rename, so a link at the file's name is replaced rather than
- *  written through. */
+/** Writes `data` to `file` under the build directory, replacing what is there: the file is 0600.
+ *  The parent chain is made real first, a directory at the file's name is removed, and the bytes
+ *  land through a fresh exclusive temporary name and a rename, so a link at the file's name is
+ *  replaced rather than written through. */
 export function writeBuildFile(buildDir: string, file: string, data: string | Uint8Array): void {
   const root = resolve(buildDir);
   const dest = resolve(file);
@@ -175,7 +187,7 @@ export function writeBuildFile(buildDir: string, file: string, data: string | Ui
   ensureParentDir(buildDir, root, dirname(dest));
   const held = lstatIfPresent(dest);
   if (held !== null && held.isDirectory()) removeTree(dest);
-  const tmp = writeTemp(dest, (path) => writeFileSync(path, data, { flag: "wx" }));
+  const tmp = writeTemp(dest, (path) => writeFileSync(path, data, { flag: "wx", mode: FILE_MODE }));
   try {
     placeTemp(tmp, dest);
   } finally {
@@ -195,7 +207,12 @@ export function copyIntoBuildDir(buildDir: string, from: string, to: string): vo
   ensureParentDir(buildDir, root, dirname(dest));
   const held = lstatIfPresent(dest);
   if (held !== null && held.isDirectory()) removeTree(dest);
-  const tmp = writeTemp(dest, (path) => copyFileSync(from, path, constants.COPYFILE_EXCL));
+  const tmp = writeTemp(dest, (path) => {
+    copyFileSync(from, path, constants.COPYFILE_EXCL);
+    // A copy is made with the mode the umask leaves, not the source's: it is set here to the one a
+    // build's own file gets.
+    chmodSync(path, FILE_MODE);
+  });
   try {
     placeTemp(tmp, dest);
   } finally {

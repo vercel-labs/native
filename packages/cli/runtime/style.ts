@@ -38,7 +38,7 @@ import { containerMatches } from "./container.ts";
 import { hintDecls } from "./hints.ts";
 import { ADOPTED, getSheetFonts, refreshSheet, runtimeContainerRules, runtimeRulesExist, runtimeRulesReachBeyond, runtimeStyleQueryRules, setCompiledSheetMediaSink, setCompiledSheetOffSink, setCounterStyleSink, setSheetContent, sheetLayerRank, sheetLayerTotal } from "./sheets.ts";
 import type { CSSStyleSheet, SheetRule } from "./sheets.ts";
-import { registrationCount, registeredProperty, registrations } from "./registered.ts";
+import { registrationCount, registeredProperty, registrations, registrationVersion } from "./registered.ts";
 import { viewport } from "./viewport.ts";
 import { isQuirks } from "./quirk.ts";
 import { frameTimes } from "./frame-times.ts";
@@ -1230,11 +1230,39 @@ function resolveCustoms(raw: Map<string, string>, inherited: Map<string, string>
   return out;
 }
 
+/** The base the root starts from, which depends on the registrations alone. */
+const rootBase: { version: number; base: Map<string, string> | null } = { version: -1, base: null };
+
 /** The custom properties an element starts from: the parent's, less the ones a registration says
  * don't inherit, plus the initial value of every registered property nothing has set yet. An
- * unregistered custom property always inherits. */
-function baseCustoms(parent: Map<string, string> | null): Map<string, string> | null {
-  if (registrationCount() === 0) return parent;
+ * unregistered custom property always inherits.
+ *
+ * It depends only on the parent's map and the registrations, so it is made once and kept on the
+ * parent (`cbase`) for every child: a page that registers properties (Tailwind registers each
+ * `--tw-*` it uses) would otherwise copy the whole map for every element. A child that sets no
+ * custom property of its own holds that base, and a base made from it would hold the same entries,
+ * so the child keeps the parent's record and its own children read the base from it too. Nothing
+ * writes to a map once the style pass made it; an animation that writes one in place drops the
+ * record first (see customMapFor in animation.ts). */
+function baseCustoms(parent: Node | null): Map<string, string> | null {
+  const from = parent === null ? null : parent.cprops;
+  if (registrationCount() === 0) return from;
+  const version = registrationVersion();
+  if (parent === null || from === null) {
+    if (rootBase.version !== version || rootBase.base === null) {
+      rootBase.base = makeBase(null);
+      rootBase.version = version;
+    }
+    return rootBase.base;
+  }
+  const kept = parent.cbase;
+  if (kept !== null && kept.version === version && (kept.from === from || kept.base === from)) return kept.base;
+  const base = makeBase(from);
+  parent.cbase = { from, version, base };
+  return base;
+}
+
+function makeBase(parent: Map<string, string> | null): Map<string, string> {
   const out = new Map<string, string>();
   if (parent !== null) {
     for (const [k, v] of parent) {
@@ -1248,6 +1276,35 @@ function baseCustoms(parent: Map<string, string> | null): Map<string, string> | 
   return out;
 }
 
+// fitsSyntax's answers by syntax, then value. The answer depends on the two strings alone, and an
+// element with custom properties of its own checks every typed registration again, mostly against
+// the same few values (the initial ones), so each pair is worked out once.
+const syntaxFits: Map<string, Map<string, boolean>> = new Map();
+const SYNTAX_FITS_MAX = 4096;
+const syntaxFitsCount = { n: 0 };
+
+function fitsRegistered(syntax: string, value: string): boolean {
+  let bySyntax = syntaxFits.get(syntax);
+  if (bySyntax === undefined) {
+    bySyntax = new Map();
+    syntaxFits.set(syntax, bySyntax);
+  }
+  const hit = bySyntax.get(value);
+  if (hit !== undefined) return hit;
+  const fits = fitsSyntax(syntax, value);
+  // Values and syntaxes a script writes can be anything, so the table starts over rather than grow
+  // without end.
+  if (syntaxFitsCount.n >= SYNTAX_FITS_MAX) {
+    syntaxFits.clear();
+    syntaxFitsCount.n = 0;
+    bySyntax = new Map();
+    syntaxFits.set(syntax, bySyntax);
+  }
+  bySyntax.set(value, fits);
+  syntaxFitsCount.n++;
+  return fits;
+}
+
 /**
  * A registered property's value has to belong to the syntax it declared. One that doesn't is
  * invalid at computed-value time, which leaves the property unset: the parent's value when it
@@ -1257,9 +1314,9 @@ function checkRegistered(out: Map<string, string>, parent: Map<string, string> |
   for (const r of registrations()) {
     if (r.syntax === "*") continue;
     const value = out.get(r.name);
-    if (value === undefined || fitsSyntax(r.syntax, value)) continue;
+    if (value === undefined || fitsRegistered(r.syntax, value)) continue;
     const fromParent = r.inherits && parent !== null ? parent.get(r.name) : undefined;
-    if (fromParent !== undefined && fitsSyntax(r.syntax, fromParent)) out.set(r.name, fromParent);
+    if (fromParent !== undefined && fitsRegistered(r.syntax, fromParent)) out.set(r.name, fromParent);
     else if (r.initialValue !== null) out.set(r.name, r.initialValue);
     else out.delete(r.name);
   }
@@ -1305,11 +1362,15 @@ function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | nul
       }
     }
     if (!own) {
-      const base = baseCustoms(fromParent);
+      const base = baseCustoms(parent);
+      // The element holds its parent's base, so its children start from that same base. Otherwise
+      // a record kept from an earlier map is dropped, so no stale base stays reachable from it.
+      if (parent !== null && base !== null && parent.cbase !== null && parent.cbase.base === base) el.cbase = parent.cbase;
+      else el.cbase = null;
       return base !== null ? base : EMPTY_CUSTOMS;
     }
   }
-  const inherited = baseCustoms(fromParent);
+  const inherited = baseCustoms(parent);
   const raw = new Map<string, string>();
   const inline = el.styleDecl;
   for (let phase = 0; phase < 2; phase++) {
@@ -1351,6 +1412,8 @@ function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | nul
   if (animated !== null) for (const [name, value] of animated) raw.set(name, value);
   const out = resolveCustoms(raw, inherited);
   checkRegistered(out, fromParent);
+  // The element's map is new, so a base its children kept from the old one no longer applies.
+  el.cbase = null;
   return out;
 }
 

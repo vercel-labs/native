@@ -86,7 +86,8 @@ check("will-change asks for a layer", snap.layers.some((layer) => layer.id === w
 
 const inspectDir = join(dir, "inspect");
 startInspector(inspectDir);
-mkdirSync(inspectDir, { recursive: true });
+// Owner-only, the way the dev command makes it: the app answers nothing in a directory others reach.
+mkdirSync(inspectDir, { recursive: true, mode: 0o700 });
 
 async function ask(id: number, body: { [key: string]: unknown }): Promise<any> {
   const request = join(inspectDir, `req-${id}.json`);

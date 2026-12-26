@@ -3,8 +3,8 @@
 // boxes, the layers and the frame times), and the app writes the answer beside it. Nothing here
 // runs in a release build: mountDev starts it only when NATIVE_INSPECT_DIR names that directory.
 
-import { existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants, fchmodSync, fstatSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import * as P from "../../shared/props.ts";
 import { Element, Node, document, getComputedStyle, invalidatePaint } from "../dom.ts";
 import { viewport } from "../viewport.ts";
@@ -15,6 +15,90 @@ import { paintPage } from "./mount.ts";
 
 /** How often the app looks for a request from the inspector. */
 const POLL_MS = 25;
+
+/** The mode of every file the app writes for the inspector: only the user running it reads them. */
+const FILE_MODE = 0o600;
+
+/** How many fresh temporary names an answer tries before it gives up. */
+const TEMP_ATTEMPTS = 8;
+
+/** Whether `dir` is a real directory only the current user can reach, in a directory that is too:
+ *  each owned by this user, with no permission bits for the group or others. The dev command makes
+ *  the session's directory that way, in a base of the user's own outside the project; an app that
+ *  finds anything else writes nothing there, since a directory above it that someone else could
+ *  change could send its files elsewhere. The inspector is off on Windows, so nothing is answered
+ *  there. */
+export function privateInspectDir(dir: string): boolean {
+  if (process.platform === "win32") return false;
+  return ownPrivateDir(dir) && ownPrivateDir(dirname(resolve(dir)));
+}
+
+/** Whether `dir` itself is a real directory this user owns that no one else can reach. */
+function ownPrivateDir(dir: string): boolean {
+  let fd: number;
+  try {
+    // Opened without following a link, and checked through the descriptor.
+    fd = openSync(dir, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0));
+  } catch {
+    return false;
+  }
+  try {
+    const held = fstatSync(fd);
+    if (!held.isDirectory()) return false;
+    if (typeof process.getuid === "function" && held.uid !== process.getuid()) return false;
+    return (held.mode & 0o077) === 0;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Opens `path` without following a link, for a file this app exchanges with the inspector. */
+function openNoFollow(path: string, flags: number, mode?: number): number {
+  return openSync(path, flags | (constants.O_NOFOLLOW ?? 0), mode);
+}
+
+/** The text of the regular file at `path`, read without following a link. */
+function readExchangeText(path: string): string {
+  const fd = openNoFollow(path, constants.O_RDONLY);
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error(`${path} is not a file`);
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Takes a capture at `path`, which must be in the inspector's directory. The file is created
+ *  first, exclusively and 0600, so the picture is never in a file anyone else can read, even while
+ *  the host is writing it; the host writes into that file. A host that replaces the file rather
+ *  than writing into it is caught after: the file is checked through a descriptor opened without
+ *  following a link and set to 0600 there. A capture that fails is removed. */
+function capture(path: string): boolean {
+  // An earlier capture at the same name is removed; a link there is unlinked, never followed.
+  rmSync(path, { force: true });
+  closeSync(openNoFollow(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, FILE_MODE));
+  let done = false;
+  try {
+    // The display list may still be the previous frame's: paint what the page is now.
+    paintPage();
+    if (hostSnapshot(path, viewport.w, viewport.h, 2) !== 1) return false;
+    const fd = openNoFollow(path, constants.O_RDONLY);
+    try {
+      const held = fstatSync(fd);
+      if (!held.isFile()) return false;
+      if (process.platform !== "win32") {
+        if (typeof process.getuid === "function" && held.uid !== process.getuid()) return false;
+        if ((held.mode & 0o777) !== FILE_MODE) fchmodSync(fd, FILE_MODE);
+      }
+    } finally {
+      closeSync(fd);
+    }
+    done = true;
+    return true;
+  } finally {
+    if (!done) rmSync(path, { force: true });
+  }
+}
 
 /** The properties the inspector's style panel shows, in the order it lists them. */
 const STYLE_PROPERTIES = [
@@ -313,21 +397,39 @@ function answer(req: Inspection): unknown {
     return true;
   }
   if (req.op === "screenshot") {
-    const path = req.path ?? join(process.env.NATIVE_INSPECT_DIR ?? "", "screenshot.png");
-    // The display list may still be the previous frame's: paint what the page is now.
-    paintPage();
-    const ok = hostSnapshot(path, viewport.w, viewport.h, 2);
-    return { ok: ok === 1, path };
+    const dir = process.env.NATIVE_INSPECT_DIR ?? "";
+    const path = resolve(req.path ?? join(dir, "screenshot.png"));
+    // A capture lands only in the inspector's own directory, never anywhere a request names.
+    if (dir === "" || dirname(path) !== resolve(dir) || !path.endsWith(".png")) {
+      throw new Error("a screenshot goes in the inspector's directory");
+    }
+    return { ok: capture(path), path };
   }
   if (req.op === "ping") return true;
   return null;
 }
 
-function writeAnswer(dir: string, id: number, ok: boolean, result: unknown): void {
+/** Writes an answer beside its request: 0600, through a fresh temporary name created exclusively
+ *  and a rename, so a link or a file planted at a predictable name is never written through. */
+export function writeAnswer(dir: string, id: number, ok: boolean, result: unknown): void {
   const file = join(dir, `res-${id}.json`);
-  const tmp = file + ".tmp";
-  writeFileSync(tmp, JSON.stringify({ id, ok, result }));
-  renameSync(tmp, file);
+  const data = JSON.stringify({ id, ok, result });
+  for (let attempt = 0; attempt < TEMP_ATTEMPTS; attempt++) {
+    const tmp = join(dir, `.res-${id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}.tmp`);
+    try {
+      writeFileSync(tmp, data, { flag: "wx", mode: FILE_MODE });
+    } catch (err) {
+      if ((err as { code?: string }).code === "EEXIST") continue;
+      throw err;
+    }
+    try {
+      renameSync(tmp, file);
+    } finally {
+      rmSync(tmp, { force: true });
+    }
+    return;
+  }
+  throw new Error(`no free temporary name for ${file}`);
 }
 
 /**
@@ -337,7 +439,16 @@ function writeAnswer(dir: string, id: number, ok: boolean, result: unknown): voi
 export function startInspector(dir: string): void {
   if (dir === "") return;
   recordFrames(true);
+  let warned = false;
   const poll = (): void => {
+    // The answers carry the live page: none is written unless the directory is still private.
+    if (!privateInspectDir(dir)) {
+      if (!warned) console.error(`native: the inspector's directory ${dir} is not private to this user; not answering`);
+      warned = true;
+      setTimeout(poll, POLL_MS);
+      return;
+    }
+    warned = false;
     let names: string[] = [];
     try {
       names = readdirSync(dir);
@@ -349,7 +460,7 @@ export function startInspector(dir: string): void {
       const file = join(dir, name);
       let req: Inspection | null = null;
       try {
-        req = JSON.parse(readFileSync(file, "utf8")) as Inspection;
+        req = JSON.parse(readExchangeText(file)) as Inspection;
       } catch {
         req = null;
       }
