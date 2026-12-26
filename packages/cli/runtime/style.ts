@@ -26,7 +26,8 @@ import { hasVar, stripComments, substituteVars, wideKeyword } from "../shared/cs
 import { fitsSyntax } from "../shared/css/syntax.ts";
 import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
 import { textRunDependence } from "./text-runs.ts";
-import { animatedCustoms, animatedFontSize, elementMovesFor, forgetAnimationState, noteComputed, noteCopiedInherited } from "./animation.ts";
+import { animatedCustoms, animatedFontSize, animatedLineHeight, elementMovesFor, forgetAnimationState, noteComputed, noteCopiedInherited } from "./animation.ts";
+import { computeTrackListLh, trackListHasLh } from "./grid.ts";
 import { rootFontSize } from "./root-size.ts";
 import { INITIAL_V, INITIAL_U, INHERITS } from "./initial-values.ts";
 import { incremental, invalidateStyle, invalidateStyleOf, noteLayoutInputs, noteQueriedContainer, queriedContainers, textVersion, setRestyleRootFor, setSubtreeRestyleCheck, startUnsupportedCount, takeIdentityChange } from "./invalidation.ts";
@@ -1420,6 +1421,24 @@ function noteDeclared(el: Element, p: number): void {
 function noteDependency(el: Element, p: number): void {
   if (el.inhDepends === null) el.inhDepends = new Uint32Array(PROP_WORDS);
   setPropBit(el.inhDepends, p);
+}
+
+/**
+ * Notes that a length of the element's own was computed from its line height, which is what an lh
+ * unit is: the inherited-only fast path can copy a moved line height to the element, but only a
+ * compute turns the value into the length again. The length also rests on the font size and face
+ * that decide a number or a `normal` line height, and every one of those inherits.
+ */
+function noteLineHeightDependency(el: Element): void {
+  noteDependency(el, P.P_LINE_HEIGHT);
+  noteDependency(el, P.P_FONT_SIZE);
+  noteDependency(el, P.P_FONT_FAMILY);
+  noteDependency(el, P.P_FONT_FAMILY_LIST);
+  noteDependency(el, P.P_FONT_WEIGHT);
+  noteDependency(el, P.P_FONT_STYLE);
+  noteDependency(el, P.P_FONT_STRETCH);
+  noteDependency(el, P.P_FONT_SYNTHESIS_WEIGHT);
+  noteDependency(el, P.P_FONT_SYNTHESIS_STYLE);
 }
 
 /** A declaration of `p` that takes its value from the parent rather than naming one. */
@@ -3232,35 +3251,21 @@ function computeStyleCoreInner(el: Node, parent: Node | null): PrepassNode | nul
     // The used line height is the parent's, which an inherited size, family, weight, style or
     // stretch moves when it is a number or `normal`: every one of them picks the face whose
     // metrics decide the line, so each is a dependency of the length.
-    if (el instanceof Element) {
-      noteDependency(el, P.P_LINE_HEIGHT);
-      noteDependency(el, P.P_FONT_SIZE);
-      noteDependency(el, P.P_FONT_FAMILY);
-      noteDependency(el, P.P_FONT_FAMILY_LIST);
-      noteDependency(el, P.P_FONT_WEIGHT);
-      noteDependency(el, P.P_FONT_STYLE);
-      noteDependency(el, P.P_FONT_STRETCH);
-      noteDependency(el, P.P_FONT_SYNTHESIS_WEIGHT);
-      noteDependency(el, P.P_FONT_SYNTHESIS_STYLE);
-    }
+    if (el instanceof Element) noteLineHeightDependency(el);
   }
-  const lhPx = lineHeightPx(el);
+  const lhPx = usedLineHeightPx(el, size);
   for (let p = 0; p < P.PROP_COUNT; p++) {
     if (su[p] === P.U_LH) {
       sv[p] = sv[p] * lhPx;
       su[p] = P.U_PX;
-      if (el instanceof Element) {
-        noteDependency(el, P.P_LINE_HEIGHT);
-        noteDependency(el, P.P_FONT_SIZE);
-        noteDependency(el, P.P_FONT_FAMILY);
-        noteDependency(el, P.P_FONT_FAMILY_LIST);
-        noteDependency(el, P.P_FONT_WEIGHT);
-        noteDependency(el, P.P_FONT_STYLE);
-        noteDependency(el, P.P_FONT_STRETCH);
-        noteDependency(el, P.P_FONT_SYNTHESIS_WEIGHT);
-        noteDependency(el, P.P_FONT_SYNTHESIS_STYLE);
-      }
+      if (el instanceof Element) noteLineHeightDependency(el);
     }
+  }
+  for (let p = P.P_GRID_TEMPLATE_COLUMNS; p <= P.P_GRID_AUTO_ROWS; p++) {
+    if (su[p] !== P.U_LIST || !trackListHasLh(sv[p])) continue;
+    // A track size in lh is a px length now, like any other lh length this pass resolved.
+    if (el instanceof Element) noteLineHeightDependency(el);
+    sv[p] = computeTrackListLh(sv[p], lhPx);
   }
   // A border with no style, or a hidden one, has no used width: it isn't drawn and takes no
   // room. The declared width is kept in the cascade, so setting a style later brings it back.
@@ -5247,6 +5252,27 @@ export function lineHeightPx(el: Node): number {
   return u === P.U_NONE ? el.sv[P.P_LINE_HEIGHT] * el.sv[P.P_FONT_SIZE] : el.sv[P.P_LINE_HEIGHT];
 }
 
+/**
+ * The line height an lh length resolves against: the one the element's animations and transitions
+ * show while one moves line-height, and its computed line height otherwise (CSS Values 4 §6.1.1).
+ * `size` is the font size this pass resolved, which a number line height multiplies.
+ */
+function usedLineHeightPx(el: Node, size: number): number {
+  if (el instanceof Element) {
+    const shown = animatedLineHeight(el);
+    if (shown !== null) {
+      const v = shown[0];
+      const u = shown[1];
+      if (u === P.U_NORMAL) return normalLineHeight(size, fontKey(el));
+      if (u === P.U_NONE || u === P.U_EM) return v * size;
+      if (u === P.U_REM) return v * rootFontSize();
+      if (u === P.U_PCT) return (v / 100) * size;
+      return v;
+    }
+  }
+  return lineHeightPx(el);
+}
+
 /** Whether the element's text runs right to left. */
 export function isRtl(el: Node): boolean {
   return el.sv[P.P_DIRECTION] === P.DIR_RTL;
@@ -5927,9 +5953,12 @@ export function containerBasis(el: Node, block: boolean): number {
  * An expression evaluated for `el`: one that uses a cq unit measures the element's containers, and
  * the others leave those at their default, the viewport, which is what CSS uses when there is no
  * container. Reading a container's size here records it for containerStale, as cqLength does.
+ * `lh` resolves an lh leaf. It defaults to the stored line-height value, which is the length itself
+ * only for a px line height: a caller that works the value out at layout time, where a `normal` or
+ * a number line height has one too (CSS Values 4 §6.1.1), passes that length instead.
  */
-export function exprLength(el: Node, id: number, base: number, fontSize: number): number {
-  const rem = rootFontSize(), lh = el.sv[P.P_LINE_HEIGHT];
+export function exprLength(el: Node, id: number, base: number, fontSize: number, lh: number = el.sv[P.P_LINE_HEIGHT]): number {
+  const rem = rootFontSize();
   if (!exprHasCq(id)) return evalExpr(id, base, viewport.w, viewport.h, fontSize, viewport.w, viewport.h, rem, lh);
   return evalExpr(id, base, viewport.w, viewport.h, fontSize, cqLength(el, false), cqLength(el, true), rem, lh);
 }
