@@ -8,7 +8,7 @@ import { hostBackingScale, hostFontAvgCharWidth, hostFontXHeight, hostMeasureTex
 import { isQuirks, quirkHeight } from "../quirk.ts";
 import { evalExpr } from "../../shared/css/length-exprs.ts";
 import { capitalizeText } from "../../shared/css/case.ts";
-import { alignEdge, aspectH, aspectRatio, aspectW, clampContributionW, clampH, clampW, clipsX, containsInline, display, hasOwnText, intrinsicSize, isFloat, isIntrinsicSize, isOutOfFlow, isReplaced, len, marginH, measure, padH, padV, specH, specW, viewport, visibleChildren, zeroIfNaN } from "./box-model.ts";
+import { alignEdge, aspectH, aspectRatio, aspectW, clampContributionW, clampH, clampW, containsInline, display, hasOwnText, intrinsicSize, isFloat, isIntrinsicSize, isOutOfFlow, isReplaced, len, marginH, marginV, measure, padH, padV, ratioFallbackW, ratioWithoutSize, specH, specW, stretchesAcrossLine, viewport, visibleChildren, zeroIfNaN } from "./box-model.ts";
 import { Piece, autoClamp, balanceLines, breakLines, breaksAnywhere, hasInlineContent, inlineMaxContent, inlineMinContent, isInlineLevel, itemTextSpacing, measurePieces, piecesMaxContent, piecesMinContent, prettyLines, pushText, splitFlow, trailingSeparators } from "./inline.ts";
 import { hasTableInternalChild, isIgnorableWhitespace, isTableDisplay, isTableInternal, tableMaxContentWidth, tableRunContentWidth } from "./table.ts";
 import { gridIntrinsicWidth } from "./grid.ts";
@@ -112,14 +112,10 @@ function stretchedInGrid(el: Node, cbH: number): boolean {
 
 /** Whether a box's auto height is the height of the flex line it stretches into. */
 function stretchedInRow(el: Node, cbH: number): boolean {
-  if (Number.isNaN(cbH) || el.su[P.P_HEIGHT] !== P.U_AUTO) return false;
+  if (Number.isNaN(cbH)) return false;
   const parent = el.parentElement;
   if (parent === null || !isFlexContainer(parent) || !isRowDirection(parent.sv[P.P_FLEX_DIRECTION])) return false;
-  const self = el.sv[P.P_ALIGN_SELF];
-  const mode = alignEdge(self === P.A_AUTO ? parent.sv[P.P_ALIGN_ITEMS] : self);
-  if (mode !== P.A_STRETCH && mode !== P.A_NORMAL) return false;
-  if (el.su[P.P_MARGIN_TOP] === P.U_AUTO || el.su[P.P_MARGIN_BOTTOM] === P.U_AUTO) return false;
-  return true;
+  return stretchesAcrossLine(parent, el, false);
 }
 
 /**
@@ -333,22 +329,26 @@ function transferRatioWidth(el: Node, w: number, cbW: number, cbH: number = NaN,
 /**
  * The inline size one item of a row flex container contributes to the container's intrinsic
  * width: its own intrinsic width, or, for an item with a preferred ratio and no width of its own,
- * the width the cross size it is stretched to gives it (CSS Flexbox 9.2.3). A definite height is
- * that cross size, and a percentage height resolves against the container's own.
+ * the width the cross size it is stretched to gives it (CSS Flexbox 9.2 step 3B). A definite
+ * height is that cross size, and a percentage height resolves against the container's own. Only a
+ * single line has the container's cross size to stretch into, since a wrapped one is as tall as
+ * its items (CSS Flexbox 9.4 step 8, 9.8): the item fills that size less its own margins, and an
+ * auto margin in the cross axis keeps it from stretching at all (CSS Flexbox 8.1). A replaced
+ * item's natural width gives way to the transferred one, held within its min/max-width; a
+ * non-replaced item's content still floors it, as its automatic minimum does (CSS Flexbox 4.5).
  */
 function rowItemWidth(el: Node, c: Node, cbW: number, basis: number, min: boolean): number {
   const own = min ? intrinsicMinWidth(c, cbW, basis) : intrinsicMaxWidth(c, cbW, basis);
   if (aspectRatio(c) <= 0 || c.su[P.P_WIDTH] !== P.U_AUTO) return own;
   if (Number.isNaN(basis)) return own;
   let h = specH(c, cbW, basis);
-  if (Number.isNaN(h) && c.su[P.P_HEIGHT] === P.U_AUTO) {
-    // An auto cross size that the line stretches takes the container's definite height.
-    const self = c.sv[P.P_ALIGN_SELF];
-    const eff = self === P.A_AUTO ? el.sv[P.P_ALIGN_ITEMS] : self;
-    if (eff === P.A_NORMAL || eff === P.A_STRETCH) h = basis;
+  // An auto cross size that the line stretches takes the container's definite height.
+  if (Number.isNaN(h) && el.sv[P.P_FLEX_WRAP] === P.FW_NOWRAP && stretchesAcrossLine(el, c, false)) {
+    h = Math.max(0, basis - marginV(c, cbW));
   }
   if (Number.isNaN(h)) return own;
-  return Math.max(own, aspectW(c, clampH(c, h, cbW, basis), cbW));
+  const transferred = aspectW(c, clampH(c, h, cbW, basis), cbW);
+  return isReplaced(c) ? clampW(c, transferred, cbW) : Math.max(own, transferred);
 }
 
 /**
@@ -395,7 +395,13 @@ function contentMaxWidthInner(el: Node, cbW: number, cbH: number = NaN, ownH: nu
   const basis = Number.isNaN(ownH) ? heightBasis(el, cbW, cbH) : ownH;
   let content = 0;
   if (isReplaced(el)) {
-    content = intrinsicSize(el)[0];
+    // A box with a ratio and no natural size stretches into the space it is given, and a
+    // max-content measure gives it no definite space to fill: the larger of its <length> minima,
+    // a min-height transferred through the ratio, else the initial containing block's size along
+    // this axis, stands in for that space (CSS Sizing 3 §5.1). A percentage width isn't that auto size: it takes the 300px
+    // default width.
+    content = ratioWithoutSize(el) && el.su[P.P_WIDTH] !== P.U_PCT
+      ? ratioFallbackW(el, cbW, cbH, padBasis) - padH(el, padBasis) : intrinsicSize(el)[0];
     const held = replacedHeightWidth(el, cbW, cbH);
     if (!Number.isNaN(held)) content = held;
   } else if (isGridContainer(el) || isLanesContainer(el)) {
@@ -615,7 +621,8 @@ function contentMinWidthInner(el: Node, cbW: number, allowRatio = true, cbH: num
       // resolves against zero in a replaced box's min-content contribution (CSS Sizing 3 §5.2.1).
       content = 0;
     } else {
-      content = intrinsicSize(el)[0];
+      // A box with a ratio and no natural size has a min-content size of zero (CSS Sizing 3 §5.1).
+      content = ratioWithoutSize(el) ? 0 : intrinsicSize(el)[0];
       const held = replacedHeightWidth(el, cbW, cbH);
       if (!Number.isNaN(held)) content = held;
     }
@@ -1006,13 +1013,9 @@ function ownTextMinWidth(el: Node): number {
 }
 
 /**
- * Cuts `text` back so that it and an ellipsis fit in `avail`. The ellipsis is drawn where the
- * clipped line ends, as `text-overflow: ellipsis` asks.
- */
-/**
  * The line a clamp ends: the text is cut at a word boundary, so the ellipsis follows the last
- * whole word that fits, as Chrome's block-ellipsis does. A cut that already lands on a break
- * keeps every word.
+ * whole word that fits, as the block overflow ellipsis of `line-clamp` does. A cut that already
+ * lands on a break keeps every word (CSS Overflow 3, 5.2).
  */
 export function ellipsizeWords(el: Node, text: string, avail: number): string {
   const ell = "\u2026";
@@ -1030,20 +1033,6 @@ export function ellipsizeWords(el: Node, text: string, avail: number): string {
     if (sp > 0) end = sp;
   }
   return text.slice(0, end).replace(/ +$/, "") + ell;
-}
-
-export function ellipsize(el: Node, text: string, avail: number): string {
-  const ell = "\u2026";
-  if (textWidth(el, ell) > avail) return ell;
-  let lo = 0;
-  let hi = text.length;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (textWidth(el, text.slice(0, mid) + ell) <= avail) lo = mid;
-    else hi = mid - 1;
-  }
-  // Spaces cut off at the end would sit between the last glyph and the ellipsis.
-  return text.slice(0, lo).replace(/ +$/, "") + ell;
 }
 
 /**
@@ -1213,17 +1202,6 @@ export function wrapText(el: Node, maxWidth: number): void {
       const avail = maxWidth - (i === 0 ? indent : 0);
       el.lines[i] = ellipsizeWords(el, el.lines[i], avail);
       el.lineWidths[i] = textWidth(el, el.lines[i]);
-    }
-  }
-  // A line that runs past the content edge ends in an ellipsis when `text-overflow` asks for
-  // one; the rest is clipped away (so this only shows with `overflow` other than visible).
-  if (el.sv[P.P_TEXT_OVERFLOW] === P.TO_ELLIPSIS && clipsX(el)) {
-    for (let i = 0; i < el.lines.length; i++) {
-      const avail = maxWidth - (i === 0 ? indent : 0);
-      if (el.lineWidths[i] > avail + 0.5) {
-        el.lines[i] = ellipsize(el, el.lines[i], avail);
-        el.lineWidths[i] = textWidth(el, el.lines[i]);
-      }
     }
   }
 }
