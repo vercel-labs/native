@@ -26,7 +26,7 @@ import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { isReplaced, len as boxLen, zeroIfNaN } from "./layout/box-model.ts";
 import { containingBlock } from "./layout/positioned.ts";
 import {
-  computePseudoStyle, computeStyles, computeStylesDetached, featureSpec, logicalPhysicalProp,
+  computePseudoStyle, computeStyles, computeStylesDetached, featureSpec, logicalCorner, logicalPhysicalProp,
   paletteName, registerFeatureSpec, registerPaletteName, registerVariationSpec, tables, variationSpec,
 } from "./style.ts";
 import { inlineImageId } from "./images.ts";
@@ -1412,31 +1412,18 @@ export class StyleDeclaration {
     const prop = P.WEBKIT_ALIASES.has(lower) ? lower.slice("-webkit-".length) : lower;
     const ids = shorthandIds(prop);
     if (ids !== null) return this.shorthand(prop, ids);
-    const logicalCorner = LOGICAL_CORNER_NAMES.indexOf(prop);
-    if (logicalCorner >= 0) {
+    const logicalCornerIndex = LOGICAL_CORNER_NAMES.indexOf(prop);
+    if (logicalCornerIndex >= 0) {
       // An inline declaration reads back as written, before any writing mode has been applied.
       if (!this.computed) {
-        const x = this.longhand(P.P_BORDER_START_START_RADIUS + logicalCorner * 2);
-        const y = this.longhand(P.P_BORDER_START_START_RADIUS + logicalCorner * 2 + 1);
+        const x = this.longhand(P.P_BORDER_START_START_RADIUS + logicalCornerIndex * 2);
+        const y = this.longhand(P.P_BORDER_START_START_RADIUS + logicalCornerIndex * 2 + 1);
         if (x === "") return "";
         return y === "" || y === x ? x : x + " " + y;
       }
       const wm = this.el.sv[P.P_WRITING_MODE];
-      const vertical = wm !== P.WM_HORIZONTAL_TB;
       const rtl = this.el.sv[P.P_DIRECTION] === P.DIR_RTL;
-      const vlr = wm === P.WM_VERTICAL_LR || wm === P.WM_SIDEWAYS_LR;
-      const blockStart = logicalCorner < 2;
-      const start = (logicalCorner & 1) === 0;
-      let top: boolean;
-      let left: boolean;
-      if (!vertical) {
-        top = blockStart;
-        left = rtl ? !start : start;
-      } else {
-        top = start;
-        left = vlr ? blockStart : !blockStart;
-      }
-      return this.cornerText(top ? (left ? 0 : 1) : (left ? 3 : 2));
+      return this.cornerText(logicalCorner(logicalCornerIndex, wm, rtl));
     }
     const corner = RADIUS_NAMES.indexOf(prop);
     if (corner >= 0) return this.cornerText(corner);
