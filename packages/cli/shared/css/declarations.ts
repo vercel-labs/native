@@ -7,9 +7,8 @@ import { canonicalSystemColors, hasDeferredCurrentColor, hasLightDark, hasModern
 import { familyDecl, fontShorthand } from "./fonts.ts";
 import { compileProperty } from "./properties.ts";
 import {
-  EXPR_ABS, EXPR_ACOS, EXPR_ASIN, EXPR_ATAN, EXPR_ATAN2, EXPR_CLAMP, EXPR_COS, EXPR_EXP, EXPR_HYPOT,
-  EXPR_LEAF, EXPR_LOG, EXPR_MAX, EXPR_MIN, EXPR_MOD, EXPR_POW, EXPR_REM, EXPR_ROUND, EXPR_SCALE, EXPR_SIGN,
-  EXPR_SIN, EXPR_SQRT, EXPR_SUM, EXPR_TAN, exprRows,
+  EXPR_ABS, EXPR_CLAMP, EXPR_LEAF, EXPR_MAX, EXPR_MIN, EXPR_MOD, EXPR_REM, EXPR_ROUND, EXPR_SCALE, EXPR_SUM,
+  exprRows,
 } from "./length-exprs.ts";
 import type { ContentContext, Decl, FontContext, Loc } from "./types.ts";
 import { customPropertyName, hasVar, validDeclarationValue, wideKeyword } from "./vars.ts";
@@ -270,34 +269,41 @@ function addLen(a: Len, b: Len): Len | null {
   return { v: exprRows.register([EXPR_SUM, 2, exprId(a), exprId(b)]), u: P.U_EXPR };
 }
 
-/** A calc() term: a parenthesised sum, a length (which may be min()/max()/clamp()/calc()),
- *  or a plain number. */
+/** A term inside a math function: a parenthesised sum, a nested calc() or math function, one of
+ *  the numeric constants, a plain number, or a dimension. A unitless 0 here is a <number>, not a
+ *  length: only the property's own grammar reads a bare 0 as a length (CSS Values 4 §10.9). */
 function calcTerm(s: string, allowAuto: boolean): CalcTerm | null {
-  s = s.trim();
+  s = s.trim().toLowerCase();
   if (s === "") return null;
   if (wrapped(s)) return calcSum(s.slice(1, s.length - 1), allowAuto);
   // A nested calc() is a term in its own right, as in Tailwind's `calc(var(--spacing) * calc(1 - var(--x)))`.
-  if (s.startsWith("calc(") && s[s.length - 1] === ")") return calcSum(s.slice(5, s.length - 1), allowAuto);
+  if (s.startsWith("calc(") && wrapped(s.slice(4))) return calcSum(s.slice(5, s.length - 1), allowAuto);
   // The infinity constant, which `calc(infinity * 1px)` uses to mean "as large as it can be".
   if (s === "infinity" || s === "+infinity") return { l: null, n: Infinity };
   if (s === "-infinity") return { l: null, n: -Infinity };
-  const num = /^[-+]?(?:\d+\.?\d*|\.\d+)$/.exec(s);
+  if (s === "pi") return { l: null, n: Math.PI };
+  if (s === "e") return { l: null, n: Math.E };
+  const num = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?$/.exec(s);
   if (num !== null) return { l: null, n: parseFloat(num[0]) };
-  const l = parseLength(s, allowAuto);
+  const fn = mathFunction(s);
+  if (fn !== null) return fn;
+  const l = lengthLeaf(s, allowAuto);
   return l === null ? null : { l, n: 0 };
 }
 
-/** a * b or a / b: a number scales a length; two lengths multiplied or divided are not a length. */
+/** a * b or a / b, type checked before it folds: a number scales a length, while a length times a
+ *  length, or anything divided by a length, isn't a length or a number (CSS Values 4 §10.9.1). */
 function calcProductTerm(a: CalcTerm, b: CalcTerm, op: string): CalcTerm | null {
   if (op === "*") {
     const al = a.l;
     const bl = b.l;
-    if (al !== null && bl !== null) return null;
+    if (al !== null && bl !== null) { mathInvalid = true; return null; }
     if (al !== null) return { l: scaleLen(al, b.n), n: 0 };
     if (bl !== null) return { l: scaleLen(bl, a.n), n: 0 };
     return { l: null, n: a.n * b.n };
   }
-  if (b.l !== null || b.n === 0) return null;
+  if (b.l !== null) { mathInvalid = true; return null; }
+  if (b.n === 0) return null;
   if (a.l === null) return { l: null, n: a.n / b.n };
   return { l: scaleLen(a.l, 1 / b.n), n: 0 };
 }
@@ -329,7 +335,9 @@ function calcProduct(s: string, allowAuto: boolean): CalcTerm | null {
 }
 
 /** calc()'s terms added and subtracted. CSS needs whitespace around the signs, so `10px+5px`
- *  stays one (invalid) token rather than splitting here. */
+ *  stays one (invalid) token rather than splitting here. The terms have to be the same type, a
+ *  number with a number or a length with a length, which is checked before anything folds: a
+ *  unitless 0 is a number, so `10px + 0` is invalid (CSS Values 4 §10.9.1). */
 function calcSum(s: string, allowAuto: boolean): CalcTerm | null {
   const seq: { text: string; sign: number }[] = [];
   let depth = 0, start = 0, sign = 1;
@@ -353,18 +361,11 @@ function calcSum(s: string, allowAuto: boolean): CalcTerm | null {
     const signed: CalcTerm = seq[k].sign === 1 ? t : t.l === null ? { l: null, n: -t.n } : { l: scaleLen(t.l, -1), n: 0 };
     const a: Len | null = acc.l;
     const b: Len | null = signed.l;
+    if ((a === null) !== (b === null)) { mathInvalid = true; return null; }
     if (a !== null && b !== null) {
       const sum = addLen(a, b);
       if (sum === null) return null;
       acc = { l: sum, n: 0 };
-    } else if (a !== null) {
-      // A unitless zero is a zero length in a sum, as `calc(1px + 0)` has it (a custom property
-      // that held `0px` serialises as `0`).
-      if (signed.n !== 0) return null;
-      acc = { l: a, n: 0 };
-    } else if (b !== null) {
-      if (acc.n !== 0) return null;
-      acc = { l: b, n: 0 };
     } else {
       acc = { l: null, n: acc.n + signed.n };
     }
@@ -384,9 +385,11 @@ const MAX_LENGTH = 1e7;
 function parseCalc(s: string, allowAuto: boolean): Len | null {
   if (!s.startsWith("calc(") || s[s.length - 1] !== ")") return null;
   const t = calcSum(s.slice(5, s.length - 1), allowAuto);
-  if (t === null || t.l === null) return null;
+  if (t === null) return null;
+  // A calc() that works out to a number, `calc(0)` included, isn't a length.
+  if (t.l === null) { mathInvalid = true; return null; }
   const l = t.l;
-  if (!Number.isFinite(l.v)) l.v = l.v < 0 ? -MAX_LENGTH : MAX_LENGTH;
+  if (!Number.isFinite(l.v) && l.u !== P.U_EXPR) l.v = l.v < 0 ? -MAX_LENGTH : MAX_LENGTH;
   return l;
 }
 
@@ -574,46 +577,32 @@ function takeMathInvalid(): boolean {
   return v;
 }
 
-/** The math functions whose value is a length: their rows the length properties take. */
+/** The math functions whose value has their arguments' type: a length for lengths (a row the
+ *  length properties take), a number for numbers. sign() is the odd one out, a number either way. */
 const LENGTH_MATH = new Set(["min", "max", "clamp", "round", "mod", "rem", "abs", "sign"]);
 
-/** The math functions whose value is a number or an angle: invalid where a length is wanted. */
+/** The math functions that take numbers (angles, for the trigonometric ones) and give a number or
+ *  an angle: invalid where a length is wanted. */
 const NUMBER_MATH = new Set(["sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow", "sqrt", "hypot",
   "log", "exp"]);
 
-/** One math function argument: a number row, or a length row (a bare 0 is a number). */
-function mathArg(a: string): { id: number; number: boolean } | null {
-  if (/^[-+]?0*(\.0*)?$/.test(a)) return { id: exprRows.register([EXPR_LEAF, 0, P.U_NONE]), number: true };
-  if (/^[-+]?(?:\d+\.?\d*|\.\d+)$/.test(a)) {
-    return { id: exprRows.register([EXPR_LEAF, parseFloat(a), P.U_NONE]), number: true };
-  }
-  const l = parseLength(a, false);
-  if (l === null || !inRow(l)) return null;
-  return { id: exprRows.register([EXPR_LEAF, l.v, l.u]), number: false };
-}
-
-/** An angle argument as a row, kept in degrees: a plain number is radians, and a percentage or a
- *  length isn't an angle at all. */
-function angleArg(a: string): number | null {
-  const m = /^([-+]?(?:\d+\.?\d*|\.\d+))(deg|grad|rad|turn)?$/.exec(a);
-  if (m === null) return null;
-  const n = parseFloat(m[1]);
-  if (m[2] === undefined) return exprRows.register([EXPR_LEAF, (n * 180) / Math.PI, P.U_DEG]);
-  const deg = m[2] === "rad" ? (n * 180) / Math.PI : m[2] === "grad" ? n * 0.9 : m[2] === "turn" ? n * 360 : n;
-  return exprRows.register([EXPR_LEAF, deg, P.U_DEG]);
+/** A folded number, or null when it isn't one CSS can carry on with. */
+function numberTerm(n: number): CalcTerm | null {
+  return Number.isNaN(n) ? null : { l: null, n };
 }
 
 /**
- * A max()/min()/clamp() or other math function in a length, registered as a row and returned as a
- * length with unit U_EXPR. Null for anything else, or for arguments that aren't lengths this build
- * can evaluate; a function whose value is a number can't stand for a length either.
+ * A math function, typed as CSS Values 4 §10.9 has it: each argument is a whole <calc-sum>, typed
+ * through any nesting, and the arguments have to agree before anything folds. Numbers fold here,
+ * since a number has nothing to wait for; lengths become a row the runtime evaluates. Null when it
+ * isn't a math function, when it doesn't type check (with `mathInvalid` set), or when this build
+ * can't evaluate it.
  */
-function parseExpr(s: string, allowAuto: boolean): Len | null {
+function mathFunction(s: string): CalcTerm | null {
   const open = s.indexOf("(");
-  if (open < 1 || s[s.length - 1] !== ")") return null;
+  if (open < 1 || !wrapped(s.slice(open))) return null;
   const name = s.slice(0, open);
   if (!LENGTH_MATH.has(name) && !NUMBER_MATH.has(name)) return null;
-  mathInvalid = false;
   let args = exprArgs(s.slice(open + 1, s.length - 1)).map((a) => a.trim());
   // round() may name a strategy first; without one it is `nearest`.
   let strategy = 0;
@@ -628,66 +617,87 @@ function parseExpr(s: string, allowAuto: boolean): Len | null {
   }
   if (name === "clamp" ? args.length !== 3 : args.length < 1) return null;
   if (name === "sin" || name === "cos" || name === "tan") {
+    // An angle or a number (radians) in, a number out.
     if (args.length !== 1) return null;
-    const id = angleArg(args[0]);
-    if (id === null) { mathInvalid = true; return null; }
-    exprRows.register([name === "sin" ? EXPR_SIN : name === "cos" ? EXPR_COS : EXPR_TAN, id]);
-    mathInvalid = true; // its value is a number, not a length
-    return null;
+    const t = angleSum(args[0]);
+    if (t === null) { mathInvalid = true; return null; }
+    return numberTerm(name === "sin" ? Math.sin(t.v) : name === "cos" ? Math.cos(t.v) : Math.tan(t.v));
   }
+  const ts: CalcTerm[] = [];
+  for (const a of args) {
+    const t = calcSum(a, false);
+    if (t === null) return null;
+    ts.push(t);
+  }
+  const numbers = ts[0].l === null;
+  if (ts.some((t) => (t.l === null) !== numbers)) { mathInvalid = true; return null; }
+  const n = ts.map((t) => t.n);
   if (NUMBER_MATH.has(name)) {
-    const arity = name === "atan2" || name === "pow" ? 2 : name === "log" ? args.length : 1;
+    const arity = name === "atan2" || name === "pow" ? 2 : name === "log" ? (args.length === 2 ? 2 : 1) : 1;
     if (name === "hypot" ? args.length < 1 : args.length !== arity) return null;
-    const ids: number[] = [];
-    for (const a of args) {
-      const m = mathArg(a);
-      if (m === null || !m.number) { mathInvalid = true; return null; }
-      ids.push(m.id);
+    // hypot() of lengths is a length, which this build doesn't evaluate; the others want numbers.
+    if (!numbers) { if (name !== "hypot") mathInvalid = true; return null; }
+    // asin(), acos(), atan() and atan2() give an angle, which is neither a length nor a number.
+    if (name === "asin" || name === "acos" || name === "atan" || name === "atan2") { mathInvalid = true; return null; }
+    if (name === "pow") return numberTerm(Math.pow(n[0], n[1]));
+    if (name === "sqrt") return numberTerm(n[0] < 0 ? NaN : Math.sqrt(n[0]));
+    if (name === "hypot") return numberTerm(Math.hypot(...n));
+    if (name === "exp") return numberTerm(Math.exp(n[0]));
+    if (n.length === 1) return numberTerm(n[0] > 0 ? Math.log(n[0]) : NaN);
+    return numberTerm(n[0] > 0 && n[1] > 0 && n[1] !== 1 ? Math.log(n[0]) / Math.log(n[1]) : NaN);
+  }
+  if ((name === "mod" || name === "rem") && args.length !== 2) return null;
+  if ((name === "abs" || name === "sign") && args.length !== 1) return null;
+  if (numbers) {
+    if (name === "min") return numberTerm(Math.min(...n));
+    if (name === "max") return numberTerm(Math.max(...n));
+    if (name === "clamp") return numberTerm(Math.max(n[0], Math.min(n[1], n[2])));
+    if (name === "abs") return numberTerm(Math.abs(n[0]));
+    if (name === "sign") return numberTerm(Math.sign(n[0]));
+    if (name === "round") {
+      const step = n.length > 1 ? n[1] : 1;
+      if (!(step > 0)) return null;
+      const q = n[0] / step;
+      const r = strategy === 1 ? Math.ceil(q) : strategy === 2 ? Math.floor(q) : strategy === 3 ? Math.trunc(q) : Math.round(q);
+      return numberTerm(r * step);
     }
-    const op = name === "asin" ? EXPR_ASIN : name === "acos" ? EXPR_ACOS : name === "atan" ? EXPR_ATAN
-      : name === "atan2" ? EXPR_ATAN2 : name === "pow" ? EXPR_POW : name === "sqrt" ? EXPR_SQRT
-      : name === "hypot" ? EXPR_HYPOT : name === "log" ? EXPR_LOG : EXPR_EXP;
-    if (name === "hypot") exprRows.register([op, ids.length, ...ids]);
-    else if (name === "log") exprRows.register([op, ids[0], ids.length > 1 ? ids[1] : -1]);
-    else exprRows.register([op, ...ids]);
-    mathInvalid = true; // its value is a number or an angle, not a length
+    if (n[1] === 0) return null;
+    return numberTerm(name === "mod" ? n[0] - n[1] * Math.floor(n[0] / n[1]) : n[0] - n[1] * Math.trunc(n[0] / n[1]));
+  }
+  const ls = ts.map((t) => t.l as Len);
+  if (name === "sign") {
+    // sign() of a length is a number, known here only when the length doesn't wait for a base.
+    const l = ls[0];
+    if (l.u !== P.U_EXPR && (l.u === P.U_PX || l.v === 0)) return numberTerm(Math.sign(l.v));
     return null;
   }
-  const ids: number[] = [];
-  // The arguments are all lengths or all numbers: a bare 0 is a number, so min(0, 100%) doesn't
-  // type check and the declaration is invalid (CSS Values 4, the calc() type rules).
-  let numbers = false;
-  for (let k = 0; k < args.length; k++) {
-    const bareZero = /^[-+]?0*(\.0*)?$/.test(args[k]);
-    const l = parseLength(args[k], allowAuto);
-    // A leaf the runtime can't evaluate on its own — `lh`, which is resolved against the
-    // element's line height before the value is stored — can't go into a row.
-    if (l === null || !inRow(l)) return null;
-    const isNumber = bareZero;
-    if (k === 0) numbers = isNumber;
-    else if (isNumber !== numbers) {
-      mathInvalid = true;
-      return null;
-    }
-    ids.push(exprRows.register(isNumber ? [EXPR_LEAF, 0, P.U_NONE] : [EXPR_LEAF, l.v, l.u]));
-  }
+  // A leaf the runtime can't evaluate on its own — `lh`, which is resolved against the element's
+  // line height before the value is stored — can't go into a row.
+  if (!ls.every(inRow)) return null;
+  const ids = ls.map(exprId);
+  let row: number[];
   if (name === "round") {
-    const step = ids.length > 1 ? ids[1] : exprRows.register([EXPR_LEAF, 1, numbers ? P.U_NONE : P.U_PX]);
-    return { v: exprRows.register([EXPR_ROUND, strategy, ids[0], step]), u: P.U_EXPR };
+    const step = ids.length > 1 ? ids[1] : exprRows.register([EXPR_LEAF, 1, P.U_PX]);
+    row = [EXPR_ROUND, strategy, ids[0], step];
+  } else if (name === "mod" || name === "rem") {
+    row = [name === "mod" ? EXPR_MOD : EXPR_REM, ids[0], ids[1]];
+  } else if (name === "abs") {
+    row = [EXPR_ABS, ids[0]];
+  } else if (name === "clamp") {
+    row = [EXPR_CLAMP, 3, ids[0], ids[1], ids[2]];
+  } else {
+    row = [name === "min" ? EXPR_MIN : EXPR_MAX, ids.length, ...ids];
   }
-  if (name === "mod" || name === "rem") {
-    if (ids.length !== 2) return null;
-    const op = name === "mod" ? EXPR_MOD : EXPR_REM;
-    return { v: exprRows.register([op, ids[0], ids[1]]), u: P.U_EXPR };
-  }
-  if (name === "abs" || name === "sign") {
-    if (ids.length !== 1) return null;
-    return { v: exprRows.register([name === "abs" ? EXPR_ABS : EXPR_SIGN, ids[0]]), u: P.U_EXPR };
-  }
-  const row = name === "clamp"
-    ? [EXPR_CLAMP, 3, ids[0], ids[1], ids[2]]
-    : [name === "min" ? EXPR_MIN : EXPR_MAX, ids.length, ...ids];
-  return { v: exprRows.register(row), u: P.U_EXPR };
+  return { l: { v: exprRows.register(row), u: P.U_EXPR }, n: 0 };
+}
+
+/** A math function in a length, as the length it stands for; one whose value is a number can't
+ *  stand for a length, so that is a type error. */
+function parseExpr(s: string): Len | null {
+  const t = mathFunction(s);
+  if (t === null) return null;
+  if (t.l === null) { mathInvalid = true; return null; }
+  return t.l;
 }
 
 // Absolute units, in CSS pixels (1in is 96px by definition).
@@ -697,7 +707,7 @@ const ABSOLUTE_PX: Record<string, number> = {
 
 export function parseLength(s: string, allowAuto: boolean, allowIntrinsic: boolean = false): Len | null {
   s = s.trim().toLowerCase();
-  if (allowAuto && s === "auto") return { v: 0, u: P.U_AUTO };
+  mathInvalid = false;
   // The intrinsic sizing keywords, which only the width and height properties take.
   if (allowIntrinsic) {
     if (s === "min-content") return { v: 0, u: P.U_MIN_CONTENT };
@@ -708,6 +718,20 @@ export function parseLength(s: string, allowAuto: boolean, allowIntrinsic: boole
     // same size under its old name.
     if (s === "stretch" || s === "-webkit-fill-available") return { v: 0, u: P.U_STRETCH };
   }
+  // A bare 0 is a length here, at the property's own grammar, and only here: inside a math
+  // function it is a number (CSS Values 4 §10.9).
+  if (/^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?$/.test(s)) return parseFloat(s) === 0 ? { v: 0, u: P.U_PX } : null;
+  const fn = parseExpr(s);
+  if (fn !== null) return fn;
+  const calc = parseCalc(s, allowAuto);
+  if (calc !== null) return calc;
+  return lengthLeaf(s, allowAuto);
+}
+
+/** A dimension, `auto` where it is allowed, or a safe-area inset: a length that isn't a math
+ *  function. A plain number, zero or not, isn't one. */
+function lengthLeaf(s: string, allowAuto: boolean): Len | null {
+  if (allowAuto && s === "auto") return { v: 0, u: P.U_AUTO };
   // The safe-area insets are zero on macOS (there is no notch or rounded screen corner to avoid).
   if (s.startsWith("env(") && s.endsWith(")")) {
     const name = s.slice(4, s.length - 1).trim();
@@ -715,18 +739,13 @@ export function parseLength(s: string, allowAuto: boolean, allowIntrinsic: boole
       name === "safe-area-inset-bottom" || name === "safe-area-inset-left") return { v: 0, u: P.U_PX };
     return null;
   }
-  const fn = parseExpr(s, allowAuto);
-  if (fn !== null) return fn;
-  const calc = parseCalc(s, allowAuto);
-  if (calc !== null) return calc;
   // A number may carry an explicit sign and an exponent (CSS's `<number>` grammar, which
-  // Tailwind uses for `rounded-full`'s 3.40282e38px), and a unitless length is only valid when
-  // it is zero.
+  // Tailwind uses for `rounded-full`'s 3.40282e38px).
   const m = /^([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)(px|%|vw|vh|em|lh|rem|in|cm|mm|q|pt|pc|ex|ch|cqw|cqh|cqi|cqb|cqmin|cqmax)?$/.exec(s);
   if (!m) return null;
   const n = parseFloat(m[1]);
   const unit = m[2];
-  if (unit === undefined) return n === 0 ? { v: 0, u: P.U_PX } : null;
+  if (unit === undefined) return null;
   switch (unit) {
     case "px": return { v: n, u: P.U_PX };
     case "%": return { v: n, u: P.U_PCT };
@@ -777,7 +796,7 @@ export function lengths(prop: string, value: string, props: number[], allowAuto:
     const l = parseLength(part, allowAuto);
     if (!l) {
       return takeMathInvalid()
-        ? `invalid value '${part}' for '${prop}': its arguments mix a number with a length, so the declaration is ignored`
+        ? `invalid value '${part}' for '${prop}': its math doesn't type check as a length, so the declaration is ignored`
         : `unsupported length '${part}' for '${prop}'`;
     }
     if (nonNegative && l.v < 0) return `invalid value '${part}' for '${prop}': it can't be negative, so the declaration is ignored`;
@@ -794,7 +813,7 @@ export function single(prop: string, value: string, p: number, allowAuto: boolea
   const l = parseLength(value, allowAuto, allowIntrinsic);
   if (!l) {
     return takeMathInvalid()
-      ? `invalid value '${value}' for '${prop}': its arguments mix a number with a length, so the declaration is ignored`
+      ? `invalid value '${value}' for '${prop}': its math doesn't type check as a length, so the declaration is ignored`
       : `unsupported value '${value}' for '${prop}'`;
   }
   if (nonNegative && l.u !== P.U_AUTO && l.v < 0) return `invalid value '${value}' for '${prop}': it can't be negative, so the declaration is ignored`;
