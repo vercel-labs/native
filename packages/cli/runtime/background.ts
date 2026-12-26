@@ -19,6 +19,7 @@ import { hasTransform } from "./transform.ts";
 import { evalExpr } from "../shared/css/length-exprs.ts";
 import { rootFontSize } from "./root-size.ts";
 import { axisText } from "../shared/css/position.ts";
+import { noteShiftUnsafe } from "./scroll-shift.ts";
 import { gradientCss } from "../shared/css/gradients.ts";
 
 export class BackgroundTables {
@@ -380,6 +381,9 @@ function paintLayers(el: Node, geom: Node, x: number, y: number, w: number, h: n
     // rendering).
     const attachment = field(attachments, layer, 0, 1);
     const fixed = attachment === P.BA_FIXED && !inTransform(el);
+    // A layer placed against the viewport holds its place while the page scrolls: a box painted
+    // around it cannot replay its pixels under a translate (paint.ts, canReplayShifted).
+    if (fixed) noteShiftUnsafe();
     const area = fixed
       ? [0, 0, viewport.w, viewport.h]
       : boxRect(geom, x, y, w, h, Number.isNaN(origin) ? P.BX_PADDING : origin);

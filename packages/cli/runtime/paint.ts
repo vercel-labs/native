@@ -44,7 +44,9 @@ import type { FilterOp } from "./filters.ts";
 import { paintSelectPopup } from "./select-popup.ts";
 import { willChangeRows } from "../shared/css/willchange.ts";
 import { scrollbarNow } from "./app/scrollbar.ts";
-import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, isAutoLayer, noteBackdropAlpha, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarFill, noteScrollBarState, noteScrollCulled, noteScrollFloat, noteScrollText, noteTransform, scrollContentPainted, scrollContentRecorded } from "./compositor.ts";
+import { noteCullEvent, noteShiftUnsafe, scrollShift } from "./scroll-shift.ts";
+import { rasterScale } from "./device.ts";
+import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, isAutoLayer, noteBackdropAlpha, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarFill, noteScrollBarState, noteScrollCulled, noteScrollFloat, noteScrollText, noteScrollUnsafe, noteTransform, scrollContentPainted, scrollContentRecorded } from "./compositor.ts";
 import { frameTimes } from "./frame-times.ts";
 
 setPaintBoundsHook(paintBoundsOf);
@@ -2575,7 +2577,7 @@ function clipGrowth(el: Node, axis: number): number {
   return el.sv[axis] === P.OV_CLIP ? clipMargin(el)[1] : 0;
 }
 
-function clipChain(el: Node): number[][] {
+function clipChain(el: Node, holders: Element[] | null = null): number[][] {
   const out: number[][] = [];
   const pos = el.sv[P.P_POSITION];
   const outOfFlow = pos === P.POS_ABSOLUTE || pos === P.POS_FIXED;
@@ -2607,6 +2609,7 @@ function clipChain(el: Node): number[][] {
         box.push(...(gx !== 0 || gy !== 0 ? grownRadii(fr, gx, gy) : fr));
       }
       out.push(box);
+      if (holders !== null) holders.push(a);
     }
     a = a.parentElement;
   }
@@ -2617,9 +2620,13 @@ function clipChain(el: Node): number[][] {
     if (c.su[P.P_CLIP] !== P.U_LIST) continue;
     const p = absolutePosition(c);
     const r = clipRect(c, p[0], p[1], c.w, c.h);
-    if (r !== null) out.push([r[0], r[1], r[2], r[3], c.serial]);
+    if (r !== null) {
+      out.push([r[0], r[1], r[2], r[3], c.serial]);
+      if (holders !== null) holders.push(c);
+    }
   }
   out.reverse();
+  if (holders !== null) holders.reverse();
   return out;
 }
 
@@ -2907,6 +2914,7 @@ function inClip(x: number, y: number, w: number, h: number): boolean {
  * belongs to them, so the walk covers its ancestors either way.
  */
 function noteCulled(el: Node): void {
+  noteCullEvent();
   for (let p: Node | null = el; p !== null;) {
     if (p instanceof Element && scrollContentPainted(p)) noteScrollCulled(p);
     // A shadow tree's root is not an element; what paints around its content is the host.
@@ -3234,13 +3242,25 @@ function scrollsContent(el: Element): boolean {
  *  moved subtree is never replayed. */
 let carriedSubtree = 0;
 
+/** A shift the paint is about to hand the next paintBox call, read and cleared there: a box a
+ *  scroll moved replays its range under a translate of that shift, and only that box may. */
+let pendingShiftActive = false;
+let pendingShiftX = 0;
+let pendingShiftY = 0;
+
+/** The box's range was recorded outside a scroll container, so a scroll can move it as a whole. */
+const SHIFT_RECORDED = 1;
+/** The range holds a culled box or one placed against the viewport: a translate would be wrong. */
+const SHIFT_UNSAFE = 2;
 
 /** How many layer lists are open: inside one, the box's commands don't index the root list the
  *  host keeps. */
 let layerDepth = 0;
 
-/** Whether a box's recorded range can stand in for walking it this frame. */
-function canReplay(el: Node, x: number, y: number, parentOpacity: number, skipBg: boolean): boolean {
+/** Whether the box's record still stands for its subtree: the list its range was appended to is the
+ *  one the host holds, nothing in the box or above it changed since, and its size, fade and scroll
+ *  are the ones that paint read. */
+function replayable(el: Node, parentOpacity: number, skipBg: boolean): boolean {
   if (el.paintCount <= 0 || el.paintEpoch !== retained.presentedEpoch) return false;
   let dirty = el.dirtyAt > carriedSubtree ? el.dirtyAt : carriedSubtree;
   // A positioned box is painted by the stacking context that reaches it, not by the boxes between
@@ -3252,9 +3272,40 @@ function canReplay(el: Node, x: number, y: number, parentOpacity: number, skipBg
     }
   }
   if (dirty >= retained.presentedFrame) return false;
-  return el.paintX === x && el.paintY === y && el.paintW === el.w && el.paintH === el.h &&
-    el.paintOpacity === parentOpacity && el.paintBg === (skipBg ? 1 : 0) &&
-    el.paintScrollX === openScrollX && el.paintScrollY === openScrollY;
+  return el.paintW === el.w && el.paintH === el.h && el.paintOpacity === parentOpacity &&
+    el.paintBg === (skipBg ? 1 : 0) && el.paintScrollX === openScrollX &&
+    el.paintScrollY === openScrollY;
+}
+
+/** Whether a box's recorded range can stand in for walking it where it paints now. */
+function canReplay(el: Node, x: number, y: number, parentOpacity: number, skipBg: boolean): boolean {
+  return replayable(el, parentOpacity, skipBg) && el.paintX === x && el.paintY === y;
+}
+
+/**
+ * Whether a box's recorded range can stand in for walking it at a place a scroll moved it to. The
+ * range holds the box's painting in the page's own space, so a paint at another offset appends it
+ * under a translate of the difference, one whole shift away: the reading `sx`, `sy` are the offsets
+ * the box paints under now, and `paintX`, `paintY` plus the offsets it recorded under name the same
+ * place in that space. The range has to have been recorded outside a scroll container, and to hold
+ * nothing a translate cannot carry; the shift has to land on whole pixels of both the page and the
+ * device (a fill inside a transform snaps in device space, an image draws its rect from the matrix,
+ * and only a whole number of both leaves the pixels where a walk would put them).
+ */
+function canReplayShifted(el: Node, x: number, y: number, sx: number, sy: number,
+    parentOpacity: number, skipBg: boolean): boolean {
+  if ((el.paintShiftSafe & SHIFT_RECORDED) === 0 || (el.paintShiftSafe & SHIFT_UNSAFE) !== 0) return false;
+  if (!replayable(el, parentOpacity, skipBg)) return false;
+  if (Math.abs((x + sx) - (el.paintX + el.paintShiftX)) >= 1e-6) return false;
+  if (Math.abs((y + sy) - (el.paintY + el.paintShiftY)) >= 1e-6) return false;
+  const dx = x - el.paintX;
+  const dy = y - el.paintY;
+  if (dx === 0 && dy === 0) return false;
+  if (Math.abs(dx - Math.round(dx)) >= 1e-6 || Math.abs(dy - Math.round(dy)) >= 1e-6) return false;
+  const scale = rasterScale();
+  if (Math.abs(dx * scale - Math.round(dx * scale)) >= 1e-6 ||
+    Math.abs(dy * scale - Math.round(dy * scale)) >= 1e-6) return false;
+  return true;
 }
 
 /** Remembers the range [first, first+count) as this box's painting, at the place that painted it. */
@@ -3276,6 +3327,11 @@ function noteRange(el: Node, first: number, count: number, x: number, y: number,
 function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg: boolean,
   below: Node[] | null = null, mode: number = 0, wrapped: boolean = false, groupApplied: boolean = false): void {
   const carried = carriedSubtree;
+  // A shift belongs to the box the scroll moved, and only to it: a child paints at its own place.
+  const hasShift = pendingShiftActive;
+  const sx = pendingShiftX;
+  const sy = pendingShiftY;
+  pendingShiftActive = false;
   if (el.subtreeDirtyAt > carriedSubtree) carriedSubtree = el.subtreeDirtyAt;
   // Only an element's own painting is recorded: a text run or a generated box paints inside the
   // box that draws it, and a floats-only pass paints a second time under the first.
@@ -3284,15 +3340,44 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
     // (paintHeld). Replaying a row or cell there would append its recorded range and never queue
     // the held boxes, so those boxes would vanish from the frame; inside the held pass every box
     // is walked.
-    if (retained.allowSkip && holdDepth === 0 && canReplay(el, x, y, parentOpacity, skipBg)) {
-      const at = hostPaintIndex();
-      const n = hostPaintReplay(el.paintFirst, el.paintCount);
-      if (n >= 0) {
-        noteRange(el, at, n, x, y, parentOpacity, skipBg);
-        retained.replays++;
-        retained.replayCmds += n;
-        carriedSubtree = carried;
-        return;
+    if (retained.allowSkip && holdDepth === 0) {
+      if (canReplay(el, x, y, parentOpacity, skipBg)) {
+        const at = hostPaintIndex();
+        const n = hostPaintReplay(el.paintFirst, el.paintCount);
+        if (n >= 0) {
+          // The range can hold something a scroll cannot carry (a fixed background its own paint
+          // placed): appending it painted nothing this frame, so the boxes around it and the
+          // containers it sits in have to hear about it here. Without that they record a list a
+          // later scroll moves as a whole, and the scroll composites the layer where it stood.
+          if ((el.paintShiftSafe & SHIFT_UNSAFE) !== 0) {
+            noteShiftUnsafe();
+            noteScrollersUnsafe();
+          }
+          noteRange(el, at, n, x, y, parentOpacity, skipBg);
+          retained.replays++;
+          retained.replayCmds += n;
+          carriedSubtree = carried;
+          return;
+        }
+      } else if (hasShift && canReplayShifted(el, x, y, sx, sy, parentOpacity, skipBg)) {
+        // The range holds the box in the page's own space, so a translate puts it where this paint
+        // stands. The range keeps the coordinates it was recorded in: only where it starts in this
+        // list moves, and it stays the range a later frame appends again.
+        hostTransformPush(el.serial, P.PK_TRANSFORM, 1, 0, 0, 1, x - el.paintX, y - el.paintY);
+        const at = hostPaintIndex();
+        const n = hostPaintReplay(el.paintFirst, el.paintCount);
+        hostStatePop();
+        if (n >= 0) {
+          // A translate is not a command a range can hold: the boxes around this one walk.
+          noteSpecial();
+          el.paintFirst = at;
+          el.paintCount = n;
+          el.paintEpoch = retained.epoch;
+          retained.replays++;
+          retained.replayCmds += n;
+          carriedSubtree = carried;
+          return;
+        }
       }
     }
     const first = hostPaintIndex();
@@ -3300,7 +3385,12 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
     const jobs = textJobs.length;
     const bars = pendingBars.length;
     const held = heldBoxes.length;
+    // What the box's own paint met: a box it culled is one its range holds no pixels for, and a box
+    // it placed against the viewport is one a translate cannot carry along.
+    const culls = scrollShift.culls;
+    const unsafe = scrollShift.unsafe;
     paintBoxBody(el, x, y, parentOpacity, skipBg, below, mode, wrapped, groupApplied);
+    if (scrollShift.unsafe !== unsafe) noteScrollersUnsafe();
     const count = hostPaintIndex() - first;
     // A box whose painting waits on a later call (held text, a scrollbar drawn once its
     // positioned layer is done, a collapsing table's held inline boxes), opens a layer, or emits
@@ -3309,12 +3399,18 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
     if (count > 0 && layerDepth === 0 && retained.specials === specials &&
       textJobs.length === jobs && pendingBars.length === bars && heldBoxes.length === held) {
       noteRange(el, first, count, x, y, parentOpacity, skipBg);
+      el.paintShiftX = hasShift ? sx : 0;
+      el.paintShiftY = hasShift ? sy : 0;
+      el.paintShiftSafe = (hasShift ? SHIFT_RECORDED : 0) |
+        (scrollShift.culls !== culls || scrollShift.unsafe !== unsafe ? SHIFT_UNSAFE : 0);
       retained.records++;
     } else {
       el.paintCount = 0;
     }
   } else {
+    const unsafe = scrollShift.unsafe;
     paintBoxBody(el, x, y, parentOpacity, skipBg, below, mode, wrapped, groupApplied);
+    if (scrollShift.unsafe !== unsafe) noteScrollersUnsafe();
   }
   carriedSubtree = carried;
 }
@@ -4012,40 +4108,88 @@ const wrappedScrollers: Node[] = [];
  *  painted in there already moves with that scroll and takes no wrapper for it. */
 const scrolledContent: Node[] = [];
 
+/** Marks every scroll container the paint is inside of, or has wrapped a box for, as one a scroll
+ *  cannot move: the box just painted places something against the viewport, or holds a clip that
+ *  would stay where the paint left it. Asked where such a box is painted, since only a scroll of
+ *  these containers would show it in the wrong place. */
+function noteScrollersUnsafe(): void {
+  for (let i = 0; i < scrolledContent.length; i++) noteScrollUnsafe(scrolledContent[i]);
+  for (let i = 0; i < wrappedScrollers.length; i++) noteScrollUnsafe(wrappedScrollers[i]);
+}
+
+/** Whether `el` sits inside `scroller`, whose scroll the paint wrapped a box for: a clip the box's
+ *  own ancestors there own moves with the scrollport's content, so moving the box alone would leave
+ *  the clip behind (paintPositioned marks that container for it). */
+function insideScroller(el: Element, scroller: Element): boolean {
+  for (let p: Element | null = el.parentElement; p !== null; p = p.parentElement) {
+    if (p === scroller) return true;
+  }
+  return false;
+}
+
 /**
  * Pushes a transform command for each scroll container this positioned box was painted outside
  * of, up to the nearest box that paints its own layer (whose painting is inside every container
  * above it). Answers the containers it wrapped, for the caller to unwrap.
  */
-function pushOutsideScrollTransforms(el: Node): Node[] {
-  const pushed: Node[] = [];
+function pushOutsideScrollTransforms(el: Node): Element[] {
+  const pushed: Element[] = [];
   for (let p: Node | null = el.parentElement; p !== null; p = p.parentElement) {
-    if (p instanceof Element && wrappedScrollers.indexOf(p) < 0 && scrolledContent.indexOf(p) < 0 &&
-      scrollContentPainted(p)) {
-      // A damaged list carries the wrapper too: the host snaps what is inside a transform in device
-      // space, and without it the box's edges under a fractional scroll offset would land half a
-      // pixel from where the full frame drew them. Only a full paint hands it to the compositor.
-      noteSpecial();
-      const index = hostTransformPushIndexed(el.serial, P.PK_TRANSFORM, 1, 0, 0, 1, 0, 0);
-      if (scrollContentRecorded(p)) noteOutsideScrollTransform(p, index);
-      wrappedScrollers.push(p);
-      pushed.push(p);
+    if (p instanceof Element && wrappedScrollers.indexOf(p) < 0 && scrolledContent.indexOf(p) < 0) {
+      if (scrollContentPainted(p)) {
+        // A damaged list carries the wrapper too: the host snaps what is inside a transform in
+        // device space, and without it the box's edges under a fractional scroll offset would land
+        // half a pixel from where the full frame drew them. Only a full paint hands it to the
+        // compositor.
+        noteSpecial();
+        const index = hostTransformPushIndexed(el.serial, P.PK_TRANSFORM, 1, 0, 0, 1, 0, 0);
+        if (scrollContentRecorded(p)) noteOutsideScrollTransform(p, index);
+        wrappedScrollers.push(p);
+        pushed.push(p);
+      } else if (scrollComposites(p) && (p === document.documentElement || scrollsContent(p))) {
+        // The box is painted before this container's content transform exists (its negative
+        // z-index pass paints before its in-flow content), so it carries no wrapper for the scroll:
+        // moving the recorded list would leave the box where it stands.
+        noteScrollUnsafe(p);
+      }
     }
     if (p instanceof Element && paintsItsOwnLayer(p)) break;
   }
   return pushed;
 }
 
+/**
+ * The paint culled a positioned box a scroll of a container around it could otherwise reveal, and
+ * that container has not recorded its content yet: the negative z-index pass paints before the
+ * container's in-flow content, so the guard in `pushOutsideScrollTransforms` never sees this box
+ * and `noteCulled` finds no list to mark. The box holds no pixels in the list that container is
+ * about to record, so the container is marked here and keeps the mark when it registers
+ * (compositor.ts, noteScrollUnsafe): a scroll of it paints the scrollport instead of moving a list
+ * the box is missing from.
+ */
+function noteCulledOutsideScrollers(el: Node): void {
+  for (let p: Node | null = el.parentElement; p !== null; p = p.parentElement) {
+    if (p instanceof Element && wrappedScrollers.indexOf(p) < 0 && scrolledContent.indexOf(p) < 0 &&
+      !scrollContentPainted(p) && scrollComposites(p) &&
+      (p === document.documentElement || scrollsContent(p))) {
+      noteScrollUnsafe(p);
+    }
+    if (p instanceof Element && paintsItsOwnLayer(p)) break;
+  }
+}
+
 /** Whether a scroll step of `el` moves the recorded list instead of painting the scrollport again:
- *  its bar is always drawn (`overflow: scroll`), so no faded bar comes back to force a paint. A
- *  list whose overlay bar has faded paints its scrollport on the first step, then the damaged
- *  list can't be composited and every step paints. */
+ *  the last paint left nothing on screen that the step itself has to draw. `overflow: scroll`
+ *  keeps its bar drawn, and a faded `overflow: auto` bar is recorded transparent, so the step puts
+ *  its alpha back through the compositor (setScrollBarVisible). The page's own scroller keeps its
+ *  rule: its bar follows the viewport's overflow, not the root box's computed one. */
 function scrollComposites(el: Element): boolean {
   if (el.sv[P.P_SCROLLBAR_WIDTH] === P.SBW_NONE) return true;
   if (el === document.documentElement) {
     return viewportOverflowX() === P.OV_SCROLL || viewportOverflowY() === P.OV_SCROLL;
   }
-  return el.sv[P.P_OVERFLOW_X] === P.OV_SCROLL || el.sv[P.P_OVERFLOW_Y] === P.OV_SCROLL;
+  const ox = el.sv[P.P_OVERFLOW_X], oy = el.sv[P.P_OVERFLOW_Y];
+  return ox === P.OV_SCROLL || oy === P.OV_SCROLL || ox === P.OV_AUTO || oy === P.OV_AUTO;
 }
 
 /** Whether a positioned box will carry a scroll transform of its own (see
@@ -4084,6 +4228,11 @@ function paintPositioned(el: Node, parentOpacity: number): void {
   // A box the ellipsis of an ancestor's line replaces draws nothing: that box's own walk leaves it
   // to this layer, so the layer has to hide it too.
   if (elidedByAncestor(el)) return;
+  // A box the scroll places (sticky, or held by the viewport) is painted where the offsets say,
+  // not where the box around it stands: a translate of the box that holds it cannot carry it, and
+  // a scroll that only moves the recorded transforms would show it where the old offsets put it.
+  const position = el.sv[P.P_POSITION];
+  if ((position === P.POS_FIXED || position === P.POS_STICKY) && positionedDepth > 0) noteShiftUnsafe();
   const p = absolutePosition(el);
   // A positioned box painted outside a scroll container it will move with carries a transform the
   // scroll edits, so where it stands now is not where a later scroll shows it: it paints whole.
@@ -4092,9 +4241,11 @@ function paintPositioned(el: Node, parentOpacity: number): void {
   // when the clip misses that rectangle, as the in-flow walk skips its children.
   if (cullingOn() && !moving && subtreeFitsBox(el) && !screenInClip(p[0], p[1], el.w, el.h)) {
     noteCulled(el);
+    if (position !== P.POS_FIXED) noteCulledOutsideScrollers(el);
     return;
   }
-  const clips = clipChain(el);
+  const clipHolders: Element[] = [];
+  const clips = clipChain(el, clipHolders);
   let pushedClips = 0;
   for (const r of clips) {
     // Inside a wrapper the compositor moves, an ancestor's clip is already open outside it; a
@@ -4111,7 +4262,39 @@ function paintPositioned(el: Node, parentOpacity: number): void {
   // with the content transform instead of the container painting the page again (compositor.ts).
   // The ancestor clips stay outside those commands: a scrollport does not move with its content.
   // A fixed box doesn't scroll and carries none.
-  const scrolling = el.sv[P.P_POSITION] === P.POS_FIXED ? [] : pushOutsideScrollTransforms(el);
+  const scrolling = position === P.POS_FIXED ? [] : pushOutsideScrollTransforms(el);
+  // A clip one of these containers holds inside it moves with the container's content, but the
+  // paint pushes it outside the wrapper a scroll edits: a scroll would leave the clip where the
+  // paint put it and cut the box at the wrong place. The container has to paint the scrollport.
+  for (let k = 0; k < scrolling.length; k++) {
+    for (let i = 0; i < clipHolders.length; i++) {
+      if (insideScroller(clipHolders[i], scrolling[k])) {
+        noteScrollUnsafe(scrolling[k]);
+        break;
+      }
+    }
+  }
+  // The box is placed by the scroll offsets rather than by where the box around it stands, so a
+  // scroll that only moves the recorded transforms would show it where the old offsets put it, and
+  // neither would a translate of that box carry it: every container it was wrapped for, and every
+  // one whose content transform is open around it, has to paint the scrollport instead.
+  if (position === P.POS_FIXED || position === P.POS_STICKY) {
+    if (scrolledContent.length > 0 || wrappedScrollers.length > 0) noteScrollersUnsafe();
+  }
+  // The box stands that far from where the page's own space holds it: the offsets of the
+  // containers it was wrapped for. A paint after a scroll replays the range it recorded there
+  // under a translate of the difference (see canReplayShifted). A box already inside a wrapper
+  // moves with that wrapper and takes no shift of its own.
+  let shiftX = 0;
+  let shiftY = 0;
+  let shifted = false;
+  if (scrolling.length >= 1 && wrappedScrollers.length === scrolling.length) {
+    for (let i = 0; i < scrolling.length; i++) {
+      shiftX += scrolling[i].scrollX;
+      shiftY += scrolling[i].scrollY;
+    }
+    shifted = true;
+  }
   // A transformed box pushes its matrix in paintBox, which then paints the box's own context
   // inside it; going through paintContext here would paint that context's positioned layer a
   // second time, outside the transform.
@@ -4119,7 +4302,15 @@ function paintPositioned(el: Node, parentOpacity: number): void {
   const outerMoves = paintMoves;
   if (moving) paintMoves++;
   if (!hasTransform(el) && paintsItsOwnLayer(el)) paintContext(el, p[0], p[1], parentOpacity, false);
-  else paintBox(el, p[0], p[1], parentOpacity, false, null, 1);
+  else {
+    if (shifted) {
+      pendingShiftActive = true;
+      pendingShiftX = shiftX;
+      pendingShiftY = shiftY;
+    }
+    paintBox(el, p[0], p[1], parentOpacity, false, null, 1);
+  }
+  pendingShiftActive = false;
   paintMoves = outerMoves;
   positionedDepth--;
   for (let k = scrolling.length - 1; k >= 0; k--) {
@@ -4397,6 +4588,7 @@ export function paintRootDamage(root: Node, rects: number[][]): boolean {
   openScrollX = 0;
   openScrollY = 0;
   paintMoves = 0;
+  pendingShiftActive = false;
   positionedClips.length = 0;
   const background = canvasColor(root);
   const spec = rectsText(rects);
@@ -4528,6 +4720,7 @@ function recordFull(root: Node, present: boolean): void {
   openScrollX = 0;
   openScrollY = 0;
   paintMoves = 0;
+  pendingShiftActive = false;
   positionedClips.length = 0;
   hostBegin(canvasColor(root));
   if (present && replayAllOn && replayAllCount > 0) {

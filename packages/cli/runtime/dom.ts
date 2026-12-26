@@ -2662,6 +2662,16 @@ export class Node extends EventTarget {
   paintBg = 0;
   paintScrollX = 0;
   paintScrollY = 0;
+  /** The scroll offsets that paint had moved the box by, when it recorded its range outside the
+   *  scroll container's own transform: the range stands in the page's unscrolled space, so a paint
+   *  at another offset appends it under a translate of the difference. */
+  paintShiftX = 0;
+  paintShiftY = 0;
+  /** What that range can do, as bits: 1 when it was recorded outside a scroll container, so a
+   *  later paint may append it under a translate; 2 when it holds a culled box or one the paint
+   *  placed against the viewport, which a translate would be wrong for (and which the boxes around
+   *  it hear of when it is appended). Zero says a walk repaints the box instead. */
+  paintShiftSafe = 0;
 
   // Layout output, border box relative to the parent's border box.
   x = 0;
