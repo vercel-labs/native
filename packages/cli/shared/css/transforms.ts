@@ -70,6 +70,32 @@ function parseNumber(s: string): number | null {
   return n !== null && Number.isFinite(n) ? n : null;
 }
 
+/**
+ * A scale factor: a <number>, or the <percentage> that names the same factor of one, which is how
+ * `scale: 50%` is `scale: 0.5` in the property (CSS Transforms 2 §5) and in the `scale()` function
+ * (§12.1). A percentage is linear but it is a factor of one on its own, so each one folds as
+ * `(50 / 100)` before the calc() is worked out: dividing the whole result by 100 would only be
+ * right when every percentage is added, and `calc(50% / 50%)` is 1, not 0.01. Each `%` has to be
+ * the one a number carries, or the text isn't a percentage.
+ */
+function parseScale(s: string): number | null {
+  const n = parseNumber(s);
+  if (n !== null) return n;
+  const t = s.trim().toLowerCase();
+  if (!t.includes("%")) return null;
+  for (let i = t.indexOf("%"); i >= 0; i = t.indexOf("%", i + 1)) {
+    if (i === 0 || !/[\d)]/.test(t[i - 1])) return null;
+    if (i + 1 < t.length && !/[\s+\-*/)]/.test(t[i + 1])) return null;
+  }
+  // A bare `50%` is the factor itself. Inside a calc() a sign directly in front of the number
+  // belongs to it, so `calc(-50%)` folds as `(-50 / 100)`, while a binary sign keeps its
+  // whitespace and stays outside the pair.
+  const bare = /^([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)%$/.exec(t);
+  if (bare !== null) return parseFloat(bare[1]) / 100;
+  const folded = t.replace(/([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)%/g, "($1 / 100)");
+  return folded.includes("%") ? null : parseNumber(folded);
+}
+
 /** The arguments of a function `name(...)`, or null when the text isn't that function. */
 function fnArgs(value: string, name: string): string[] | null {
   if (!value.startsWith(name + "(") || !value.endsWith(")")) return null;
@@ -189,6 +215,14 @@ function fnRecord(token: string): number[] | null {
       rec[at + 1] = P.U_NONE;
       return true;
     };
+    // A scale factor takes a percentage too, and holds it as the factor of one it means.
+    const scale = (s: string, at: number): boolean => {
+      const n = parseScale(s);
+      if (n === null) return false;
+      rec[at] = n;
+      rec[at + 1] = P.U_NONE;
+      return true;
+    };
     const ang = (s: string, at: number): boolean => {
       const a = parseAngle(s);
       if (a === null) return false;
@@ -219,14 +253,14 @@ function fnRecord(token: string): number[] | null {
     }
     if (kind === TK_SCALE) {
       if (args.length < 1 || args.length > 2) return null;
-      if (!num(args[0], 1)) return null;
-      if (args.length > 1) { if (!num(args[1], 3)) return null; }
+      if (!scale(args[0], 1)) return null;
+      if (args.length > 1) { if (!scale(args[1], 3)) return null; }
       else { rec[3] = rec[1]; rec[4] = P.U_NONE; }
       return record(rec, np);
     }
     if (kind === TK_SCALE_X || kind === TK_SCALE_Y) {
       if (args.length !== 1) return null;
-      return num(args[0], 1) ? record(rec, np) : null;
+      return scale(args[0], 1) ? record(rec, np) : null;
     }
     if (kind === TK_ROTATE || kind === TK_SKEW_X || kind === TK_SKEW_Y) {
       if (args.length !== 1) return null;
@@ -243,12 +277,12 @@ function fnRecord(token: string): number[] | null {
     }
     if (kind === TK_SCALE_3D) {
       if (args.length !== 3) return null;
-      if (!num(args[0], 1) || !num(args[1], 3) || !num(args[2], 5)) return null;
+      if (!scale(args[0], 1) || !scale(args[1], 3) || !scale(args[2], 5)) return null;
       return record(rec, np);
     }
     if (kind === TK_SCALE_Z) {
       if (args.length !== 1) return null;
-      return num(args[0], 1) ? record(rec, np) : null;
+      return scale(args[0], 1) ? record(rec, np) : null;
     }
     if (kind === TK_ROTATE_X || kind === TK_ROTATE_Y || kind === TK_ROTATE_Z) {
       if (args.length !== 1) return null;
@@ -783,6 +817,69 @@ export function listCss(row: readonly number[], ctx?: TransformContext): string 
     else out.push(`transform(${numText(kind)})`);
   }
   return out.join(" ");
+}
+
+/**
+ * `translate`, `rotate` or `scale` as CSS text. These are properties of their own, so their value
+ * is the bare component list their grammar takes, not the transform function the row was parsed
+ * from: `scale: 2` reads back as "2", `rotate: x 45deg` as "x 45deg" (CSS Transforms 2 §5, §5.1).
+ * The components that are the property's defaults go unwritten: a trailing 0px translation, a
+ * third scale factor of 1, and a second scale factor that repeats the first. A rotation about one
+ * cardinal axis is that axis's keyword rather than a vector, and a vector pointing the other way
+ * turns its angle negated. One component always stays, so an identity value keeps reading as
+ * itself — `translate: 0px`, `rotate: 0deg`, `scale: 1` — and only `none` serializes as "none".
+ * With a context it is the computed form, with the element's relative lengths resolved; without
+ * one it is the value as the declaration wrote it.
+ * A row holding anything else — a matrix, as an interpolated animation leaves — is a transform
+ * list, which serializes as its functions.
+ */
+export function individualListCss(row: readonly number[], ctx?: TransformContext): string {
+  const fns = rowFns(row);
+  if (fns === null) return "none";
+  if (fns.length !== 1) return listCss(row, ctx);
+  const f = fns[0];
+  const val = (i: number): number => f.v[i * 2];
+  const unit = (i: number): number => f.v[i * 2 + 1];
+  const len = (i: number, vertical = false): string =>
+    ctx === undefined ? lengthText(val(i), unit(i)) : computedLengthText(val(i), unit(i), ctx, vertical);
+  const num = (i: number): string => numText(val(i));
+  // A component is the default it would be left out for when it is a zero length: a percentage
+  // zero is a value of its own (`translate: 10px 0%` keeps it) and a calc() this build can't fold
+  // stays writable, so neither is dropped.
+  const zeroPx = (i: number, vertical: boolean): boolean =>
+    unit(i) !== P.U_PCT && unit(i) !== P.U_EXPR &&
+    (ctx === undefined ? val(i) === 0 : lengthPx(val(i), unit(i), ctx, vertical) === 0);
+  switch (f.kind) {
+    case TK_TRANSLATE: return zeroPx(1, true) ? len(0) : `${len(0)} ${len(1, true)}`;
+    case TK_TRANSLATE_3D:
+      // The third value defaults to 0px, then the second one does.
+      if (!zeroPx(2, false)) return `${len(0)} ${len(1, true)} ${len(2)}`;
+      return zeroPx(1, true) ? len(0) : `${len(0)} ${len(1, true)}`;
+    case TK_SCALE:
+      // One factor scales both axes: the second one is the first, which is the default.
+      return val(1) === val(0) ? num(0) : `${num(0)} ${num(1)}`;
+    case TK_SCALE_3D:
+      // A third factor of 1 is the 2d form, and then the second repeats the first only when it
+      // names the same factor.
+      if (val(2) !== 1) return `${num(0)} ${num(1)} ${num(2)}`;
+      return val(1) === val(0) ? num(0) : `${num(0)} ${num(1)}`;
+    case TK_ROTATE:
+    case TK_ROTATE_Z: return angleText(val(0));
+    case TK_ROTATE_X: return `x ${angleText(val(0))}`;
+    case TK_ROTATE_Y: return `y ${angleText(val(0))}`;
+    case TK_ROTATE_3D: {
+      // An axis along x, y or z is that keyword; a vector pointing the opposite way turns the
+      // other way, so its angle is negated. Any other axis, and the zero vector, keep their three
+      // numbers in front of the angle.
+      const a = val(3);
+      const [x, y, z] = [val(0), val(1), val(2)];
+      if (x !== 0 && y === 0 && z === 0) return `x ${angleText(x > 0 ? a : -a)}`;
+      if (y !== 0 && x === 0 && z === 0) return `y ${angleText(y > 0 ? a : -a)}`;
+      if (z !== 0 && x === 0 && y === 0) return angleText(z > 0 ? a : -a);
+      return `${num(0)} ${num(1)} ${num(2)} ${angleText(a)}`;
+    }
+  }
+  return listCss(row, ctx);
 }
 
 /** A serialized matrix, as getComputedStyle reports a transform. */
