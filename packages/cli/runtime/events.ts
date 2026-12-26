@@ -104,15 +104,17 @@ export class Event {
   }
   /**
    * The legacy initializer: sets the type and flags of an event createEvent() made and clears the
-   * state a previous dispatch left; an event that has been dispatched may not be initialized again.
+   * state a previous dispatch left. The DOM Standard's initEvent returns without doing anything
+   * while the event's dispatch flag is set, so a listener can't re-initialize the event the
+   * running dispatch is delivering.
    */
-  initEvent(type: string, bubbles: boolean = false, cancelable: boolean = false): void {
-    if (this.dispatchFlag) {
-      throw new Error("InvalidStateError: Failed to execute 'initEvent' on 'Event': The event has already been dispatched.");
-    }
-    this.type = String(type);
-    this.bubbles = bubbles === true;
-    this.cancelable = cancelable === true;
+  initEvent(...args: any[]): void {
+    // The type argument is required: a call with none is a TypeError, as it is in a browser.
+    const type = eventTypeArg(args);
+    if (this.dispatchFlag) return;
+    this.type = type;
+    this.bubbles = args.length > 1 ? webidlBool(args[1]) : false;
+    this.cancelable = args.length > 2 ? webidlBool(args[2]) : false;
     this.initialized = true;
     this.defaultPrevented = false;
     this.propagationStopped = false;
@@ -147,7 +149,10 @@ export class Event {
     // it passes, then take the items above and below it that are no deeper in a closed tree.
     const path = this.pathItems;
     const current = this.currentTarget;
-    if (path.length === 0 || current === null) return [];
+    // Outside a dispatch there is no current target and the path is empty. A dispatch at the
+    // window or at a plain EventTarget has no nodes on its path, and its listeners see the target
+    // they were called on, as the DOM's path holds the one item such a dispatch appends.
+    if (current === null) return [];
     const win = this.pathWindow;
     // The window sits above every item, so a listener on it sees the whole path.
     let currentIndex = win !== null && current === win ? path.length : 0;
@@ -213,8 +218,10 @@ export class CustomEvent<T = unknown> extends Event {
     const init = eventInitArg(args);
     this.detail = init.detail === undefined ? (null as T) : (init.detail as T);
   }
-  /** The legacy initializer for a custom event: type, flags and detail. */
+  /** The legacy initializer for a custom event: type, flags and detail; like initEvent, it does
+   *  nothing while the event is being dispatched. */
   initCustomEvent(type: string, bubbles: boolean = false, cancelable: boolean = false, detail: T = null as T): void {
+    if (this.dispatchFlag) return;
     this.initEvent(type, bubbles, cancelable);
     this.detail = detail;
   }
@@ -250,7 +257,15 @@ export function eventInitArg(args: readonly any[]): any {
 export function dictBool(init: any, name: string, fallback: boolean): boolean {
   const v = init[name];
   if (v === undefined) return fallback;
-  if (v === null) return false;
+  return webidlBool(v);
+}
+
+/**
+ * WebIDL's boolean conversion, for a plain boolean argument: false for undefined, null, 0, NaN and
+ * the empty string, true for everything else (so the string "false" is true).
+ */
+export function webidlBool(v: any): boolean {
+  if (v === undefined || v === null) return false;
   if (typeof v === "boolean") return v;
   if (typeof v === "number") return v !== 0 && !Number.isNaN(v);
   if (typeof v === "string") return v !== "";
