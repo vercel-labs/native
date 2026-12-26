@@ -1559,6 +1559,16 @@ export class StyleDeclaration {
       }
     }
     this.invalidated();
+    this.noteInlineAttribute();
+  }
+
+  /**
+   * The element's inline declaration is its style attribute: a declaration written into it — a
+   * property, a whole block — leaves the element carrying a style attribute, which
+   * getAttribute("style") reads back and removeAttribute("style") can take off again.
+   */
+  private noteInlineAttribute(): void {
+    if (!this.computed) this.el.recordSlotAttribute("style");
   }
 
   /** Drops every declaration, for removeAttribute("style"), leaving the attribute absent. */
@@ -1698,6 +1708,7 @@ export class StyleDeclaration {
 
   private put(p: number, v: number, u: number, important: boolean): void {
     this.present = true;
+    this.noteInlineAttribute();
     // A declaration written for this property name replaces the text one left behind by a
     // var() value of the same property.
     const name = P.PROPERTY_NAMES[p];
@@ -1743,6 +1754,7 @@ export class StyleDeclaration {
    */
   private putText(prop: string, value: string, important: boolean, parsed: boolean = false): void {
     this.present = true;
+    this.noteInlineAttribute();
     const ids = longhandIds(prop);
     for (let i = this.decls.length - 1; i >= 0; i--) {
       const d = this.decls[i];

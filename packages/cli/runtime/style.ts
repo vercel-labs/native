@@ -2112,8 +2112,8 @@ setRestyleRootFor((n) => {
   for (let a: Node | null = n; a !== null; a = a.parentNode) {
     if (a instanceof ShadowRoot) { a = a.host; continue; }
     if (!(a instanceof Element)) continue;
-    const dir = a.attrMap.get("dir");
-    if ((dir !== undefined && dir.trim().toLowerCase() === "auto") || a.localName === "bdi") return a;
+    const dir = a.getAttribute("dir");
+    if ((dir !== null && dir.trim().toLowerCase() === "auto") || a.localName === "bdi") return a;
   }
   return null;
 });
