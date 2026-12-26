@@ -1634,6 +1634,11 @@ export const T_RIGHT = 2;
 export const T_START = 3;
 export const T_END = 4;
 export const T_JUSTIFY = 5;
+// `-internal-center` is the UA sheet's own value for a <th>: `center` while the alignment the cell
+// would inherit is the initial `start`, and that inherited alignment for any other parent value
+// (HTML, Rendering, Tables). It is resolved as the cell's style is computed, so it never reaches a
+// computed value.
+export const T_INTERNAL_CENTER = 6;
 
 // The cursor keywords, in the order the host maps them (see host/macos.m). `auto` is default.
 export const C_DEFAULT = 0;

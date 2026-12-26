@@ -3065,6 +3065,17 @@ function computeStyleCoreInner(el: Node, parent: Node | null): PrepassNode | nul
     // currentColor: on `color` itself it is the inherited colour, and elsewhere the element's own.
     if (sv[P.P_COLOR] === -1) sv[P.P_COLOR] = parent !== null ? parent.sv[P.P_COLOR] : 0x000000ff;
     if (sv[P.P_BACKGROUND_COLOR] === -1) sv[P.P_BACKGROUND_COLOR] = sv[P.P_COLOR];
+    // The UA sheet's `-internal-center` on a th is resolved once the cascade has settled: it is
+    // `center` while the alignment the cell would inherit is the initial `start`, and that
+    // inherited alignment for any other parent value — the conditional rule HTML's Tables section
+    // asks for, rather than a plain center the cell would keep whatever its table says. The cell's
+    // value is computed from the parent's, so a pass that moves the parent's alignment styles the
+    // cell again.
+    if (sv[P.P_TEXT_ALIGN] === P.T_INTERNAL_CENTER) {
+      sv[P.P_TEXT_ALIGN] = internalCenterAlign(parent !== null ? parent.sv[P.P_TEXT_ALIGN] : P.T_START);
+      su[P.P_TEXT_ALIGN] = P.U_NONE;
+      noteFollowsParent(el, P.P_TEXT_ALIGN);
+    }
   } else {
     // A text run is an anonymous block box: it takes its parent's text alignment and display as
     // a block. A comment never draws or takes room.
@@ -5290,6 +5301,14 @@ export function lineAlign(el: Node): number {
 export function physicalAlign(a: number, el: Node): number {
   if (a !== P.T_START && a !== P.T_END) return a;
   return (a === P.T_START) === isRtl(el) ? P.T_RIGHT : P.T_LEFT;
+}
+
+/**
+ * The alignment `-internal-center` names (HTML, Rendering, Tables): `center` while the alignment
+ * the element would inherit is the initial `start`, and that inherited alignment otherwise.
+ */
+export function internalCenterAlign(inherited: number): number {
+  return inherited === P.T_START ? P.T_CENTER : inherited;
 }
 
 /**

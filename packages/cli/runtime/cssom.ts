@@ -210,7 +210,10 @@ const JUSTIFY_NAMES = ["start", "center", "end", "space-between", "space-around"
   "normal", "left", "right", "flex-start", "flex-end", "stretch", "", "baseline", "last baseline"];
 const ALIGN_NAMES = ["stretch", "start", "center", "end", "auto", "normal", "self-start", "self-end",
   "left", "right", "flex-start", "flex-end", "baseline", "last baseline"];
-const TEXT_ALIGN_NAMES = ["left", "center", "right", "start", "end", "justify"];
+const TEXT_ALIGN_NAMES = ["left", "center", "right", "start", "end", "justify",
+  // The UA sheet's own value for a <th>. A computed value never names it — the style pass resolves
+  // it against the inherited alignment — but a declaration a page writes reads back as it wrote it.
+  "-internal-center"];
 const TEXT_JUSTIFY_NAMES = ["auto", "inter-word", "inter-character", "none"];
 const DIRECTION_NAMES = ["ltr", "rtl"];
 const TEXT_ORIENTATION_NAMES = ["mixed", "upright", "sideways"];
