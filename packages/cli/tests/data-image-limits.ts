@@ -7,7 +7,7 @@
 //
 //   node tests/data-image-limits.ts
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { join } from "node:path";
@@ -37,6 +37,30 @@ function bounded(imports: string, body: string, ms: number): string | null {
     return null;
   }
   return run.stdout.trim();
+}
+
+/**
+ * Runs `code` in a child process and answers what it printed, or null once `ms` has passed. The
+ * child is killed from outside, so a parse that never finishes (a walk that was meant to be
+ * bounded) fails its check instead of holding the suite: a synchronous spawn's own timeout cannot
+ * interrupt a child stuck in native code, which is what a runaway parse looks like.
+ */
+async function boundedAsync(code: string, ms: number): Promise<string | null> {
+  const file = join(dir, `child-${Math.random().toString(36).slice(2)}.mjs`);
+  writeFileSync(file, code);
+  const child = spawn(process.execPath, [file], { stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (text: string) => { out += text; });
+  child.stderr.on("data", (text: string) => { out += text; });
+  const watchdog = new Promise<string | null>((resolve) => {
+    setTimeout(() => { child.kill("SIGKILL"); resolve(null); }, ms).unref();
+  });
+  const ended = new Promise<string | null>((resolve) => {
+    child.on("close", (status) => resolve(status === 0 ? out.trim() : null));
+  });
+  return await Promise.race([ended, watchdog]);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -225,6 +249,79 @@ const { MAX_DATA_IMAGE_PIXELS, MAX_DATA_IMAGE_SIDE, decodeDataImageUrl, isSvgDoc
 }
 
 // ---------------------------------------------------------------------------------------------
+// A reference walks the element it names again on every use, so what an element holds is work even
+// when it draws nothing: a skipped child (`defs`, `title`) and a processing instruction are charged
+// as the walk meets them. A file of them, referenced again and again, is refused rather than walked
+// through billions of times.
+{
+  const skipped = join(dir, "use-skipped.svg");
+  writeFileSync(skipped, `<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><defs><g id='a'>` +
+    `${"<title/>".repeat(200000)}</g></defs>${"<use href='#a'/>".repeat(15000)}</svg>`);
+  const instructions = join(dir, "use-instructions.svg");
+  writeFileSync(instructions, `<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><defs><g id='a'>` +
+    `${"<?p?>".repeat(200000)}</g></defs>${"<use href='#a'/>".repeat(15000)}</svg>`);
+  const modest = join(dir, "use-skipped-modest.svg");
+  writeFileSync(modest, `<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><defs><g id='a'>` +
+    `${"<title/>".repeat(300)}<rect width='1' height='1' fill='red'/></g></defs>${"<use href='#a'/>".repeat(5)}</svg>`);
+  const out = await boundedAsync(`
+    import { compileSvgImage } from ${JSON.stringify(moduleUrl("../compiler/svg-image.ts"))};
+    import { Diagnostics } from ${JSON.stringify(moduleUrl("../compiler/diagnostics.ts"))};
+    const records = (file) => { const image = compileSvgImage(file, new Diagnostics()); return image === null ? -1 : Number(image.program.split(",")[10]); };
+    console.log(JSON.stringify([records(${JSON.stringify(skipped)}), records(${JSON.stringify(instructions)}),
+      records(${JSON.stringify(modest)})]));
+  `, 10000);
+  check("empty elements drawn through a reference finish compiling", out !== null);
+  check("skipped children and processing instructions are charged to the walk, so the image is left undrawn",
+    out === "[-1,-1,5]", String(out));
+}
+
+// ---------------------------------------------------------------------------------------------
+// A raw-text element's close tag is looked for without lowering the whole document for each one:
+// a runtime SVG of many empty `style` elements is parsed in time that grows with the document, not
+// with its square, and the markup after them is still read.
+{
+  // Enough elements that lowering the whole document for each one is minutes of work, while
+  // reading it once is a second's. The run is watched from outside, so a parse that grows with the
+  // square of the document fails its check instead of holding the suite.
+  const count = 200000;
+  const many = join(dir, "many-styles.svg");
+  writeFileSync(many, `<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'>` +
+    `${"<style></style>".repeat(count)}<rect width='4' height='4' fill='red'/></svg>`);
+  // A capital whose lowercase is two code units before a raw-text element: finding the close tag in
+  // a lowered copy would then point at the wrong place in the document.
+  const shifted = join(dir, "shifted-styles.svg");
+  writeFileSync(shifted, `<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><title>İİİİ</title>` +
+    `<STYLE>a{}</STYLE><rect width='4' height='4' fill='red'/></svg>`);
+  const out = await boundedAsync(`
+    import { parseHtml } from ${JSON.stringify(moduleUrl("../compiler/html.ts"))};
+    import { Diagnostics } from ${JSON.stringify(moduleUrl("../compiler/diagnostics.ts"))};
+    import { readFileSync } from "node:fs";
+    const read = (file) => parseHtml(readFileSync(file, "utf8"), file, new Diagnostics(), "svg");
+    const find = (node, tag) => {
+      for (const kid of node.children) {
+        if (kid.kind !== "element") continue;
+        if (kid.tag === tag) return kid;
+        const hit = find(kid, tag);
+        if (hit !== null) return hit;
+      }
+      return null;
+    };
+    const start = performance.now();
+    const page = read(${JSON.stringify(many)});
+    const ms = performance.now() - start;
+    const style = find(read(${JSON.stringify(shifted)}), "style");
+    const text = style === null ? null : style.children.map((kid) => kid.text ?? "").join("");
+    console.log(JSON.stringify([ms, find(page, "rect") !== null, text, style === null ? -1 : style.children.length]));
+  `, 10000);
+  check("a page of many raw-text elements finishes parsing", out !== null);
+  const [ms, rect, text, children] = out === null ? [0, false, null, -1] : JSON.parse(out) as [number, boolean, string | null, number];
+  check("many empty style elements parse in linear time and the markup after them is read",
+    ms > 0 && rect === true, String(out).slice(0, 200));
+  check("a raw-text close tag is found past a capital that lowers to two code units",
+    text === "a{}" && children === 1, `${JSON.stringify(text)} ${children}`);
+}
+
+// ---------------------------------------------------------------------------------------------
 // The runtime's image tables, against a host stub that records what it is asked for.
 const hostCalls = {
   canvasCreate: 0, canvasResize: [] as number[][], imageLoad: [] as string[],
@@ -275,6 +372,18 @@ const images = await import("../runtime/images.ts");
 const { assetPath, isAbsolutePath, isRemotePath, setAssetRoot } = await import("../runtime/assets.ts");
 const { RUNTIME_DATA_LIMIT, RuntimeDataCache, HANDLE_STRIDE } = await import("../runtime/data-image-cache.ts");
 const { spareSvgCanvases } = await import("../runtime/svg-image.ts");
+const { beginReleasePaint, flushReleases, pendingReleases } = await import("../runtime/deferred-release.ts");
+const { retained } = await import("../runtime/retained.ts");
+
+/**
+ * A full paint, as the frame loop runs one: it starts (every box recorded, no range replayed), and
+ * when it presents the list the host replays is the one it recorded, so the releases queued before
+ * it give their ids back. This run has no frame loop of its own, so a test ends a frame here.
+ */
+const frame = (): void => {
+  beginReleasePaint();
+  flushReleases();
+};
 
 // A network path never reaches the host: not as a URL a page sets (a backslash reads as a slash,
 // so `\\host\share` is `//host/share`), and not as a path handed to the host to open.
@@ -346,24 +455,65 @@ const svgUrl = (k: number): string =>
 
 // A runtime SVG's program draws into a host canvas. A page that keeps setting fresh SVGs drops
 // the old ones, and their canvases are handed back and reused rather than the host making one more
-// for every picture.
+// for every picture — but only once a full paint has recorded over the frame that drew them, since
+// the host replays that frame's list.
 {
   const created = hostCalls.canvasCreate;
   const rounds = 3 * RUNTIME_DATA_LIMIT;
   for (let k = 0; k < rounds; k++) {
     const handle = images.inlineImageId(svgUrl(process.pid + k));
     images.drawImageFile(handle, true, 0, 0, 4, 4, 1, 1);
+    frame();
   }
   const made = hostCalls.canvasCreate - created;
-  check("SVG canvases are reused once their programs are dropped", made > 0 && made <= RUNTIME_DATA_LIMIT + 1,
+  check("SVG canvases are reused once their programs are dropped", made > 0 && made <= 2 * RUNTIME_DATA_LIMIT + 2,
     `${made} canvases for ${rounds} SVGs`);
   const shrunk = hostCalls.canvasResize.some(([, w, h]) => w === 1 && h === 1);
   check("a canvas handed back gives up its pixels", shrunk);
   // A table replacement (a dev reload) drops the URLs set into the old table, and their programs
-  // hand their bitmaps back.
+  // hand their bitmaps back once the frame that drew them is recorded over.
   const spare = spareSvgCanvases();
   images.setImageFiles(["build.png"]);
-  check("a replaced table hands its SVG canvases back", spareSvgCanvases() > spare, `${spare} -> ${spareSvgCanvases()}`);
+  const queued = pendingReleases();
+  frame();
+  check("a replaced table hands its SVG canvases back after a frame", queued > 0 && spareSvgCanvases() > spare,
+    `${queued} queued, ${spare} -> ${spareSvgCanvases()}`);
+}
+
+// A picture the frame that is being recorded has already drawn keeps its bitmap for that frame:
+// the host replays the list, and a canvas resized or handed to another picture before the list is
+// replaced would paint the later picture where the earlier one was.
+{
+  images.setImageFiles(["build.png"]);
+  const tag = process.pid * 500;
+  const shrunkSince = (id: number, from: number): boolean =>
+    hostCalls.canvasResize.slice(from).some(([at, w, h]) => at === id && w === 1 && h === 1);
+  const first = images.inlineImageId(svgUrl(tag));
+  images.drawImageFile(first, true, 0, 0, 8, 8, 1, 1);
+  const firstCanvas = images.svgProgramFor(first)!.canvas;
+  const drawnAt = hostCalls.canvasResize.length;
+  check("the first picture draws into a canvas of its own", firstCanvas >= 0, String(firstCanvas));
+  // The next URLs the page sets push the first out of the cache: its program is dropped while the
+  // frame that drew it is still the list the host replays.
+  retained.unknown = false;
+  for (let k = 1; k <= RUNTIME_DATA_LIMIT; k++) images.inlineImageId(svgUrl(tag + k));
+  check("a picture dropped during the frame keeps its bitmap", pendingReleases() > 0 && !shrunkSince(firstCanvas, drawnAt),
+    `${pendingReleases()} queued, shrunk ${shrunkSince(firstCanvas, drawnAt)}`);
+  const stampedWhole = (retained as { unknown: boolean }).unknown;
+  check("the frame that dropped it is recorded whole, so a replayed range cannot name its bitmap", stampedWhole === true);
+  const later = images.inlineImageId(svgUrl(tag + 999));
+  images.drawImageFile(later, true, 0, 0, 8, 8, 1, 1);
+  const laterCanvas = images.svgProgramFor(later)!.canvas;
+  check("a picture drawn later in the same frame draws into another canvas",
+    laterCanvas >= 0 && laterCanvas !== firstCanvas, `${firstCanvas} ${laterCanvas}`);
+  frame();
+  check("after a frame its bitmap gives its pixels back", shrunkSince(firstCanvas, drawnAt));
+  const reused = images.inlineImageId(svgUrl(tag + 1000));
+  images.drawImageFile(reused, true, 0, 0, 8, 8, 1, 1);
+  check("the first picture after that frame takes the canvas it gave back",
+    images.svgProgramFor(reused)!.canvas === firstCanvas, `${firstCanvas} ${images.svgProgramFor(reused)!.canvas}`);
+  images.setImageFiles(["build.png"]);
+  frame();
 }
 
 // One ownership record per runtime picture. A dropped data: URL's decode is handed back to the
@@ -391,6 +541,7 @@ const svgUrl = (k: number): string =>
   const shownPath = img.imagePath;
   check("an element shows a runtime data: URL's decode", shown >= 0 && ![unused, held, decoding].includes(shown), String(shown));
   for (let k = 0; k < RUNTIME_DATA_LIMIT; k++) images.imageFileId(images.inlineImageId(pngUrl(tag + 10 + k)), true);
+  frame();
   const released = (id: number): boolean => hostCalls.released.includes(id);
   check("a dropped URL's decode nothing uses is released", unused >= 0 && released(unused), JSON.stringify(hostCalls.released.slice(0, 8)));
   check("a dropped URL's decode an owner holds is kept", !released(held) && !released(shown));
@@ -403,13 +554,16 @@ const svgUrl = (k: number): string =>
     painted && images.imageId(shownPath, true) === shown && images.imageSize(shownPath, true).length === 2);
   check("painting it opens nothing", hostCalls.imageLoad.length === loads, JSON.stringify(hostCalls.imageLoad.slice(loads)));
   images.holdImagePath(owner, "");
+  frame();
   check("a held decode is released once its owner lets it go", released(held));
   img.src = "";
   // Its first load answers on a later turn, and holds the picture until then.
   await new Promise((resolve) => setTimeout(resolve, 5));
+  frame();
   check("an <img> that was painted after its URL was dropped still releases the decode when it lets go", released(shown), String(shown));
   hostCalls.pending.delete(decoding);
   images.pumpImages();
+  frame();
   check("a load waiting on a dropped URL's decode hears it, then the decode is released",
     decodedOk === true && released(decoding), String(decodedOk));
   check("each decode is released once", new Set(hostCalls.released).size === hostCalls.released.length);
@@ -436,6 +590,7 @@ const svgUrl = (k: number): string =>
   for (let i = 0; i < 20 && !hostCalls.released.includes(lost); i++) {
     gc();
     await new Promise((resolve) => setTimeout(resolve, 10));
+    frame();
   }
   check("an owner the page let go of releases its picture once it is collected", hostCalls.released.includes(lost), String(lost));
   check("the runtime holds a bounded number of pictures", images.liveRuntimeImages() <= RUNTIME_DATA_LIMIT + 1, String(images.liveRuntimeImages()));
@@ -449,8 +604,10 @@ const svgUrl = (k: number): string =>
   let answered: boolean | null = null;
   images.whenImageReady(id, (ok) => { answered = ok; });
   for (let k = 1; k <= RUNTIME_DATA_LIMIT; k++) images.inlineImageId(pngUrl(tag + k));
+  frame();
   check("a decode a load will still answer for is not released before it answers", !hostCalls.released.includes(id));
   await new Promise((resolve) => setTimeout(resolve, 5));
+  frame();
   check("the load answers, and then the decode is released", answered === true && hostCalls.released.includes(id), String(answered));
 }
 
@@ -491,12 +648,15 @@ const svgUrl = (k: number): string =>
   check("the decodes held never pass the bound", liveBig() <= 256 * MiB && images.reservedImageBytes() <= 256 * MiB,
     `${liveBig() / MiB} MiB live, ${images.reservedImageBytes() / MiB} MiB reserved`);
   images.holdImagePath(firstOwner, "");
+  frame();
   const after = load(second, true);
   check("once the pictures on show let go, the decode fits", after >= 0 && hostCalls.released.includes(oriented) && hostCalls.released.includes(raw));
   images.holdImagePath(secondOwner, "");
 
   // SVG bitmaps: each one is reserved at the size it is about to be rasterized at.
+  frame();
   images.setImageFiles(["build.png"]);
+  frame();
   const owners: object[] = [];
   for (let k = 0; k < 5; k++) {
     const handle = images.inlineImageId(svgUrl(tag + 100 + k));
@@ -535,6 +695,7 @@ const svgUrl = (k: number): string =>
   for (let k = 1; k <= RUNTIME_DATA_LIMIT; k++) images.inlineImageId(pngUrl(tag + k));
   check("a decode a load waits on is kept while it waits", !hostCalls.released.includes(pendingId));
   img.src = pngUrl(tag + 1);
+  frame();
   check("a load replaced by a newer source releases the decode it waited on, while it still runs",
     hostCalls.released.includes(pendingId) && hostCalls.pending.has(pendingId));
   hostCalls.pending.delete(pendingId);
@@ -561,6 +722,7 @@ const svgUrl = (k: number): string =>
   check("a URL set after a reload gets a handle no earlier URL had", after !== before && after % HANDLE_STRIDE === before % HANDLE_STRIDE,
     `${before} ${after}`);
   check("a handle from before the reload names nothing", images.imageFilePath(before) === "" && images.imageFileId(before, true) === -1);
+  frame();
   check("a reload releases the old table's decodes", hostCalls.released.includes(beforeId));
 }
 

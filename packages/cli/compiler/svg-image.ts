@@ -97,15 +97,20 @@ export const MAX_SVG_PROGRAM_NUMBERS = 4_000_000;
 class SvgBudgetError extends Error {}
 
 /** What one element costs to walk: 1, plus 1 per 64 characters of its attributes and direct
- *  text. Measured once per element. */
+ *  text, and 1 for each processing instruction among its children (a walk of the element looks at
+ *  them, and a reference walks the element again on every use). Measured once per element. */
 const useWeights = new WeakMap<HElement, number>();
 function useWeight(el: HElement): number {
   let weight = useWeights.get(el);
   if (weight === undefined) {
     let chars = 0;
+    let instructions = 0;
     for (const value of el.attrs.values()) chars += value.length;
-    for (const kid of el.children) if (kid.kind === "text") chars += kid.text.length;
-    weight = 1 + Math.floor(chars / 64);
+    for (const kid of el.children) {
+      if (kid.kind === "pi") instructions++;
+      else if (kid.kind === "text") chars += kid.text.length;
+    }
+    weight = 1 + Math.floor(chars / 64) + instructions;
     useWeights.set(el, weight);
   }
   return weight;
@@ -534,9 +539,11 @@ function styleAt(el: HElement, inherited: State, ctx: Ctx): Styled {
 
 function draw(el: HElement, inherited: State, m: number[], alpha: number, out: number[], ctx: Ctx): number {
   const name = localName(el.tag);
-  if (SKIPS.has(name)) return 0;
-  // Everything a reference draws counts against the file's budget, however it is nested.
+  // Everything a reference draws counts against the file's budget, however it is nested, and a
+  // walk that finds nothing to draw (a `defs`, a `title`) is still a visit: charging only what
+  // paints would let a file of empty elements referenced again and again cost nothing to walk.
   charge(ctx, el);
+  if (SKIPS.has(name)) return 0;
   const get: AttrGet = (n) => el.attrs.get(n) ?? null;
   const style = styleAt(el, inherited, ctx);
   if (style.hidden) return 0;

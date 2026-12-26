@@ -39,6 +39,7 @@ import { emitPath, viewMatrix, mul, IDENTITY, type PathSink } from "../shared/sv
 import { layoutText, type TextPiece } from "../shared/svg-text.ts";
 import { bboxOf, PAINT_GRADIENT, type SvgGradient } from "../shared/svg-paint.ts";
 import { drawGradient } from "./svg-paint.ts";
+import { releaseLater } from "./deferred-release.ts";
 
 /** One compiled SVG image, parsed and given a bitmap the first time it is drawn. */
 export interface SvgProgram {
@@ -99,17 +100,25 @@ export function parseSvgProgram(program: string): SvgProgram | null {
 // pictures a page has ever set.
 const spareCanvases: number[] = [];
 
-/** Gives a program's bitmap back for another program to use; the program itself may still be
- *  drawn, and takes a bitmap again if it is. */
+/**
+ * Gives a program's bitmap back for another program to use; the program itself may still be
+ * drawn, and takes a bitmap again if it is. The frame that drew the picture still names the bitmap,
+ * so it only goes back once a later full paint has recorded over that list (see
+ * deferred-release.ts): a canvas resized or handed to another picture before then would paint the
+ * wrong one in the earlier picture's place.
+ */
 export function releaseSvgProgram(p: SvgProgram): void {
   if (p.reserve !== null && p.bitmapBytes > 0) p.reserve(-p.bitmapBytes);
   p.bitmapBytes = 0;
   if (p.canvas < 0) return;
-  hostCanvasResize(p.canvas, 1, 1);
-  spareCanvases.push(p.canvas);
+  const canvas = p.canvas;
   p.canvas = -1;
   p.pixelsW = 0;
   p.pixelsH = 0;
+  releaseLater(() => {
+    hostCanvasResize(canvas, 1, 1);
+    spareCanvases.push(canvas);
+  });
 }
 
 /** How many bitmaps are waiting to be reused: what a test reads. */

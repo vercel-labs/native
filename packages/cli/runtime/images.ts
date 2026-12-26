@@ -10,6 +10,7 @@ import { drawSvgPart, drawSvgProgram, drawSvgWindow, parseSvgProgram, releaseSvg
 import { dataImagePath, dataImageWeight, forgetDataImagePath } from "./data-image-url.ts";
 import { RuntimeDataCache, RUNTIME_DATA_BYTES, RUNTIME_DATA_LIMIT, type RuntimeDataFile } from "./data-image-cache.ts";
 import { compileRuntimeSvg } from "./svg-data-url.ts";
+import { releaseLater } from "./deferred-release.ts";
 import type { Node } from "./dom.ts";
 
 /** Whether the element applies its images' EXIF orientation (image-orientation: from-image). */
@@ -200,7 +201,8 @@ function recordProgram(record: RuntimeImage): SvgProgram | null {
 /**
  * Gives a record's picture back once nothing uses it: the cache dropped the URL, no owner shows it
  * and no load waits on it. The host frees its decodes (a decode still running is cancelled) and may
- * give the ids to later pictures; the SVG program's bitmap goes back to the pool.
+ * give the ids to later pictures, once the list that drew them is recorded over; the SVG program's
+ * bitmap goes back to the pool the same way.
  */
 function releaseIfUnowned(record: RuntimeImage): void {
   if (record.cached || record.owners > 0 || record.pins > 0) return;
@@ -213,7 +215,10 @@ function releaseIfUnowned(record: RuntimeImage): void {
     // The size read for it belongs to this picture, not to the next one the host gives the id.
     byId.delete(id);
     waiting.delete(id);
-    hostImageRelease(id);
+    // The frame that drew it may still name it: the host takes the id back once a later full paint
+    // has recorded over that list (see deferred-release.ts), so it can't draw another picture in
+    // this one's place.
+    releaseLater(() => hostImageRelease(id));
   }
   sizes.delete(cacheKey(record.path, true));
   sizes.delete(cacheKey(record.path, false));

@@ -197,10 +197,25 @@ function xmlText(text: string): string {
   }
 }
 
+/**
+ * `src` with only its ASCII capitals lowered. The result has `src`'s length, so an offset found in
+ * it is an offset in `src` — `String.prototype.toLowerCase` can change a string's length (a Tatar
+ * capital I, say, lowers to two code units), and a close tag found in a lowered copy then points
+ * elsewhere in the document. Built once per document rather than once per raw-text element, so a
+ * page of many empty `style` elements stays linear.
+ */
+function asciiLower(src: string): string {
+  // Only ASCII capitals are lowered, each to one character, so the copy has the source's length.
+  return src.replace(/[A-Z]+/g, (run) => run.toLowerCase());
+}
+
 export function parseHtml(src: string, file: string, diags: Diagnostics, kind: "html" | "svg" = "html"): HElement {
   // A byte-order mark is not content: a file that starts with one would otherwise begin with a
   // stray text node, which renders as an empty line above everything.
   if (src.charCodeAt(0) === 0xfeff) src = src.slice(1);
+  // The document with its capitals lowered, for finding a raw-text element's close tag: made when
+  // the first one is met, since a document with no `script` or `style` never needs it.
+  let lower = "";
   // An XHTML page is XML to a browser, where <style> and <script> content is PCDATA and its
   // character references are decoded. In HTML those are raw text and are left as written.
   const xml = /\.xht(ml)?$/i.test(file);
@@ -457,7 +472,8 @@ export function parseHtml(src: string, file: string, diags: Diagnostics, kind: "
       i = j;
       if (tag === "pre" || tag === "listing" || tag === "textarea") el.dropNewline = true;
       if (RAW_TEXT.has(tag)) {
-        const close = src.toLowerCase().indexOf(`</${tag}`, i);
+        if (lower === "") lower = asciiLower(src);
+        const close = lower.indexOf(`</${tag}`, i);
         const end = close < 0 ? src.length : close;
         const [tl, tc] = loc(i);
         const raw = src.slice(i, end);
