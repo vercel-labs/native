@@ -173,6 +173,7 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
       "Attr",
       "CDATASection",
       "CharacterData",
+      "CheckVisibilityOptions",
       "CustomElementCallbacks",
       "CustomElementConstructor",
       "Animation",

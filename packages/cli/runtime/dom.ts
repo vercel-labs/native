@@ -4447,6 +4447,40 @@ export type ScrollToOptions = { left?: number; top?: number; behavior?: ScrollBe
  *  `start`, `center`, `end` or `nearest` — and how to get there. */
 export type ScrollIntoViewOptions = { behavior?: ScrollBehavior; block?: string; inline?: string };
 
+/** The options `checkVisibility()` takes, as CSSOM View's CheckVisibilityOptions: the extra
+ *  checks to run, each off unless it is asked for. `checkOpacity` and `checkVisibilityCSS` are
+ *  the historical names of `opacityProperty` and `visibilityProperty`. */
+export type CheckVisibilityOptions = {
+  checkOpacity?: boolean;
+  checkVisibilityCSS?: boolean;
+  contentVisibilityAuto?: boolean;
+  opacityProperty?: boolean;
+  visibilityProperty?: boolean;
+};
+
+/**
+ * `checkVisibility()`'s argument converted as WebIDL converts a CheckVisibilityOptions argument:
+ * an object whose five members are read once each, in the IDL's order, and by boolean coercion,
+ * so `{ checkOpacity: 1 }` asks for the opacity check and a getter runs exactly once. A missing
+ * argument is the empty dictionary, and so is null; anything else that isn't an object — a
+ * number, a string, a boolean — is the TypeError dictionary conversion raises.
+ */
+function checkVisibilityOptions(arg: any): CheckVisibilityOptions {
+  if (arg === undefined || arg === null) return {};
+  const kind = typeof arg;
+  if (kind !== "object" && kind !== "function") {
+    throw new TypeError("The provided value is not of a dictionary type.");
+  }
+  // The members are read in the order the IDL lists them, all of them before any check runs.
+  return {
+    checkOpacity: dictBool(arg, "checkOpacity", false),
+    checkVisibilityCSS: dictBool(arg, "checkVisibilityCSS", false),
+    contentVisibilityAuto: dictBool(arg, "contentVisibilityAuto", false),
+    opacityProperty: dictBool(arg, "opacityProperty", false),
+    visibilityProperty: dictBool(arg, "visibilityProperty", false),
+  };
+}
+
 /**
  * Brings the page's computed styles up to date, as a browser does for a DOM call that reads
  * them: a class set in the same task counts before the next frame.
@@ -4854,6 +4888,94 @@ function isBeingRendered(el: Element): boolean {
     n = n.parentNode;
   }
   return true;
+}
+
+/**
+ * Whether a `<slot>` stands for the nodes it was given rather than its own children: the flat tree
+ * takes a slot's assigned nodes when it has any, and keeps the slot's fallback children only when
+ * it has none. A manual assignment may name a node that isn't the host's child; that node is not
+ * slotted there, so the fallback stays.
+ */
+function slotStandsForAssigned(slot: Element): boolean {
+  const host = slotHost(slot);
+  if (host === null) return false;
+  for (const n of assignedOf(slot)) if (n.parentNode === host) return true;
+  return false;
+}
+
+/**
+ * The node above `n` in the flat tree: the slot that took a shadow host's child, or the element
+ * that hosts a shadow tree's root. A slot's fallback child that an assignment replaced has no
+ * node above it, because it is not in the flat tree at all.
+ */
+function flatParentOf(n: Node): Node | null {
+  if (shadowTrees > 0 && n instanceof Element && n.assignedSlot !== null) return n.assignedSlot;
+  if (n instanceof ShadowRoot) return n.host;
+  const parent = n.parentNode;
+  if (parent instanceof Element && parent.localName === "slot" && slotStandsForAssigned(parent)) return null;
+  return parent;
+}
+
+/**
+ * Whether a node stands in the flat tree, the tree boxes are made in: a shadow host's child that
+ * no slot took is outside it, and so is every node under that child. A shadow tree's own nodes
+ * are in it through the element that hosts the tree. A slot that was given nodes stands for them,
+ * not for the fallback content written inside it, so that content and everything under it is
+ * outside the flat tree too.
+ */
+function inFlatTree(n: Node): boolean {
+  let node: Node = n;
+  for (;;) {
+    if (node instanceof ShadowRoot) { node = node.host; continue; }
+    const parent = node.parentNode;
+    if (parent === null) return node.nodeType === 9;
+    if (parent instanceof ShadowRoot) { node = parent.host; continue; }
+    if (parent instanceof Element && parent.localName === "slot" && slotStandsForAssigned(parent)) {
+      return false;
+    }
+    if (parent instanceof Element && parent.shadowTree() !== null) {
+      if (node.assignedSlot === null) return false;
+      node = node.assignedSlot;
+      continue;
+    }
+    node = parent;
+  }
+}
+
+/** Whether `el` is `n` or one of its ancestors in the flat tree. */
+function flatTreeContains(el: Element, n: Node): boolean {
+  for (let at: Node | null = n; at !== null; at = flatParentOf(at)) if (at === el) return true;
+  return false;
+}
+
+/**
+ * Whether a `content-visibility: auto` box is relevant to the user, which is what keeps it from
+ * skipping its contents (CSS Containment 2): it is close to the viewport — its box meets the
+ * viewport or a margin around it that may be kept rendered ahead, half a viewport on each side
+ * here — or it, or its contents, holds the focus, holds the selection, or sits on the top layer.
+ */
+function contentVisibilityRelevant(el: Element): boolean {
+  const at = viewportOrigin(el);
+  const mx = viewport.w / 2;
+  const my = viewport.h / 2;
+  if (at[0] <= viewport.w + mx && at[0] + el.w >= -mx &&
+    at[1] <= viewport.h + my && at[1] + el.h >= -my) {
+    return true;
+  }
+  const focused = focusState.el;
+  if (focused !== null && flatTreeContains(el, focused)) return true;
+  if (selection.rangeCount > 0) {
+    // A range selects the box when one of its ends lands in the box's flat subtree, and also when
+    // the box sits between the ends: a selection that spans the box covers its contents just the
+    // same, so they count as selected and stop being skipped.
+    for (let i = 0; i < selection.rangeCount; i++) {
+      const r = selection.getRangeAt(i);
+      if (flatTreeContains(el, r.startContainer) || flatTreeContains(el, r.endContainer)) return true;
+      if (!r.collapsed && r.intersectsNode(el)) return true;
+    }
+  }
+  for (const top of topLayerElements()) if (top === el || flatTreeContains(el, top)) return true;
+  return false;
 }
 
 /** Whether `el` is an option a list box draws, which takes focus itself in a browser: a click or
@@ -6115,6 +6237,71 @@ export class Element extends Node {
     if (isUnrendered(this)) return [];
     if (isInlineBox(this)) return inlineClientRects(this);
     return [this.getBoundingClientRect()];
+  }
+  /**
+   * Whether the element is potentially visible: CSSOM View 5's `checkVisibility()`. An element
+   * that generates no box, or whose flat-tree ancestors skip their contents with
+   * `content-visibility: hidden`, is not. The options ask for more: `checkOpacity` (or its alias
+   * `opacityProperty`) hides an element that is, or sits under something, fully transparent, and
+   * `checkVisibilityCSS` (or `visibilityProperty`) hides one computed `visibility: hidden` or
+   * `collapse`; `contentVisibilityAuto` hides everything a `content-visibility: auto` ancestor
+   * skips while it is off screen. The argument is converted before layout is settled, as WebIDL
+   * converts a dictionary argument ahead of the operation's steps: a getter runs once, in IDL
+   * order, and a value that isn't an object is a TypeError whatever the element's box is. It is
+   * declared `any` for that reason: the conversion takes whatever a script passes, as the binding
+   * layer does in a browser, rather than having the call refuse a value of the wrong shape.
+   */
+  checkVisibility(options?: any): boolean {
+    const o: CheckVisibilityOptions = checkVisibilityOptions(options);
+    // The box and the styles the answer reads are the page's as of this call: a style or a class
+    // written a moment ago counts, as a browser's layout query settles them first.
+    flushLayoutHook();
+    if (!this.hasBox()) return false;
+    const opacity = o.opacityProperty === true || o.checkOpacity === true;
+    if (opacity && this.sv[P.P_OPACITY] === 0) return false;
+    // The ancestors are the flat tree's: a slotted node's chain runs through its slot and its
+    // host, and a shadow tree's through the element that hosts it.
+    for (let n: Node | null = flatParentOf(this); n !== null; n = flatParentOf(n)) {
+      if (!(n instanceof Element) || n.pseudoKind !== P.PE_NONE) continue;
+      if (n.sv[P.P_CONTENT_VISIBILITY] === P.CV_HIDDEN) return false;
+      if (opacity && n.sv[P.P_OPACITY] === 0) return false;
+      if (o.contentVisibilityAuto === true && n.sv[P.P_CONTENT_VISIBILITY] === P.CV_AUTO &&
+        !contentVisibilityRelevant(n)) {
+        return false;
+      }
+    }
+    // `visibility` inherits, so the element's own computed value already covers its ancestors';
+    // a `visible` inside a hidden box is visible, as it is for painting.
+    if ((o.visibilityProperty === true || o.checkVisibilityCSS === true) &&
+      this.sv[P.P_VISIBILITY] !== P.VIS_VISIBLE) {
+      return false;
+    }
+    return true;
+  }
+  /**
+   * Whether the element has a box in the page's box tree: it is in the document, in the flat tree
+   * (a shadow host's child no slot took has no box, and neither has anything under it), no box
+   * above it is `display: none`, it is not itself `display: contents`, which makes boxes for its
+   * children and none for itself, and it is not the contents of a closed details element — those
+   * belong to the ::details-content box HTML's rendering rules give `content-visibility: hidden`,
+   * which this build has no box for, so the rules are read here.
+   */
+  private hasBox(): boolean {
+    if (this.pseudoKind !== P.PE_NONE) return this.isConnected;
+    if (!this.isConnected || !inFlatTree(this)) return false;
+    for (let n: Node | null = this; n !== null; n = flatParentOf(n)) {
+      if (!(n instanceof Element) || n.pseudoKind !== P.PE_NONE) continue;
+      const display = n.sv[P.P_DISPLAY];
+      if (display === P.D_NONE) return false;
+      if (n === this && display === P.D_CONTENTS) return false;
+      if (n !== this && n instanceof HTMLDetailsElement && !n.open) {
+        // A closed details element shows the summary it heads itself with, and nothing else: a
+        // summary deeper in than the first summary child is content too.
+        const summary = firstSummaryChild(n);
+        if (summary === null || !flatTreeContains(summary, this)) return false;
+      }
+    }
+    return true;
   }
   get clientLeft(): number {
     return this.usedBorder(3, P.P_BORDER_LEFT_WIDTH);
