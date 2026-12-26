@@ -38,12 +38,33 @@ export function encodeCompound(c: Compound): string {
 /**
  * Every state bit a compound mentions, including inside its :not() arguments and the selectors
  * its :has() arguments name: a :hover there still means the element has to be restyled when it
- * changes.
+ * changes. The `of S` list of :nth-child(An+B of S) and a :not() argument that is a complex
+ * selector are stored as selector text rather than as compounds, and they decide the match the
+ * same way: Selectors 4 §4.3 has every sibling in the `of S` list match that selector list, and
+ * §14.3.1 matches `:not(body :focus)`'s complex selector against the element, so both read the
+ * focus that `:focus` itself reads.
  */
 export function compoundStates(c: Compound): number {
   let s = c.states;
   for (const n of c.nots) s |= compoundStates(n);
   if (c.has.length > 0) s |= hasStates(c.has);
+  if (c.notSels !== undefined) for (const t of c.notSels) s |= selectorListStates(t);
+  if (c.nthStartOf !== undefined) for (const t of c.nthStartOf) s |= selectorListStates(t);
+  if (c.nthEndOf !== undefined) for (const t of c.nthEndOf) s |= selectorListStates(t);
+  return s;
+}
+
+/** Every state bit any selector of the list in `text` mentions, chains included. */
+function selectorListStates(text: string): number {
+  let s = 0;
+  for (const part of splitTopLevel(text, ",")) {
+    const sels = parseSelector(part.trim());
+    if (sels === null) continue;
+    for (const sel of sels) {
+      s |= compoundStates(sel);
+      for (const l of sel.chain) s |= compoundStates(l);
+    }
+  }
   return s;
 }
 
@@ -69,6 +90,30 @@ export function hasStates(list: readonly string[]): number {
   return s;
 }
 
+function isHexDigit(ch: string): boolean {
+  return (ch >= "0" && ch <= "9") || (ch >= "a" && ch <= "f") || (ch >= "A" && ch <= "F");
+}
+
+/**
+ * Index just past the CSS escape starting at `i` (a backslash), which CSS Syntax 3 §4.3.7 makes a
+ * backslash and 1-6 hex digits followed by one optional whitespace, or a backslash and any other
+ * single character. The whitespace ending a hex escape belongs to it: in "#\30 00" the escape is
+ * "\30 " and the id is "000", so the scanner cannot read that space as a descendant combinator.
+ * A CRLF is one line break, as §3.3 preprocesses the input stream before it is read, so a hex
+ * escape at the end of a CRLF takes both characters and leaves no line break behind.
+ */
+function skipEscape(s: string, i: number): number {
+  const j = i + 1;
+  if (j >= s.length) return j;
+  let k = j;
+  while (k < s.length && k - j < 6 && isHexDigit(s[k])) k++;
+  if (k > j) {
+    if (k >= s.length || !isSpace(s[k])) return k;
+    return s[k] === "\r" && s[k + 1] === "\n" ? k + 2 : k + 1;
+  }
+  return j + 1;
+}
+
 /** Splits on `sep` where it is outside brackets, parentheses and strings. */
 export function splitTopLevel(s: string, sep: string): string[] {
   const out: string[] = [];
@@ -77,7 +122,7 @@ export function splitTopLevel(s: string, sep: string): string[] {
   let start = 0;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
-    if (ch === "\\") { i++; continue; }
+    if (ch === "\\") { i = skipEscape(s, i) - 1; continue; }
     if (quote !== "") { if (ch === quote) quote = ""; continue; }
     if (ch === '"' || ch === "'") { quote = ch; continue; }
     if (ch === "(" || ch === "[") { depth++; continue; }
@@ -100,7 +145,7 @@ function findCloseOf(s: string, open: number): number {
   let quote = "";
   for (let i = open; i < s.length; i++) {
     const ch = s[i];
-    if (ch === "\\") { i++; continue; }
+    if (ch === "\\") { i = skipEscape(s, i) - 1; continue; }
     if (quote !== "") { if (ch === quote) quote = ""; continue; }
     if (ch === '"' || ch === "'") { quote = ch; continue; }
     if (ch === opener) depth++;
@@ -122,12 +167,16 @@ function readEscape(s: string, i: number): [string, number] {
   if (j >= s.length) return ["�", j];
   const hex = /^[0-9a-fA-F]{1,6}/.exec(s.slice(j));
   if (hex !== null) {
-    j += hex[0].length;
-    if (j < s.length && isSpace(s[j])) j++;
     const code = parseInt(hex[0], 16);
-    return [code === 0 || code > 0x10ffff ? "�" : String.fromCodePoint(code), j];
+    // CSS Syntax 3 §4.3.7 answers U+FFFD for zero, for a number past the last code point, and
+    // for a surrogate: a surrogate is half a code point, not one a selector can name.
+    const bad = code === 0 || (code >= 0xd800 && code <= 0xdfff) || code > 0x10ffff;
+    return [bad ? "�" : String.fromCodePoint(code), skipEscape(s, i)];
   }
-  if (s[j] === "\n") return ["", j + 1];
+  // A backslash before a line break escapes nothing (§4.3.7 reads no code point after it), and
+  // §3.3 makes CRLF one line break, so a CRLF takes both its characters with it.
+  if (s[j] === "\n" || s[j] === "\f") return ["", j + 1];
+  if (s[j] === "\r") return ["", s[j + 1] === "\n" ? j + 2 : j + 1];
   return [s[j], j + 1];
 }
 
@@ -1141,7 +1190,14 @@ function splitComplex(text: string): { compounds: string[]; combs: number[] } | 
   };
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
-    if (ch === "\\") { cur += ch; if (i + 1 < text.length) { cur += text[i + 1]; i++; } continue; }
+    if (ch === "\\") {
+      // The whole escape is one unit of the compound: neither its hex digits nor the whitespace
+      // that ends them separates anything, just as the character it names does not.
+      const end = skipEscape(text, i);
+      cur += text.slice(i, end);
+      i = end - 1;
+      continue;
+    }
     if (quote !== "") {
       cur += ch;
       if (ch === quote) quote = "";

@@ -19,7 +19,7 @@ import {
   valuePosition, stepValue, stepSize, stepIsAny,
   weekStartDays, monthIndexFromMs, parseDateText, monthFromName,
 } from "./date-times.ts";
-import { parseSelector, splitTopLevel } from "../shared/css/selectors.ts";
+import { compoundStates, parseSelector, splitTopLevel } from "../shared/css/selectors.ts";
 import { capitalizeText } from "../shared/css/case.ts";
 import { AC_ACCUMULATE, AC_ADD, AC_REPLACE, packUnit, timingRow, wideCode } from "../shared/css/anim.ts";
 import { longhandIds } from "../shared/css/shorthands.ts";
@@ -36,7 +36,7 @@ import type { Decl, Selector } from "../shared/css/types.ts";
 import type { CanvasRenderingContext2D, ImageData } from "./canvas.ts";
 import type { WebGL2RenderingContext, WebGLContextAttributes } from "./webgl.ts";
 import { canvasFeatures, webglFeatures } from "./features.ts";
-import { StyleDeclaration, styleView } from "./cssom.ts";
+import { StyleDeclaration, getComputedStyle, styleView } from "./cssom.ts";
 import type { CSSStyleDeclaration } from "./cssom.ts";
 import { hostFileRead, hostSetTitle, hostVideoCanPlay, hostWindowFullscreen, hostWindowFullscreenState } from "./host.ts";
 import { queryEditCommandState, runEditCommand, supportsEditCommand } from "./editing.ts";
@@ -61,6 +61,7 @@ import { pointHitsHook } from "./point-hook.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { cancelSmoothScrollHook, smoothScrollHook } from "./smooth-hook.ts";
 import { snapScrollPositionHook } from "./snap-hook.ts";
+import { svgComputedTextLengthHook, svgNumberOfCharsHook } from "./svg-text-length-hook.ts";
 import { Animation, DocumentTimeline, KeyframeEffect, KeyframeRun, cancelTransitionOnDetach, documentTimeline, elementAnimations, startScriptRun } from "./animation.ts";
 export { KeyframeEffect };
 export type { ComputedEffectTiming, EffectTiming, KeyframeAnimationOptions } from "./animation.ts";
@@ -4834,6 +4835,9 @@ function makeFocusGroupList(el: Element): FocusGroupTokenList {
   return list;
 }
 
+/** The namespace an SVG element carries. */
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+
 /** Whether a box is rendered: nothing above it, or on it, says display: none or hides its
  *  contents with content-visibility. A picker can't open for a field the page doesn't draw. */
 function isBeingRendered(el: Element): boolean {
@@ -4895,6 +4899,26 @@ export class Element extends Node {
     if (this.localName !== "path") return new DOMPoint(0, 0);
     const p = pathPointAtLength(this.getAttribute("d") ?? "", Number(distance));
     return new DOMPoint(p.x, p.y);
+  }
+
+  /** The advance width of an SVG <text>'s content in user units, as Chrome's
+   *  `getComputedTextLength()` reports it; another element answers 0. */
+  getComputedTextLength(): number {
+    if (this.namespaceURI !== SVG_NAMESPACE) return 0;
+    // The measurement lays the text out from the computed font, so the style pass has to have run
+    // even when the page asks before its first paint.
+    getComputedStyle(this);
+    return svgComputedTextLengthHook === null ? 0 : svgComputedTextLengthHook(this);
+  }
+
+  /** How many characters an SVG <text>'s content holds, as Chrome's `getNumberOfChars()`
+   *  reports it; another element answers 0. */
+  getNumberOfChars(): number {
+    if (this.namespaceURI !== SVG_NAMESPACE) return 0;
+    // The count follows the computed display of the text and its descendants, so the style pass
+    // has to have run: a visibility change made a moment ago must be reflected here.
+    getComputedStyle(this);
+    return svgNumberOfCharsHook === null ? 0 : svgNumberOfCharsHook(this);
   }
 
   /** An element's listeners are typed by ElementEventMap, as the DOM lib types them. */
@@ -6562,11 +6586,13 @@ export class Element extends Node {
   /** Whether the element matches the selector, with :scope being the element itself. */
   matches(selector: string): boolean {
     const sels = parseSelectorArg(selector, "matches", "Element");
+    applyFocusFixup(sels);
     return matchesAny(this, sels, this);
   }
   /** The nearest ancestor-or-self the selector matches, with :scope being this element. */
   closest<T extends Element = Element>(selector: string): T | null {
     const sels = parseSelectorArg(selector, "closest", "Element");
+    applyFocusFixup(sels);
     let e: Element | null = this;
     while (e !== null) {
       if (matchesAny(e, sels, this)) return e as T;
@@ -6577,11 +6603,13 @@ export class Element extends Node {
   /** The first descendant the selector matches; :scope means this element, as the search's root. */
   querySelector<T extends Element = Element>(selector: string): T | null {
     const sels = parseSelectorArg(selector, "querySelector", "Element");
+    applyFocusFixup(sels);
     return firstMatch(this, sels, this) as T | null;
   }
   /** Every descendant the selector matches, in tree order; :scope means this element. */
   querySelectorAll<T extends Element = Element>(selector: string): T[] {
     const sels = parseSelectorArg(selector, "querySelectorAll", "Element");
+    applyFocusFixup(sels);
     const out: Element[] = [];
     collectMatches(this, sels, this, out);
     return out as T[];
@@ -6693,6 +6721,13 @@ function dragsByDefault(el: Element): boolean {
  *  geometry methods live on Element; this names the type a path's ref has, and merges with the
  *  empty interface a framework's global declarations already make for it. */
 export interface SVGPathElement extends HTMLElement {}
+
+/** What SVG text is typed as: the runtime builds it as an ordinary element, and the measurements
+ *  (`getComputedTextLength()`, `getNumberOfChars()`) live on Element, next to a path's geometry. */
+export interface SVGTextContentElement extends HTMLElement {}
+export interface SVGTextElement extends SVGTextContentElement {}
+export interface SVGTSpanElement extends SVGTextContentElement {}
+export interface SVGTextPathElement extends SVGTextContentElement {}
 
 export class HTMLElement extends Element {
   get [Symbol.toStringTag](): string { return "HTMLElement"; }
@@ -12381,11 +12416,13 @@ export class DocumentFragment extends Node {
   /** The first descendant the selector matches; a fragment is its own :scope. */
   querySelector<T extends Element = Element>(selector: string): T | null {
     const sels = parseSelectorArg(selector, "querySelector", "DocumentFragment");
+    applyFocusFixup(sels);
     return firstMatch(this, sels, null) as T | null;
   }
   /** Every descendant the selector matches, in tree order. */
   querySelectorAll<T extends Element = Element>(selector: string): T[] {
     const sels = parseSelectorArg(selector, "querySelectorAll", "DocumentFragment");
+    applyFocusFixup(sels);
     const out: Element[] = [];
     collectMatches(this, sels, null, out);
     return out as T[];
@@ -14956,6 +14993,35 @@ function parseSelectorArg(selector: string, method: string, owner: string): Sele
   return out;
 }
 
+/** The state bits whose match depends on which element holds the focus. */
+const FOCUS_FIXUP_STATES = P.S_FOCUS | P.S_FOCUS_VISIBLE | P.S_FOCUS_WITHIN;
+
+/**
+ * Whether a selector list reads the focus, in a compound of its own or inside a :not()/:has()
+ * argument. Anything else matches the same before and after the focus fixup.
+ */
+function selectorsReadFocus(sels: Selector[]): boolean {
+  for (const s of sels) {
+    if ((compoundStates(s) & FOCUS_FIXUP_STATES) !== 0) return true;
+    for (const l of s.chain) if ((compoundStates(l) & FOCUS_FIXUP_STATES) !== 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Runs the focus fixup rule before a selector is matched against the tree, as HTML 6.6.3 has a
+ * browser run it: an element that can no longer be rendered takes no focus, so the document's
+ * active element returns to the body. A match of :focus or :focus-within is answered from that
+ * fixed-up state, not from the focus the tree held before the style change that hid the element.
+ * The style and layout pass comes first, since whether the element is rendered is what the
+ * computed boxes say, and only a selector that reads the focus pays for it.
+ */
+function applyFocusFixup(sels: Selector[]): void {
+  if (!selectorsReadFocus(sels)) return;
+  flushLayoutHook();
+  dropFocusIfUnrendered();
+}
+
 /** Does the element match any selector of a list, with `scope` for its :scope? */
 function matchesAny(el: Element, sels: Selector[], scope: Element | null): boolean {
   if (el.pseudoKind !== P.PE_NONE) return false;
@@ -17235,12 +17301,14 @@ export class Document extends Node {
    *  is the root element. */
   querySelector<T extends Element = Element>(selector: string): T | null {
     const sels = parseSelectorArg(selector, "querySelector", "Document");
+    applyFocusFixup(sels);
     const root = this.documentElement;
     if (matchesAny(root, sels, root)) return root as unknown as T;
     return firstMatch(root, sels, root) as T | null;
   }
   querySelectorAll<T extends Element = Element>(selector: string): T[] {
     const sels = parseSelectorArg(selector, "querySelectorAll", "Document");
+    applyFocusFixup(sels);
     const out: Element[] = [];
     const root = this.documentElement;
     if (matchesAny(root, sels, root)) out.push(root);
