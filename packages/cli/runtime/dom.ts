@@ -3144,23 +3144,33 @@ export class Node extends EventTarget {
   // scriptc gives a getter/setter pair one type, so the pair is any: a renderer's null or number
   // is converted, as a browser's DOMString conversion does.
   get textContent(): any {
-    if (this instanceof HTMLTemplateElement) return this.content.textContent;
-    if (this.nodeType === 3 || this.nodeType === 8) return this.ownText;
-    if (this.kids.length === 0) return this.ownText;
-    let s = "";
-    // Generated content and comments aren't part of the DOM's text.
-    for (const c of this.kids) if (c.pseudoKind === P.PE_NONE && c.nodeType !== 8) s += c.textContent;
-    // An element whose only children are style carriers still holds its text as its own.
-    return s === "" ? this.ownText : s;
+    const t = this.nodeType;
+    // A document and a doc type have no text: the DOM answers null for both.
+    if (t === 9 || t === 10) return null;
+    // CharacterData is its own data: a Text, a CDATA section, a comment, a processing
+    // instruction.
+    if (t === 3 || t === 4 || t === 7 || t === 8) return this.ownText;
+    // An element and a fragment give the text of their Text descendants. A <template>'s content
+    // is a tree of its own, so the element never shows it, as in a browser.
+    return descendantText(this);
   }
   set textContent(value: any) {
     // DOMString: whatever is assigned becomes text, a number included, and null is the empty
     // string.
     const text = value === null || value === undefined ? "" : String(value);
-    if (this.nodeType === 3 || this.nodeType === 8) {
-      this.setText(text);
+    const t = this.nodeType;
+    // CharacterData takes the text as its data, and writing a document's or a doc type's text
+    // does nothing, so a document keeps its root element.
+    if (t === 3 || t === 4 || t === 7 || t === 8) {
+      // §4.4 gives a CharacterData node the whole-data replacement: replace data with offset 0
+      // and the node's length. That moves a live range endpoint inside the old data to the start
+      // of the replacement, where raw assignment would leave a stale offset, and it reports the
+      // change to observers as a characterData mutation.
+      if (t === 7) (this as unknown as ProcessingInstruction).replaceData(0, this.ownText.length, text);
+      else (this as unknown as Text).replaceData(0, this.ownText.length, text);
       return;
     }
+    if (t === 9 || t === 10) return;
     // As in a browser, ::before and ::after survive: they're generated from style, not content.
     const pseudo: Node[] = [];
     const removed: Node[] = [];
@@ -17604,6 +17614,25 @@ function markupOfChildren(node: Node, opts: GetHTMLOptions | null = null): strin
   // An element whose text the build kept as its own rather than as a text child still has that
   // text as its content, as textContent says.
   if (s === "" && node.ownText !== "") return escapeText(node.ownText);
+  return s;
+}
+
+/**
+ * The DOM's descendant text content of a node: the data of every Text and CDATA section under it,
+ * in tree order. A comment, a processing instruction and a generated box contribute nothing, and
+ * neither does a <template>'s content, which is a tree of its own.
+ */
+function descendantText(node: Node): string {
+  let s = "";
+  for (const c of node.kids) {
+    if (c.pseudoKind !== P.PE_NONE) continue;
+    const t = c.nodeType;
+    if (t === 3 || t === 4) s += c.ownText;
+    else if (t === 1 || t === 11) s += descendantText(c);
+  }
+  // An element whose text the build kept as its own rather than as a text child still has that
+  // text as its content, as innerHTML has it.
+  if (s === "" && node.nodeType === 1) s = node.ownText;
   return s;
 }
 
