@@ -2,6 +2,7 @@
 // check class/state conditions, apply inheritance and resolve em units.
 
 import * as P from "../shared/props.ts";
+import { FEATURE_FILE_INPUT } from "@native/features";
 import { parseCounterList } from "../shared/css/lists.ts";
 import type { ParsedCounter } from "../shared/css/lists.ts";
 import {
@@ -20,6 +21,7 @@ import { gradientCss } from "../shared/css/gradients.ts";
 import { colorText, systemColorText } from "./system-colors.ts";
 import { evalExpr, exprHasCq, exprHasPercent } from "../shared/css/length-exprs.ts";
 import { longhandIds } from "../shared/css/shorthands.ts";
+import { splitValue } from "../shared/css/fonts.ts";
 import { hasVar, stripComments, substituteVars, wideKeyword } from "../shared/css/vars.ts";
 import { fitsSyntax } from "../shared/css/syntax.ts";
 import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
@@ -930,6 +932,7 @@ function resolveDynamicRules(el: Element): void {
   const after: number[] = [];
   const marker: number[] = [];
   const placeholder: number[] = [];
+  const fileButton: number[] = FEATURE_FILE_INPUT ? [] : [];
   const carriers = new Map<number, number[]>();
   let states = 0;
   styleProf.dynCand += candidates.length;
@@ -948,6 +951,10 @@ function resolveDynamicRules(el: Element): void {
     else if (pseudo === P.PE_AFTER) after.push(r);
     else if (pseudo === P.PE_PLACEHOLDER) placeholder.push(r);
     else if (pseudo === P.PE_MARKER) marker.push(r);
+    else if (FEATURE_FILE_INPUT && pseudo === P.PE_FILE_SELECTOR_BUTTON) {
+      // Only a file field draws the button, whatever the selector named.
+      if (el.localName === "input" && String((el as any).type).toLowerCase() === "file") fileButton.push(r);
+    }
     else {
       // A ::selection, ::target-text, ::first-line or ::first-letter rule: the carrier box takes
       // it, and is made here when the rule only starts matching now.
@@ -980,6 +987,9 @@ function resolveDynamicRules(el: Element): void {
   if (el.afterPseudo !== null || (after.length > 0 && anyHasContent(after))) el.setPseudoRules(P.PE_AFTER, after);
   // ::placeholder exists on form fields only; Chrome gives no other element one.
   if (el.localName === "input" || el.localName === "textarea") el.setPseudoRules(P.PE_PLACEHOLDER, placeholder);
+  // ::file-selector-button exists on a file field only: the collection above holds a rule here
+  // only for one, so any other element passes an empty list and keeps no button.
+  if (FEATURE_FILE_INPUT) el.setPseudoRules(P.PE_FILE_SELECTOR_BUTTON, fileButton);
   for (const [pseudo, list] of carriers) {
     // A ::backdrop belongs to the top layer: an element outside it has none.
     if (pseudo === P.PE_BACKDROP && !isInTopLayer(el)) continue;
@@ -1398,6 +1408,7 @@ function clearPropBit(bits: Uint32Array, p: number): void {
  * tell the inherited-only fast path a child whose own value a moved inherited value can't reach.
  */
 function noteDeclared(el: Element, p: number): void {
+  noteWritten(p);
   if (el.declaredProps !== null) el.declaredProps[p] = 1;
   if (INHERITS[p]) {
     if (el.inhDeclared === null) el.inhDeclared = new Uint32Array(PROP_WORDS);
@@ -1497,18 +1508,170 @@ function forgetColorText(el: Element, p: number): void {
   if (el.colorText !== null) el.colorText.delete(p);
 }
 
-/** The declarations whose value needs the element's own colour, applied once the cascade ends. */
-let deferredCurrent: { prop: string; value: string; important: boolean; author: boolean }[] = [];
+/**
+ * The unresolved text one longhand of a declaration keeps for a box that inherits it: the
+ * component of the value that names currentColor, since only that component follows the colour the
+ * inheriting box computes. A shorthand's other longhands hold values the colour can't move — the
+ * `7px` and the `solid` of a `border` — so they keep no text, and a box that inherits one copies
+ * the value the parent computed instead of reading the whole shorthand as that longhand.
+ */
+function longhandColorText(el: Element, parent: Node | null, prop: string, decls: number[], k: number,
+  value: string): string | undefined {
+  const ids = longhandIds(prop);
+  // The declaration is a longhand itself, so all of its text is the value it resolves.
+  if (ids === null || ids.length === 1) return value;
+  if (!hasDeferredCurrentColor(value)) return undefined;
+  const p = decls[k];
+  const name = P.PROPERTY_NAMES[p];
+  for (const part of splitValue(value)) {
+    if (!hasDeferredCurrentColor(part)) continue;
+    // The component belongs to the longhand when it computes to the value the declaration gave it.
+    const mine = compiledText(name, withSystemColors(name, resolveOwnCurrentColor(el, name, part, parent)));
+    if (mine !== null && mine.length === 3 && mine[0] === p && mine[1] === decls[k + 1] &&
+      mine[2] === decls[k + 2]) return part;
+  }
+  return undefined;
+}
+
+/**
+ * The declarations whose value needs the element's own colour, applied once the cascade ends.
+ * Each keeps the place it had in the cascade: `seq` on the order every declaration write takes
+ * (see noteWritten), and `side` on the order the four-sided properties compete by (see noteSide).
+ */
+let deferredCurrent: { prop: string; value: string; important: boolean; author: boolean; seq: number; side: number }[] = [];
 let flushingCurrent = false;
+/** While a deferred declaration is applied, the side order it had in the cascade. */
+let replaySide = 0;
+
+// The order of every declaration write, across elements: a property's last write is compared
+// with a deferred declaration's place, so a declaration that came later in the cascade (a later
+// layer, the inline style, an !important one) keeps the property. The counter never resets, so
+// a value an earlier element left behind is always older than this element's declarations.
+let declSeq = 0;
+let propWrite: Float64Array | null = null;
+
+/** Notes that the cascade wrote property `p`, at the next place in its order. */
+function noteWritten(p: number): void {
+  if (propWrite === null) propWrite = new Float64Array(P.PROP_COUNT);
+  propWrite[p] = ++declSeq;
+}
+
+/** Holds a declaration that names currentColor until the element's own colour is known. */
+function deferCurrent(prop: string, value: string, important: boolean, author: boolean): void {
+  // A declaration held back while one is replayed can come back to a declaration this pass already
+  // replayed — each replay hands the same unresolved text back — and the pass would never end. It
+  // stops here instead: the value it names is already in the cascade, once.
+  if (flushingCurrent && replayedCurrent !== null && replayedCurrent.has(prop + "\u0000" + value)) return;
+  deferredCurrent.push({ prop, value, important, author, seq: ++declSeq, side: ++sideSeq });
+}
+
+/**
+ * Applies the declarations that waited for the element's own colour, each as the cascade placed
+ * it (CSS Cascade 5 §6): a longhand that a later declaration wrote keeps that value, whatever
+ * origin, layer or importance made it later, and only the longhands the deferred declaration
+ * still wins take its value.
+ *
+ * The replay ends: a round may hold a declaration back again (a var() that comes out as `inherit`
+ * under a parent whose own value still names the colour), and a declaration that comes back to one
+ * already replayed, or a pass past MAX_FLUSH_ROUNDS, is dropped rather than repeated.
+ */
+function flushDeferredCurrent(el: Element, parent: Node | null): void {
+  const replayed = new Set<string>();
+  replayedCurrent = replayed;
+  try {
+    for (let round = 0; deferredCurrent.length > 0; round++) {
+      if (round === MAX_FLUSH_ROUNDS) {
+        deferredCurrent = [];
+        return;
+      }
+      flushDeferredRound(el, parent, replayed);
+    }
+  } finally {
+    replayedCurrent = null;
+  }
+}
+
+/**
+ * The rounds one element's replay may take. One is always enough for a value the cascade settled;
+ * a second serves a var() that comes out as a keyword over an unresolved inherited text. The bound
+ * is what keeps a page's style pass finishing when a value keeps naming the same unresolved text.
+ */
+const MAX_FLUSH_ROUNDS = 8;
+
+/** The declarations this element has already replayed, so one that comes back again stops. */
+let replayedCurrent: Set<string> | null = null;
+
+function flushDeferredRound(el: Element, parent: Node | null, replayed: Set<string>): void {
+  const waiting = deferredCurrent;
+  deferredCurrent = [];
+  // What each declaration lost to a later one is read before any of them applies, as applying
+  // one is itself a write.
+  const kept: (number[] | null)[] = [];
+  for (const d of waiting) {
+    replayed.add(d.prop + "\u0000" + d.value);
+    const ids = longhandIds(d.prop);
+    let later: number[] | null = null;
+    if (ids !== null && propWrite !== null) {
+      for (const p of ids) if (propWrite[p] > d.seq) (later ??= []).push(p);
+    }
+    kept.push(ids !== null && later !== null && later.length === ids.length ? [] : later);
+  }
+  flushingCurrent = true;
+  try {
+    for (let i = 0; i < waiting.length; i++) {
+      const d = waiting[i];
+      const later = kept[i];
+      // Every longhand it names was declared again later: nothing of it is left to apply.
+      if (later !== null && later.length === 0) continue;
+      const saved = later === null ? null : later.map((p) => ({
+        p,
+        v: el.sv[p],
+        u: el.su[p],
+        form: el.colorForm !== null ? el.colorForm.get(p) : undefined,
+        text: el.colorText !== null ? el.colorText.get(p) : undefined,
+      }));
+      replaySide = d.side;
+      applyText(el, d.prop, d.value, parent, d.important, d.author);
+      if (saved !== null) {
+        for (const s of saved) {
+          el.sv[s.p] = s.v;
+          el.su[s.p] = s.u;
+          if (s.form !== undefined) rememberColorForm(el, s.p, s.form);
+          else forgetColorForm(el, s.p);
+          if (s.text !== undefined) rememberColorText(el, s.p, s.text);
+          else forgetColorText(el, s.p);
+        }
+      }
+    }
+  } finally {
+    flushingCurrent = false;
+  }
+}
+
+/**
+ * Resolves the currentColor a colour function names. On the `color` property itself currentColor
+ * is the colour the element inherits (CSS Color 4 §4.4); for a generated box (::placeholder,
+ * ::before, ::after, ::marker) that is the colour of the element that makes it (Tailwind's
+ * preflight writes `::placeholder { color: color-mix(in oklab, currentcolor 50%, transparent) }`).
+ * Every other property resolves it against the box's own computed colour — its declared colour
+ * when it has one, else the inherited one — so a `border-color: currentcolor` next to
+ * `color: red` on the box is red, not the field's.
+ */
+function resolveOwnCurrentColor(el: Element, prop: string, text: string, parent: Node | null): string {
+  const owner = pseudoTest(el);
+  const inherited = parent instanceof Element ? parent.sv[P.P_COLOR] : 0x000000ff;
+  let source: number;
+  if (prop === "color") {
+    source = owner !== null && owner !== el && owner.sv[P.P_COLOR] !== -1
+      ? owner.sv[P.P_COLOR] : inherited;
+  } else {
+    source = el.sv[P.P_COLOR] !== -1 ? el.sv[P.P_COLOR] : inherited;
+  }
+  return resolveCurrentColor(text, colorText(source));
+}
 
 function applyText(el: Element, prop: string, value: string, parent: Node | null, important: boolean,
   author = false): void {
-  // currentColor is the element's own colour, and the cascade may not have applied `color` yet:
-  // the declaration waits until every declaration of this element has been.
-  if (!flushingCurrent && hasDeferredCurrentColor(value)) {
-    deferredCurrent.push({ prop, value, important, author });
-    return;
-  }
   const cprops = el.cprops;
   // A system colour (--native-sys-*) is the platform's, resolved here where the element's own
   // color-scheme is known.
@@ -1524,36 +1687,38 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
     }
     return undefined;
   };
+  // A var() is substituted before the value is computed (CSS Variables 1 §3), so the currentColor
+  // a colour function names may come from a custom property: `color-mix(in srgb, var(--c), red)`
+  // with `--c: currentcolor` needs the element's colour as much as one that spells it out.
+  const viaVar = hasVar(value) ? substituteVars(value, lookup) : undefined;
+  const named = hasDeferredCurrentColor(value) || (typeof viaVar === "string" && hasDeferredCurrentColor(viaVar));
+  // currentColor is the element's own colour, and the cascade may not have applied `color` yet:
+  // the declaration waits until every declaration of this element has been, keeping its place.
+  // On `color` itself currentColor is the inherited colour, already known, so it applies here.
+  if (!flushingCurrent && named && prop !== "color") {
+    deferCurrent(prop, value, important, author);
+    return;
+  }
   // A light-dark() asks for a colour by scheme; picking its branch first can leave a system colour
   // behind, which then resolves through a custom property, so it becomes that var() before the
   // reference is substituted — and again after, since a var() a page wrote may name a colour.
   let chosen = resolveLightDark(prop, value, dark);
-  // A colour function that names currentColor needs the element's own colour to finish. A
-  // generated box (::placeholder, ::before, ::after, ::marker) takes it from the element it
-  // belongs to: the box inherits that colour, and reading the box's own property here would read
-  // the initial value it has not been given yet — Tailwind's preflight sets
-  // `::placeholder { color: color-mix(in oklab, currentcolor 50%, transparent) }` and that came
-  // out as half-opacity white on a field whose colour was still inherited.
-  if (hasDeferredCurrentColor(chosen)) {
-    // On the `color` property itself, currentColor is the colour this element inherits; for a
-    // generated box (::placeholder, ::before, ::after, ::marker) that is the colour of the element
-    // that makes it (Tailwind's preflight writes `::placeholder { color: color-mix(in oklab,
-    // currentcolor 50%, transparent) }`). Every other property resolves currentColor against the
-    // box's own computed colour — its declared colour when it has one, else the inherited one — so
-    // a `border-color: currentcolor` next to `color: red` on the box is red, not the field's.
-    const owner = pseudoTest(el);
-    const inherited = parent instanceof Element ? parent.sv[P.P_COLOR] : 0x000000ff;
-    let source: number;
-    if (prop === "color") {
-      source = owner !== null && owner !== el && owner.sv[P.P_COLOR] !== -1
-        ? owner.sv[P.P_COLOR] : inherited;
-    } else {
-      source = el.sv[P.P_COLOR] !== -1 ? el.sv[P.P_COLOR] : inherited;
-    }
-    chosen = resolveCurrentColor(chosen, colorText(source));
-  }
+  // A colour function that names currentColor needs the element's own colour to finish (see
+  // resolveOwnCurrentColor for which colour that is on each property and box).
+  if (hasDeferredCurrentColor(chosen)) chosen = resolveOwnCurrentColor(el, prop, chosen, parent);
   const rewritten = withSystemColors(prop, chosen);
-  const substituted = !hasVar(rewritten) ? rewritten : substituteVars(rewritten, lookup);
+  // A value that neither light-dark() nor a system colour rewrote was substituted above already.
+  let substituted = !hasVar(rewritten) ? rewritten
+    : rewritten === value && viaVar !== undefined ? viaVar : substituteVars(rewritten, lookup);
+  // The substitution may have brought a light-dark() or a currentColor of its own: they resolve
+  // now, as they would have had the value spelled them out.
+  if (substituted !== null && viaVar !== undefined && (hasDeferredCurrentColor(substituted) ||
+    /(^|[^\w-])light-dark\(/i.test(substituted))) {
+    let again = resolveLightDark(prop, substituted, dark);
+    if (hasDeferredCurrentColor(again)) again = resolveOwnCurrentColor(el, prop, again, parent);
+    again = withSystemColors(prop, again);
+    substituted = !hasVar(again) ? again : substituteVars(again, lookup);
+  }
   // A value that comes out as a CSS-wide keyword behaves as the keyword, which CSS resolves
   // before the property's own grammar ever sees it.
   const keyword = substituted === null ? "" : wideKeyword(substituted);
@@ -1587,6 +1752,7 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
           el.sv[p] = ua[0];
           el.su[p] = ua[1];
           noteDeclared(el, p);
+          noteImportance(el, p, important);
           continue;
         }
       }
@@ -1602,7 +1768,7 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
           // The text resolves against this element's own colour, so the value follows both.
           noteFollowsParent(el, p);
           noteDependency(el, P.P_COLOR);
-          deferredCurrent.push({ prop: P.PROPERTY_NAMES[p], value: text, important, author });
+          deferCurrent(P.PROPERTY_NAMES[p], text, important, author);
           continue;
         }
         // A logical side shares its computed value with the physical side it names, so an
@@ -1621,13 +1787,14 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
         forgetColorForm(el, p);
       }
       noteDeclared(el, p);
+      noteImportance(el, p, important);
       if (inherit && parent !== null) noteFollowsParent(el, p);
       if (specified) noteFace(el, p);
       noteSide(p, el.sv[p], el.su[p], important);
     }
     return;
   }
-  const current = hasDeferredCurrentColor(value);
+  const current = named;
   // A value that names currentColor is computed from this element's colour, so a colour inherited
   // from an ancestor can move it (see the inherited-only fast path). A var() may be where the
   // currentColor comes from, so the substituted text counts too.
@@ -1645,11 +1812,17 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
     // A modern colour function's computed value keeps its own space for CSSOM to read back.
     if (form !== null) rememberColorForm(el, decls[k], form);
     else forgetColorForm(el, decls[k]);
-    // A property whose value names currentColor keeps the text that named it; one that resolved
-    // to a plain colour has no text to pass on.
-    if (current) rememberColorText(el, decls[k], value);
-    else forgetColorText(el, decls[k]);
+    // A property whose value names currentColor keeps the text that named it, its var()
+    // references substituted as a computed value has them; one that resolved to a plain colour
+    // has no text to pass on. A shorthand keeps only the component of each longhand that names
+    // the colour, so inheriting a width doesn't re-read the rest of the value as a width.
+    if (current) {
+      const text = longhandColorText(el, parent, prop, decls, k, viaVar ?? value);
+      if (text !== undefined) rememberColorText(el, decls[k], text);
+      else forgetColorText(el, decls[k]);
+    } else forgetColorText(el, decls[k]);
     noteDeclared(el, decls[k]);
+    noteImportance(el, decls[k], important);
     if (author) noteFace(el, decls[k]);
     noteSide(decls[k], decls[k + 1], decls[k + 2], important);
     if (decls[k] === P.P_FONT_SIZE) fontSizeDeclared = true;
@@ -2833,7 +3006,8 @@ function computeStyleCoreInner(el: Node, parent: Node | null): PrepassNode | nul
     // box is only a carrier for ::placeholder's style: the field draws the text itself.
     if (el.pseudoKind === P.PE_PLACEHOLDER || el.pseudoKind === P.PE_FIRST_LINE ||
       el.pseudoKind === P.PE_FIRST_LETTER || el.pseudoKind === P.PE_SELECTION ||
-      el.pseudoKind === P.PE_HIGHLIGHT || el.pseudoKind === P.PE_TARGET_TEXT) sv[P.P_DISPLAY] = P.D_NONE;
+      el.pseudoKind === P.PE_HIGHLIGHT || el.pseudoKind === P.PE_TARGET_TEXT ||
+      (FEATURE_FILE_INPUT && el.pseudoKind === P.PE_FILE_SELECTOR_BUTTON)) sv[P.P_DISPLAY] = P.D_NONE;
     else if (el.pseudoKind === P.PE_SCROLL_MARKER) sv[P.P_DISPLAY] = P.D_INLINE_BLOCK;
     else if (el.pseudoKind === P.PE_SCROLL_MARKER_GROUP) sv[P.P_DISPLAY] = P.D_INLINE_BLOCK;
     else if (el.pseudoKind !== P.PE_NONE) sv[P.P_DISPLAY] = P.D_INLINE;
@@ -2881,20 +3055,12 @@ function computeStyleCoreInner(el: Node, parent: Node | null): PrepassNode | nul
     // The element's first state is the @starting-style one: those declarations apply over the
     // regular cascade for this pass only, so the transition from them to the real style runs.
     if (el.starting) applyStarting(el, parent);
+    // A declaration that names currentColor waited for the element's own colour, which the
+    // cascade has now settled; each applies only where no later declaration took its place. A
+    // logical side among them is noted with the order it had, so it settles with the rest below.
+    if (deferredCurrent.length > 0) flushDeferredCurrent(el, parent);
     // The writing mode and direction are settled now, so the logical sides can find their own.
     resolveLogicalSides(el);
-    // A declaration that names currentColor waited for the element's own colour, which the
-    // cascade has now settled.
-    if (deferredCurrent.length > 0) {
-      const waiting = deferredCurrent;
-      deferredCurrent = [];
-      flushingCurrent = true;
-      // The box's `color` settles first: every other currentColor reads it, whichever order the
-      // declarations had in the cascade.
-      for (const d of waiting) if (d.prop === "color") applyText(el, d.prop, d.value, parent, d.important, d.author);
-      for (const d of waiting) if (d.prop !== "color") applyText(el, d.prop, d.value, parent, d.important, d.author);
-      flushingCurrent = false;
-    }
     if (profOn) { const t = performance.now(); styleProf.cascadeMs += t - tPrev; tPrev = t; }
     // currentColor: on `color` itself it is the inherited colour, and elsewhere the element's own.
     if (sv[P.P_COLOR] === -1) sv[P.P_COLOR] = parent !== null ? parent.sv[P.P_COLOR] : 0x000000ff;
@@ -3145,7 +3311,8 @@ function computeStyleCoreInner(el: Node, parent: Node | null): PrepassNode | nul
         el.pseudoKind !== P.PE_FIRST_LINE && el.pseudoKind !== P.PE_FIRST_LETTER &&
         el.pseudoKind !== P.PE_SELECTION && el.pseudoKind !== P.PE_HIGHLIGHT &&
         el.pseudoKind !== P.PE_TARGET_TEXT && el.pseudoKind !== P.PE_SCROLL_MARKER &&
-        el.pseudoKind !== P.PE_SCROLL_MARKER_GROUP && el.pseudoKind !== P.PE_BACKDROP) applyContent(el);
+        el.pseudoKind !== P.PE_SCROLL_MARKER_GROUP && el.pseudoKind !== P.PE_BACKDROP &&
+        !(FEATURE_FILE_INPUT && el.pseudoKind === P.PE_FILE_SELECTOR_BUTTON)) applyContent(el);
     }
     // Every list item has a marker box, including one that only became a list item at runtime.
     if (sv[P.P_DISPLAY] === P.D_LIST_ITEM && el.markerPseudo === null) el.ensureMarker();
@@ -4112,28 +4279,88 @@ function slotProp(slot: number, logical: number): number {
 }
 
 /**
+ * The physical side (0 top, 1 right, 2 bottom, 3 left) a box's block-start lands on: the block axis
+ * runs down the page in horizontal-tb, towards the right in the -rl modes and the left in the -lr
+ * ones (CSS Writing Modes 4 §6.4).
+ */
+function blockStartSide(wm: number): number {
+  if (wm === P.WM_HORIZONTAL_TB) return 0;
+  return wm === P.WM_VERTICAL_LR || wm === P.WM_SIDEWAYS_LR ? 3 : 1;
+}
+
+/**
+ * The physical side a box's inline-start lands on before `direction` mirrors it: the left across the
+ * page, the top down it, and the bottom in sideways-lr, whose glyphs turn counter-clockwise so its
+ * text reads up the page (CSS Writing Modes 4 §6.4).
+ */
+function inlineStartSide(wm: number): number {
+  if (wm === P.WM_HORIZONTAL_TB) return 3;
+  return wm === P.WM_SIDEWAYS_LR ? 2 : 0;
+}
+
+/** The physical side across from `side`, which `direction: rtl` mirrors the inline axis onto. */
+function oppositeSide(side: number): number {
+  return side ^ 2;
+}
+
+/** The physical side (0 top, 1 right, 2 bottom, 3 left) logical side `k` names. */
+function logicalSideOf(k: number, wm: number, rtl: boolean): number {
+  if (k < 2) {
+    const blockStart = blockStartSide(wm);
+    return (k & 1) === 0 ? blockStart : oppositeSide(blockStart);
+  }
+  // Only the inline axis follows `direction`; the block axis is what the writing mode turns.
+  const start = inlineStartSide(wm);
+  const side = (k & 1) === 0 ? start : oppositeSide(start);
+  return rtl ? oppositeSide(side) : side;
+}
+
+/** The slot a family's logical side `k` names, given the family's base slot. */
+function logicalSide(fam: number, k: number, wm: number, rtl: boolean): number {
+  return fam + logicalSideOf(k, wm, rtl);
+}
+
+/**
+ * The corner (0 top-left, 1 top-right, 2 bottom-right, 3 bottom-left) logical corner `k` names: the
+ * two sides it joins, its inline side mirrored by `direction` as the inline axis itself is.
+ */
+export function logicalCorner(k: number, wm: number, rtl: boolean): number {
+  const blockStart = blockStartSide(wm);
+  const block = k < 2 ? blockStart : oppositeSide(blockStart);
+  const inlineStart = inlineStartSide(wm);
+  const inlineSide = (k & 1) === 0 ? inlineStart : oppositeSide(inlineStart);
+  const inline = rtl ? oppositeSide(inlineSide) : inlineSide;
+  // One of the two sides names the top or bottom edge of the corner and the other its left or right
+  // edge, since the block and inline axes are one of each whichever way the page is written.
+  const top = block === 0 || block === 2 ? block === 0 : inline === 0;
+  const left = block === 1 || block === 3 ? block === 3 : inline === 3;
+  return top ? (left ? 0 : 1) : (left ? 3 : 2);
+}
+
+/**
  * The slot a logical side property names: its family, and the physical side its axes put it on. The
  * block axis runs down the page in a horizontal writing mode and across it in a vertical one, and
  * direction ticks the inline axis from its far end in rtl.
  */
-function logicalSlot(p: number, vertical: boolean, rtl: boolean, vlr: boolean): number {
+function logicalSlot(p: number, wm: number, rtl: boolean): number {
   // The scroll insets of the box's own frame settle onto the physical sides its axes name.
   if (p >= P.P_SCROLL_PADDING_BLOCK_START) {
-    return logicalSide(38, p - P.P_SCROLL_PADDING_BLOCK_START, vertical, rtl, vlr);
+    return logicalSide(38, p - P.P_SCROLL_PADDING_BLOCK_START, wm, rtl);
   }
   if (p >= P.P_SCROLL_MARGIN_BLOCK_START) {
-    return logicalSide(34, p - P.P_SCROLL_MARGIN_BLOCK_START, vertical, rtl, vlr);
+    return logicalSide(34, p - P.P_SCROLL_MARGIN_BLOCK_START, wm, rtl);
   }
   if (p >= P.P_BORDER_START_START_RADIUS) {
     // A logical corner: its block side and its inline side pick the physical corner.
     const k = (p - P.P_BORDER_START_START_RADIUS) >> 1;
-    return 30 + logicalCorner(k, vertical, rtl, vlr);
+    return 30 + logicalCorner(k, wm, rtl);
   }
   // A logical size is a width or a height: the inline axis is the inline size and the block axis
   // the block size, whichever way the page is written.
   if (p >= P.P_INLINE_SIZE) {
     const base = p >= P.P_MAX_INLINE_SIZE ? 28 : p >= P.P_MIN_INLINE_SIZE ? 26 : 24;
     const inline = p === P.P_INLINE_SIZE || p === P.P_MIN_INLINE_SIZE || p === P.P_MAX_INLINE_SIZE;
+    const vertical = wm !== P.WM_HORIZONTAL_TB;
     return inline === vertical ? base + 1 : base;
   }
   let fam: number;
@@ -4160,43 +4387,7 @@ function logicalSlot(p: number, vertical: boolean, rtl: boolean, vlr: boolean): 
     fam = 0;
     k = p - P.P_MARGIN_BLOCK_START;
   }
-  const blockStart = k < 2;
-  const start = (k & 1) === 0;
-  return fam + logicalSideOf(k, vertical, rtl, vlr);
-}
-
-/** The physical side (0 top, 1 right, 2 bottom, 3 left) logical side `k` names. */
-function logicalSideOf(k: number, vertical: boolean, rtl: boolean, vlr: boolean): number {
-  const blockStart = k < 2;
-  const start = (k & 1) === 0;
-  if (vertical) {
-    if (blockStart) return vlr ? (start ? 3 : 1) : (start ? 1 : 3);
-    return rtl ? (start ? 2 : 0) : (start ? 0 : 2);
-  }
-  if (blockStart) return start ? 0 : 2;
-  return rtl ? (start ? 1 : 3) : (start ? 3 : 1);
-}
-
-/** The slot a family's logical side `k` names, given the family's base slot. */
-function logicalSide(fam: number, k: number, vertical: boolean, rtl: boolean, vlr: boolean): number {
-  return fam + logicalSideOf(k, vertical, rtl, vlr);
-}
-
-function logicalCorner(k: number, vertical: boolean, rtl: boolean, vlr: boolean): number {
-  const blockStart = k < 2;
-  const start = (k & 1) === 0;
-  let top: boolean;
-  let left: boolean;
-  if (!vertical) {
-    top = blockStart;
-    left = rtl ? !start : start;
-  } else {
-    // vertical-rl stacks its lines from the right, vertical-lr from the left; the inline axis runs
-    // down the page, so inline-start is the top.
-    top = start;
-    left = vlr ? blockStart : !blockStart;
-  }
-  return top ? (left ? 0 : 1) : (left ? 3 : 2);
+  return fam + logicalSideOf(k, wm, rtl);
 }
 
 /** Whether a code point is a strong right-to-left character: Hebrew, Arabic and their blocks. */
@@ -4293,11 +4484,12 @@ function applyDirHint(el: Element): void {
 /** Notes a declaration that writes a side of the box, so the logical ones settle after it. */
 function noteSide(p: number, v: number, u: number, important: boolean): void {
   const slot = sideSlot(p);
+  // A deferred declaration keeps the order it had in the cascade, not the order it applies in.
   if (slot >= 0) {
-    sideOrder[slot] = ++sideSeq;
+    sideOrder[slot] = flushingCurrent ? Math.max(sideOrder[slot], replaySide) : ++sideSeq;
     return;
   }
-  if (isLogicalSide(p)) logicalAt.push(p, v, u, ++sideSeq, important ? 1 : 0);
+  if (isLogicalSide(p)) logicalAt.push(p, v, u, flushingCurrent ? replaySide : ++sideSeq, important ? 1 : 0);
 }
 
 /**
@@ -4326,21 +4518,17 @@ function isLogicalSide(p: number): boolean {
 export function logicalPhysicalProp(el: Element, p: number): number {
   if (!isLogicalSide(p)) return -1;
   const wm = el.sv[P.P_WRITING_MODE];
-  const vertical = wm !== P.WM_HORIZONTAL_TB;
-  const vlr = wm === P.WM_VERTICAL_LR || wm === P.WM_SIDEWAYS_LR;
   const rtl = el.sv[P.P_DIRECTION] === P.DIR_RTL;
-  return slotProp(logicalSlot(p, vertical, rtl, vlr), p);
+  return slotProp(logicalSlot(p, wm, rtl), p);
 }
 
 /** Settles the logical sides the element declared into the physical sides its axes name. */
 function resolveLogicalSides(el: Element): void {
   if (logicalAt.length === 0) return;
   const wm = el.sv[P.P_WRITING_MODE];
-  const vertical = wm !== P.WM_HORIZONTAL_TB;
-  const vlr = wm === P.WM_VERTICAL_LR || wm === P.WM_SIDEWAYS_LR;
   const rtl = el.sv[P.P_DIRECTION] === P.DIR_RTL;
   for (let i = 0; i + 4 < logicalAt.length; i += 5) {
-    const slot = logicalSlot(logicalAt[i], vertical, rtl, vlr);
+    const slot = logicalSlot(logicalAt[i], wm, rtl);
     // A physical declaration that came later in the cascade keeps the side.
     if (logicalAt[i + 3] < sideOrder[slot]) continue;
     const p = slotProp(slot, logicalAt[i]);
@@ -4448,6 +4636,7 @@ function applyHintDecls(el: Element, sv: Float64Array, su: Float64Array, importa
     su[d.p] = d.u;
     forgetColorForm(el, d.p);
     if (important) noteImportant(el, d.p);
+    noteWritten(d.p);
     if (d.p === P.P_FONT_SIZE) fontSizeDeclared = true;
   }
 }
@@ -4576,6 +4765,15 @@ function applyInline(el: Element, important: boolean, parent: Node | null): void
 /** Remembers that an important declaration set `p`, which a CSS animation must not override. */
 function noteImportant(el: Element, p: number): void {
   if (el.impProps.indexOf(p) < 0) el.impProps.push(p);
+}
+
+/**
+ * The same for a declaration kept as text, which expands to its longhands only here (see
+ * applyText): CSS Cascade 5 §6.1 puts every !important declaration over a CSS animation of the
+ * longhand it wins, whether the value spells out a colour, a keyword or a var() that names one.
+ */
+function noteImportance(el: Element, p: number, important: boolean): void {
+  if (important) noteImportant(el, p);
 }
 
 /** Whether the element's own declarations set font-size, as opposed to inheriting it. */
