@@ -5,7 +5,8 @@ import { firstLetterLength } from "../shared/css/first-letter.ts";
 import { autoInsetPx } from "../shared/css/anim.ts";
 import { Element, HTMLElement, HTMLCanvasElement, HTMLDialogElement, HTMLVideoElement, HTMLInputElement, HTMLMeterElement, HTMLOptionElement, HTMLProgressElement, HTMLSelectElement, HTMLTextAreaElement, ShadowRoot, EMPTY_LINE, DOMRect, document, focusState, controlKind, CONTROL_NONE, buttonInputType, isInTopLayer, topLayerElements, rangeStreamSpan, langOf, boxKids, dateKind, dateFieldView, editingHostFor } from "./dom.ts";
 import type { Node, Text, ValueRangeGeometry } from "./dom.ts";
-import { lineHeightPx, fontKey, isFlexContainer, isGridContainer, lastLineAlign, lineAlign, isRtl, isLanesContainer, usedWritingMode } from "./style.ts";
+import { lineHeightPx, fontKey, isFlexContainer, isGridContainer, lastLineAlign, lineAlign, isRtl, isLanesContainer, strongDirection, usedWritingMode } from "./style.ts";
+import { fitClusters } from "./layout/grapheme.ts";
 import { hostBegin, hostDamageBegin, hostDamageCanMerge, hostPresentDamage, hostVerifyDamage, hostClipPushShape, hostFillRect, hostFillRectIndexed, hostVideoDraw, hostFillLine, hostFillRing, hostFillPoly, hostClipPushPoly, hostFillRoundRect, hostFillRoundRing, hostText, hostTextShadow, hostPresent, hostClipPush, hostClipPushRound, hostClipPop, hostCanvasDraw, hostShadowOuter, hostShadowInset, hostTransformPush, hostTransformPushIndexed, hostStatePop, hostEffectPush, hostEffectPushIndexed, hostEffectPop, hostMaskPop, hostPerspectivePush, hostPerspectivePop, hostLayerPush, hostLayerPop } from "./host.ts";
 import { drawImagePath, orientedImage } from "./images.ts";
 import { viewport, measure, isOutOfFlow, baselineOffset, fontMetrics, textWidth, inputAlignShift, letterSpacingPx, wordSpacingPx, FRAG_TEXT, absolutePosition, containingBlock } from "./layout.ts";
@@ -35,7 +36,7 @@ import { hasTransform, isBackFacing, pageMatrix, pageQuad, toLocalPoint } from "
 import { compositableBits } from "./animation.ts";
 import { LAYER_TRANSFORM, willChangeBits } from "./layers.ts";
 import { setPointHitsHook } from "./point-hook.ts";
-import { backdropReuses, beginFullOwnRecord, beginOwnRecord, damage, damageSerialsText, damageTouches, damageVerify, endOwnRecord, lastInkHitsDamage,noteScrollThumb, noteOwnPlace, onDamagePath, ownPaintBox, paintBoundsOf, recordFullInk } from "./paint-damage.ts";
+import { backdropReuses, beginFullOwnRecord, beginOwnRecord, damage, damageSerialsText, damageTouches, damageVerify, endOwnRecord, lastInkHitsDamage,noteScrollThumb, noteOwnPlace, AUTO_OUTLINE_WIDTH, onDamagePath, outlineReach, ownPaintBox, paintBoundsOf, recordFullInk } from "./paint-damage.ts";
 import { setPaintBoundsHook } from "./invalidation.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { elementFilter, elementBackdropFilter } from "./filters.ts";
@@ -1386,6 +1387,260 @@ function inlineOpacity(el: Node, from: Node, opacity: number): number {
   return opacity;
 }
 
+/** The ellipsis `text-overflow: ellipsis` draws in place of clipped inline content. */
+const ELLIPSIS = "\u2026";
+
+/**
+ * The cut a `text-overflow: ellipsis` box makes on one line, in the inline axis of its fragments
+ * — counted from the border box, as `fragX` is. `from` is the fragment the ellipsis follows on the
+ * line's visual order; `start`/`end` are the characters of that run that stay (all of it for an
+ * atomic inline-level box or a run that fits whole), drawn from `drawX`; `at` is where the
+ * ellipsis's own left side goes; and `hidden` marks every fragment on the line the ellipsis
+ * replaces, by fragment index.
+ */
+interface Elision {
+  from: number;
+  start: number;
+  end: number;
+  drawX: number;
+  at: number;
+  hidden: Set<number>;
+}
+
+/**
+ * Where the inline content of `el` that it clips ends: `edge` is the end edge of the scrollport in
+ * the inline axis of its fragments, and `forward` says whether that edge is the larger coordinate
+ * (the line runs towards it) or the smaller one (a right-to-left line, whose end is its left).
+ */
+interface ElisionEdge {
+  edge: number;
+  forward: boolean;
+}
+
+/**
+ * Whether the box clips its content on the inline axis it lays its lines along: the computed
+ * `overflow` on the physical axis that axis runs on, which for a vertical mode is the box's
+ * physical vertical one (CSS Overflow 3, 5.1, "a clip in the inline axis"; CSS Writing Modes 4,
+ * 6.1, which maps the inline axis onto a physical axis). Paint containment clips a box's contents
+ * to its padding box, but it is not an `overflow` value, so it doesn't clip the box's overflow.
+ */
+function clipsInlineOverflow(el: Node): boolean {
+  return (el.vtext !== 0 ? el.sv[P.P_OVERFLOW_Y] : el.sv[P.P_OVERFLOW_X]) !== P.OV_VISIBLE;
+}
+
+/**
+ * Whether the box elides the inline content it clips with an ellipsis: `text-overflow: ellipsis`
+ * on a box that clips its overflow on the inline axis (CSS Overflow 3, 5.1).
+ */
+function elidesText(el: Node): boolean {
+  return el.sv[P.P_TEXT_OVERFLOW] === P.TO_ELLIPSIS && clipsInlineOverflow(el);
+}
+
+/**
+ * The end edge of `el`'s inline content box, where the content it clips ends, in the inline axis
+ * of its fragments. The end edge follows the box's writing mode and direction: a right-to-left
+ * line ends at its left edge, so the ellipsis goes there and the content past it is the content
+ * further left. The edge moves with the scroll that has carried the content past the scrollport,
+ * so a scrolled box ends its line in an ellipsis at the edge the line runs past. Null when the box
+ * asks for no ellipsis or clips nothing on the inline axis (CSS Overflow 3, 5.1; the position of
+ * the ellipsis as scrolling reveals more content, CSS Overflow 4, 5.2.1; CSS Writing Modes 4,
+ * 6.2, the inline-end edge).
+ */
+function elisionEdge(el: Node): ElisionEdge | null {
+  if (!elidesText(el)) return null;
+  // A vertical box runs its inline axis down the page, and a -lr box up it: layout mirrors the
+  // inline coordinate there, so the content box's inline extent is measured from the other side.
+  // (See the `plL`/`innerW` the run was laid out with, in layout/box.ts.)
+  let lo = el.contentX;
+  let hi = el.contentX + el.contentW;
+  if (el.vtext !== 0) {
+    const wm = usedWritingMode(el);
+    const mirrored = wm === P.WM_VERTICAL_LR || wm === P.WM_SIDEWAYS_LR;
+    lo = mirrored ? el.h - el.contentY - el.contentH : el.contentY;
+    hi = lo + el.contentH;
+  }
+  const scroll = el.vtext !== 0 ? el.scrollY : el.scrollX;
+  const forward = !isRtl(el);
+  return { edge: (forward ? hi : lo) + scroll, forward };
+}
+
+/**
+ * Whether a run's own visual start holds its logical start when it is laid towards the line's end
+ * edge (`forward` says which way that is). The host shapes a run in the direction its first strong
+ * character gives it, so a run of right-to-left text in a left-to-right line shows its logical end
+ * first, and a run of left-to-right text in a right-to-left line shows its logical end nearest
+ * the right-to-left line's end edge (UAX #9, rule L2, applied within the run).
+ */
+function logicalFirst(text: string, forward: boolean): boolean {
+  return (strongDirection(text) === 1) !== forward;
+}
+
+/**
+ * The part of a shaped run that fits in `room` measured from the run's start side towards the
+ * line's end edge, cut at extended grapheme cluster boundaries: `[start, end, width]` in the run's
+ * own characters. `fromStart` says whether the side nearest the start holds the run's logical
+ * start (it keeps a prefix) or its logical end (it keeps a suffix). "Character" in `text-overflow`
+ * is a grapheme cluster, so the cut never splits a flag, an emoji and its modifier, or an Indic
+ * conjunct (CSS Overflow 3, 5.1; UAX #29).
+ */
+function keptPart(style: Node, text: string, room: number, fromStart: boolean): [number, number, number] {
+  return fitClusters(text, room, fromStart, (part) => textWidth(style, part));
+}
+
+/**
+ * Whether fragment `i` of `el` is content an ellipsis can follow or replace: a text run with
+ * characters, or an atomic inline-level box. An inline box's start and end edges are not: they
+ * go with the content they wrap.
+ */
+function elidableContent(el: Node, i: number): boolean {
+  if (el.fragKind[i] === FRAG_TEXT) return el.fragText[i].length > 0;
+  return el.fragText[i] !== "<" && el.fragText[i] !== ">";
+}
+
+/**
+ * How each of `el`'s lines is elided at its end edge, by line index, as `text-overflow: ellipsis`
+ * asks: characters and atomic inline-level elements at the end edge are hidden as necessary to fit
+ * the ellipsis, so the ellipsis may take the room of whole fragments before the one that crosses
+ * the edge — whole atomic boxes go, runs are cut at cluster boundaries — until it fits. The line is
+ * walked in visual order from its start edge, so a right-to-left line is trimmed from its left. The
+ * first character or atomic inline-level element on a line is clipped rather than ellipsed: when
+ * nothing before it can stay, the line is left to the box's clip with no ellipsis (CSS Overflow 3,
+ * 5.1). Each line is visited once, so a box with many lines costs what its content costs.
+ */
+function elideLines(el: Node, at: ElisionEdge): (Elision | null)[] {
+  const ellW = textWidth(el, ELLIPSIS);
+  const forward = at.forward;
+  // Positions along the line's direction: increasing towards the end edge.
+  const edge = forward ? at.edge : -at.edge;
+  const limit = edge - ellW;
+  const startOf = (i: number): number => (forward ? el.fragX[i] : -(el.fragX[i] + el.fragW[i]));
+  const lines: number[][] = [];
+  for (let i = 0; i < el.fragKind.length; i++) {
+    const line = el.fragLine[i];
+    if (line < 0) continue;
+    while (lines.length <= line) lines.push([]);
+    lines[line].push(i);
+  }
+  const out: (Elision | null)[] = [];
+  for (let line = 0; line < lines.length; line++) {
+    out.push(null);
+    const order = lines[line];
+    // Visual order from the start edge; a stable sort keeps zero-width edges where they were.
+    order.sort((a, b) => startOf(a) - startOf(b) || a - b);
+    // The first fragment that runs past the end edge.
+    let cross = -1;
+    for (let k = 0; k < order.length; k++) {
+      const i = order[k];
+      const w = el.fragKind[i] === FRAG_TEXT && el.fragText[i].length === 0 ? 0 : el.fragW[i];
+      if (w > 0 && startOf(i) + el.fragW[i] > edge + 0.5) {
+        cross = k;
+        break;
+      }
+    }
+    if (cross < 0) continue;
+    // Walk back from it until the ellipsis fits after what stays.
+    let cutK = -1;
+    let cut: Elision | null = null;
+    for (let k = cross; k >= 0; k--) {
+      const i = order[k];
+      if (!elidableContent(el, i)) continue;
+      const s = startOf(i);
+      const e = s + el.fragW[i];
+      const text = el.fragKind[i] === FRAG_TEXT ? el.fragText[i] : "";
+      let keep: [number, number, number] | null = null;
+      if (e <= limit + 0.5) keep = [0, text.length, el.fragW[i]];
+      else if (text.length > 0 && s < limit) {
+        const part = keptPart(el.fragStyle[i], text, limit + 0.5 - s, logicalFirst(text, forward));
+        if (part[1] > part[0]) keep = part;
+      }
+      if (keep !== null) {
+        const kw = keep[2];
+        // Back to the fragments' own axis: forward, the kept part starts at the run's left and the
+        // ellipsis follows it; backward, the kept part ends at the run's right and the ellipsis
+        // sits to its left.
+        const drawX = forward ? el.fragX[i] : el.fragX[i] + el.fragW[i] - kw;
+        cut = { from: i, start: keep[0], end: keep[1], drawX, at: forward ? drawX + kw : drawX - ellW, hidden: new Set() };
+        cutK = k;
+        break;
+      }
+      // The first content on the line can't go: the line is clipped rather than ellipsed.
+      let earlier = false;
+      for (let j = k - 1; j >= 0 && !earlier; j--) earlier = elidableContent(el, order[j]);
+      if (!earlier) break;
+    }
+    if (cut === null) continue;
+    for (let k = cutK + 1; k < order.length; k++) cut.hidden.add(order[k]);
+    out[line] = cut;
+  }
+  return out;
+}
+
+/** A selected range of a run's characters, as offsets into the part `[start, end)` that stays. */
+function slicePart(part: [number, number] | null, start: number, end: number): [number, number] | null {
+  if (part === null) return null;
+  const a = Math.max(part[0], start), b = Math.min(part[1], end);
+  return b > a ? [a - start, b - start] : null;
+}
+
+/**
+ * Draws the ellipsis that ends a clipped line. It is styled and baseline-aligned according to the
+ * block container, not the inline box whose text it replaces: the block's font, opacity and
+ * visibility, so a `visibility: hidden` block elides without drawing one. `color` is the colour of
+ * the line it ends, which `::first-line` may give the first one (CSS Overflow 3, 5.1,
+ * "ellipsing details").
+ */
+function paintEllipsis(el: Node, x: number, top: number, lh: number, color: number): void {
+  if (el.sv[P.P_VISIBILITY] !== P.VIS_VISIBLE || el.sv[P.P_FONT_SIZE] <= 0) return;
+  hostText(ELLIPSIS, x, top, lh, el.sv[P.P_FONT_SIZE], fontKey(el), color,
+    letterSpacingPx(el), wordSpacingPx(el), 0, 0);
+}
+
+/**
+ * The inline-level boxes a line of `el` hides because the ellipsis replaces them: an atomic box
+ * whose fragment runs past the end edge the box clips at goes whole, since `text-overflow` hides
+ * atomic inline-level elements at the end edge as necessary to fit the ellipsis (CSS Overflow 3,
+ * 5.1). Null when the box elides nothing.
+ */
+function elidedBoxes(el: Node): Set<Node> | null {
+  const edge = elisionEdge(el);
+  if (edge === null) return null;
+  const elisions = elideLines(el, edge);
+  let hidden: Set<Node> | null = null;
+  for (let i = 0; i < el.fragKind.length; i++) {
+    const line = el.fragLine[i];
+    if (line < 0) continue;
+    const cut = elisions[line] ?? null;
+    if (cut === null || !cut.hidden.has(i) || el.fragKind[i] === FRAG_TEXT) continue;
+    const style = el.fragStyle[i];
+    // A plain inline box paints no box of its own: its pieces are edges of the line's text.
+    if (style === el || (display(style) === P.D_INLINE && !isReplaced(style))) continue;
+    if (hidden === null) hidden = new Set();
+    hidden.add(style);
+  }
+  return hidden;
+}
+
+/**
+ * Whether an ancestor's ellipsis replaces this box: the block container that laid the box out on
+ * its line hides it as one of the atomic inline-level boxes at the end edge (CSS Overflow 3, 5.1).
+ * A box painted in its stacking context's layer rather than its parent's is asked here, since the
+ * parent's own walk leaves it to that layer. Hiding an atomic box hides its whole content, so a box
+ * inside one that is hidden goes too, even when it paints in a layer of its own. Only the box whose
+ * fragments hold an atomic box knows, so the walk asks each ancestor about every box between it
+ * and `el`.
+ */
+function elidedByAncestor(el: Node): boolean {
+  const chain: Node[] = [el];
+  for (let p = el.parentElement; p !== null; p = p.parentElement) {
+    const hidden = elidedBoxes(p);
+    if (hidden !== null) {
+      for (let i = 0; i < chain.length; i++) if (hidden.has(chain[i])) return true;
+    }
+    chain.push(p);
+  }
+  return false;
+}
+
 /**
  * Inline fragments of a block container: each line's inline boxes and text, in document order.
  * `bsign` is -1 for a turned frame whose block axis runs towards the page's right (the -lr
@@ -1398,6 +1653,19 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
   const blockTop = (top: number, h: number): number => (bsign > 0 ? y + top : y - top - h);
   // Where a baseline at `top` in the line box goes.
   const blockBase = (top: number): number => (bsign > 0 ? y + top : y - top);
+  // The end edge the box elides its inline content at, or null when it asks for no ellipsis.
+  const elisions = ((): (Elision | null)[] | null => {
+    const edge = elisionEdge(el);
+    return edge === null ? null : elideLines(el, edge);
+  })();
+  // The ellipsis that ends an elided line, at inline position `at`, on the block's baseline.
+  const ellipsisAt = (line: number, at: number): void => {
+    const lh = lineHeightPx(el);
+    // The ellipsis belongs to the line it ends, so ::first-line's colour takes it on line 0.
+    const fl = line === 0 && el instanceof Element ? el.firstLinePseudo : null;
+    const color = withOpacity(fl === null ? el.sv[P.P_COLOR] : fl.sv[P.P_COLOR], opacity);
+    paintEllipsis(el, x + at, blockTop(el.lineBaseline[line] - baselineOffset(el), lh), lh, color);
+  };
 
   // The first and last line each inline box appears on. A box broken by a block, or by a line
   // break, keeps its left border only on its first piece and its right border only on its last,
@@ -1449,6 +1717,31 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
   // fragment is painted; otherwise no fragment of its subtree changed, and only the damage test
   // decides.
   const pathBlock = dcull && onDamagePath(el);
+  // An outlined inline box's ring reaches past its piece, so a line the clip misses by less than
+  // that reach still paints ink the clip shows: each line's cull grows by how far the outlined
+  // boxes on it reach. Without it, culling a line before its boxes are gathered loses the ring.
+  const lineOutline: number[] = [];
+  if (cull) {
+    for (let i = 0; i < n; i++) {
+      const ln = el.fragLine[i];
+      if (ln < 0) continue;
+      while (lineOutline.length <= ln) lineOutline.push(0);
+      let e: Node | null = fragmentBox(el, i);
+      while (e !== null && e !== el && display(e) === P.D_INLINE) {
+        // A box whose outline a clip-path or a mask would cut draws none (see below).
+        if (hasOutline(e) && e.sv[P.P_VISIBILITY] === P.VIS_VISIBLE && !hasClipPath(e) && !hasMask(e)) {
+          const reach = outlineReach(e);
+          if (reach > lineOutline[ln]) lineOutline[ln] = reach;
+        }
+        e = e.parentElement;
+      }
+    }
+  }
+  // The outlined inline boxes' pieces, one per line each box shows on, painted once every line
+  // is down: an outline goes over the content it surrounds, the text of later lines included.
+  const outlined: Node[] = [];
+  const outlineBox: number[] = [];
+  const outlineOpacity: number[] = [];
   for (let line = 0; line < el.lineBaseline.length; line++) {
     let bandY = 0;
     let bandH = 0;
@@ -1463,7 +1756,9 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
       const top = lineTop[line];
       const bottom = lineBottom[line] + lhAll;
       const y0 = bsign > 0 ? y + top : y - bottom;
-      if (!inClip(x, y0, el.w, bottom - top)) {
+      // The rings of the line's outlined boxes go outside its band, on every side.
+      const reach = lineOutline[line] ?? 0;
+      if (!inClip(x - reach, y0 - reach, el.w + 2 * reach, bottom - top + 2 * reach)) {
         noteCulled(el);
         continue;
       }
@@ -1476,8 +1771,15 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
     const x0: number[] = [];
     const x1: number[] = [];
     const at: number[] = [];
+    // A line whose inline content the box clips ends in an ellipsis where it runs past the end
+    // edge: the text and atomic boxes the ellipsis replaces draw nothing.
+    const elided = elisions === null ? null : elisions[line] ?? null;
+    // Whether each box keeps a fragment the ellipsis doesn't replace: a box all of whose pieces on
+    // the line the ellipsis took paints no background or border there either.
+    const shown: boolean[] = [];
     for (let i = 0; i < n; i++) {
       if (el.fragLine[i] !== line) continue;
+      const kept = elided === null || !elided.hidden.has(i);
       let e: Node | null = fragmentBox(el, i);
       while (e !== null && e !== el && display(e) === P.D_INLINE) {
         let left = el.fragX[i];
@@ -1492,9 +1794,11 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
           x0.push(left);
           x1.push(right);
           at.push(i);
+          shown.push(kept);
         } else {
           x0[k] = Math.min(x0[k], left);
           x1[k] = Math.max(x1[k], right);
+          if (kept) shown[k] = true;
         }
         e = e.parentElement;
       }
@@ -1532,8 +1836,11 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
     let letterDone = false;
     let next = 0;
     const flush = (i: number): void => {
+      // The inline boxes a line's ellipsis replaces keep their backgrounds and borders too: a box
+      // whose every piece on the line is past the cut is not painted at all.
       while (next < order.length && at[order[next]] <= i) {
         const k = order[next++];
+        if (!shown[k]) continue;
         // A box shadow reaches past its background's rectangle; such a box is painted whole.
         if (dcull && !pathBlock && bandH > 0 && boxShadows(boxes[k]).length === 0 &&
           !damageTouches(x + x0[k] - openScrollX - 2, bandY - openScrollY - 2,
@@ -1547,9 +1854,26 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
         paintInlineBox(el, boxes[k], x0[k], x1[k], line, baseline, dy, x, y, inlineOpacity(el, boxes[k], opacity), extent, bsign);
       }
     };
+    // Each outlined box gets an outline around its piece on this line (CSS UI 4, outline
+    // properties: an inline box broken across lines is outlined fragment by fragment). Gathered
+    // before the damage test, since the outline reaches past the box's own rectangle.
+    for (let k = 0; k < boxes.length; k++) {
+      const e = boxes[k];
+      if (!hasOutline(e) || e.sv[P.P_VISIBILITY] !== P.VIS_VISIBLE) continue;
+      // A clip-path or a mask cuts what the box paints, outline included, and the line paints
+      // outside that clip: rather than an outline drawn past it, none.
+      if (hasClipPath(e) || hasMask(e)) continue;
+      const f = at[k];
+      const dy = el.fragStyle[f] === e ? el.fragTop[f] - (baseline - baselineOffset(e)) : 0;
+      const g = inlinePieceBox(el, e, x0[k], x1[k], line, baseline, dy, x, y, extent, bsign);
+      outlined.push(e);
+      outlineBox.push(g[0], g[1], g[2], g[3], g[4], g[5]);
+      outlineOpacity.push(inlineOpacity(el, e, opacity));
+    }
     for (let i = 0; i < n; i++) {
       if (el.fragLine[i] !== line) continue;
       flush(i);
+      if (elided !== null && elided.hidden.has(i)) continue;
       if (el.fragKind[i] !== FRAG_TEXT) continue;
       const s = el.fragStyle[i];
       if (s.sv[P.P_VISIBILITY] !== P.VIS_VISIBLE) continue;
@@ -1561,17 +1885,24 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
       const sop = inlineOpacity(el, s, opacity);
       const baseColor = firstLineStyle !== null ? firstLineStyle.sv[P.P_COLOR] : s.sv[P.P_COLOR];
       const color = withOpacity(baseColor, sop);
-      const tx = x + el.fragX[i];
       const text = el.fragText[i];
-      const part = el instanceof Element ? fragmentSelection(el, i) : null;
+      // The run the ellipsis ends keeps only the characters that stay before it, on the side of
+      // the run nearest the line's start, and draws them where they stood in the whole run.
+      const cutHere = elided !== null && i === elided.from;
+      const keepFrom = cutHere ? elided.start : 0;
+      const drawn = cutHere ? text.slice(elided.start, elided.end) : text;
+      const tx = x + (cutHere ? elided.drawX : el.fragX[i]);
+      const drawnW = cutHere ? textWidth(s, drawn) : el.fragW[i];
+      const wholePart = el instanceof Element ? fragmentSelection(el, i) : null;
+      const part = cutHere ? slicePart(wholePart, elided.start, elided.end) : wholePart;
       const colors = part === null ? NO_SELECTION_COLORS : selectionColors(s);
-      const start = el instanceof Element && highlightCovers.length > 0 ? fragmentStream(el, i)[0] : 0;
+      const start = el instanceof Element && highlightCovers.length > 0 ? fragmentStream(el, i)[0] + keepFrom : 0;
       // A run that opts out of justification takes none of a justified line's spare room.
       const ownsJustify = s.sv[P.P_TEXT_JUSTIFY] !== P.TJUST_NONE;
       const extraWord = ownsJustify ? el.lineExtraWord[line] ?? 0 : 0;
       const extraLetter = ownsJustify ? el.lineExtraLetter[line] ?? 0 : 0;
       // The separators that end the line hang, so they take none of that room.
-      const hang = i === lastRun && (extraWord !== 0 || extraLetter !== 0) ? trailingSeparators(text) : 0;
+      const hang = i === lastRun && (extraWord !== 0 || extraLetter !== 0) ? trailingSeparators(drawn) : 0;
       // The line box's top in the turned frame's coordinates, which the block axis may flip.
       const top = blockTop(el.fragTop[i], lh);
       // ::first-letter paints the very first glyph of the first line, and the rest of that run
@@ -1581,25 +1912,57 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
       let letter: Element | null = null;
       if (firstLetterStyle !== null && !letterDone && text.trim() !== "") {
         letterDone = true;
-        letter = firstLetterStyle;
+        // The letter is the run's first: a cut that kept only the run's end has hidden it.
+        if (keepFrom === 0 && drawn.trim() !== "") letter = firstLetterStyle;
       }
       // A damaged frame skips a run the damage doesn't reach; its pixels are already on screen.
       // A text shadow reaches past the run's own rectangle; a run that has one is painted whole.
       // The run is drawn in the scroll container's page coordinates and the damage is the
       // viewport's: the scroll the container carries comes off before the test.
       if (dcull && !pathBlock && textShadows(s).length === 0 &&
-        !damageTouches(tx - openScrollX - 2, top - openScrollY - 2, el.fragW[i] + 4, lh + 4)) continue;
-      paintTextShadows(s, text, tx, top, lh, color, sop, extraWord, extraLetter);
-      paintHighlightBackgrounds(s, s, text, tx, top, lh, start);
+        !damageTouches(x + el.fragX[i] - openScrollX - 2, top - openScrollY - 2, el.fragW[i] + 4, lh + 4)) continue;
+      paintTextShadows(s, drawn, tx, top, lh, color, sop, extraWord, extraLetter);
+      paintHighlightBackgrounds(s, s, drawn, tx, top, lh, start);
       if (part !== null) {
-        paintSelectionPart(s, text, tx, top, lh, part, colors[0] >= 0 ? colors[0] : systemSelectionColor(s));
+        paintSelectionPart(s, drawn, tx, top, lh, part, colors[0] >= 0 ? colors[0] : systemSelectionColor(s));
       }
-      paintLineText(s, text, tx, top, lh, color, sop, letter, part,
+      paintLineText(s, drawn, tx, top, lh, color, sop, letter, part,
         colors[1] >= 0 ? colors[1] : systemSelectionTextColor(s), start, extraWord, extraLetter, hang);
-      decorate(s, tx, blockBase(el.lineBaseline[el.fragLine[i]]), el.fragW[i], sop);
+      decorate(s, tx, blockBase(el.lineBaseline[el.fragLine[i]]), drawnW, sop);
     }
     flush(n);
+    // The ellipsis that ends the elided line sits where the content it replaced began, on the
+    // block's own baseline. It is the block's, so a run the ellipsis cuts that is itself hidden,
+    // or draws no glyph, doesn't take the block's ellipsis with it (CSS Overflow 3, 5.1).
+    if (elided !== null) ellipsisAt(line, elided.at);
   }
+  for (let k = 0; k < outlined.length; k++) {
+    const e = outlined[k];
+    const b = k * 6;
+    const w = outlineBox[b + 2];
+    const h = outlineBox[b + 3];
+    const r = borderRadii(e, w, h, outlineBox[b + 4] === 1, outlineBox[b + 5] === 1);
+    paintOutlineBox(e, outlineBox[b], outlineBox[b + 1], w, h, r, outlineOpacity[k]);
+  }
+}
+
+/**
+ * The border box of one inline box's piece on one line, across the [left, right] span its
+ * fragments take up there: [x, y, w, h, first, last], `first` and `last` 1 when the piece is the
+ * box's first or last (the ones that keep its start and end sides).
+ */
+function inlinePieceBox(el: Node, e: Node, left: number, right: number, line: number, baseline: number,
+  dy: number, x: number, y: number, extent: Map<Node, number[]>, bsign: number): number[] {
+  const m = fontMetrics(e);
+  const top = baseline - m[0] - e.sv[P.P_PADDING_TOP] - e.sv[P.P_BORDER_TOP_WIDTH] + dy;
+  const h = m[0] + m[1] + e.sv[P.P_PADDING_TOP] + e.sv[P.P_PADDING_BOTTOM] +
+    e.sv[P.P_BORDER_TOP_WIDTH] + e.sv[P.P_BORDER_BOTTOM_WIDTH];
+  // A turned frame's block axis may run towards the page's right, which the turn already mirrors.
+  const by = bsign > 0 ? y + top : y - top - h;
+  const ext = extent.get(e);
+  const first = ext === undefined || line === ext[0];
+  const last = ext === undefined || line === ext[1];
+  return [x + left, by, right - left, h, first ? 1 : 0, last ? 1 : 0];
 }
 
 /**
@@ -1614,16 +1977,10 @@ function paintInlineBox(el: Node, e: Node, left: number, right: number, line: nu
   const b = uniformBorder(e);
   const shadowed = boxShadows(e).length > 0;
   if (alpha(bg) === 0 && b === 0 && !hasBackgroundImage(e) && !shadowed) return;
-  const m = fontMetrics(e);
-  const top = baseline - m[0] - e.sv[P.P_PADDING_TOP] - e.sv[P.P_BORDER_TOP_WIDTH] + dy;
-  const h = m[0] + m[1] + e.sv[P.P_PADDING_TOP] + e.sv[P.P_PADDING_BOTTOM] +
-    e.sv[P.P_BORDER_TOP_WIDTH] + e.sv[P.P_BORDER_BOTTOM_WIDTH];
-  const w = right - left;
-  // A turned frame's block axis may run towards the page's right, which the turn already mirrors.
-  const bx = x + left, by = bsign > 0 ? y + top : y - top - h;
-  const ext = extent.get(e);
-  const first = ext === undefined || line === ext[0];
-  const last = ext === undefined || line === ext[1];
+  const piece = inlinePieceBox(el, e, left, right, line, baseline, dy, x, y, extent, bsign);
+  const bx = piece[0], by = piece[1], w = piece[2], h = piece[3];
+  const first = piece[4] === 1;
+  const last = piece[5] === 1;
   // A piece of a sliced box is drawn as a box of its own: only the first piece has a left edge
   // and only the last a right one, so the corners on the missing side stay square.
   const r = borderRadii(e, w, h, first, last);
@@ -2641,6 +2998,8 @@ function paintInlineContent(el: Node, x: number, y: number, opacity: number, scr
   // A zero font size draws no glyph; see the fragment loop above for why.
   if (ownTextShown && el.lines.length > 0 && el.sv[P.P_FONT_SIZE] > 0) {
     const lh = lineHeightPx(el);
+    // The inline end edge beyond which the box elides its own text with an ellipsis.
+    const elides = elidesText(el);
     // The box's own text scrolls with its content, like its fragments and children do. In a
     // vertical box the text's own space is the content box's, with the inline axis down the page.
     const left = vturn ? 0 : x - scrollX + el.contentX;
@@ -2717,6 +3076,31 @@ function paintInlineContent(el: Node, x: number, y: number, opacity: number, scr
       const styledLine = first && firstLine !== null && el.firstLineStyle !== null;
       const lineLH = styledLine ? lineHeightPx(firstLine) : lh;
       const linePaint = styledLine ? firstLine : el;
+      // A line that runs past the end edge the box clips at ends in an ellipsis, styled by the
+      // block itself: the characters it replaces are not drawn, and the edge moves with the box's
+      // own scroll, so a scrolled line still elides where it leaves the scrollport (CSS Overflow 3,
+      // 5.1; CSS Overflow 4, 5.2.1).
+      // The end edge is the right one, or the left one in a right-to-left box, whose line runs
+      // past its left edge and is trimmed from there (CSS Writing Modes 4, 6.2).
+      const scrolled = vturn ? el.scrollY : el.scrollX;
+      let drawn = el.lines[i];
+      let drawnX = tx;
+      let keepFrom = 0;
+      let ellAt = NaN;
+      const ellW = elides ? textWidth(el, ELLIPSIS) : 0;
+      const over = !elides ? 0 : rtl ? left + scrolled - tx : tx + lineW - (base + availW + scrolled);
+      if (over > 0.5) {
+        const room = lineW - over - ellW + 0.5;
+        const [ks, ke, kw] = keptPart(linePaint, drawn, room, logicalFirst(drawn, !rtl));
+        // The line's first character is clipped rather than ellipsed: with no room for the
+        // ellipsis after it, the line is drawn as it is and the box's clip cuts it.
+        if (ke > ks) {
+          keepFrom = ks;
+          drawn = drawn.slice(ks, ke);
+          drawnX = rtl ? tx + lineW - kw : tx;
+          ellAt = rtl ? drawnX - ellW : tx + kw;
+        }
+      }
       // ::first-line's background goes under the highlight, which the selection paints over it.
       if (first && firstLine !== null) {
         const bg = firstLine.sv[P.P_BACKGROUND_COLOR];
@@ -2727,12 +3111,13 @@ function paintInlineContent(el: Node, x: number, y: number, opacity: number, scr
       // element's text; the lines map into that text one character further in.
       const letterShift = lineEl !== null && lineEl.firstLetterFloat !== null ? 1 : 0;
       const before = lineEl !== null ? textStart[i] + letterShift : 0;
-      const part = lineEl !== null ? lineSelection(lineEl, el.lines[i], before) : null;
+      const wholePart = lineEl !== null ? lineSelection(lineEl, el.lines[i], before) : null;
+      const part = ellAt === ellAt ? slicePart(wholePart, keepFrom, keepFrom + drawn.length) : wholePart;
       const colors = part === null ? NO_SELECTION_COLORS : selectionColors(el);
-      const start = lineEl !== null && highlightCovers.length > 0 ? lineStream(lineEl, el.lines[i], before)[0] : 0;
-      paintHighlightBackgrounds(el, linePaint, el.lines[i], tx, ty, lineLH, start);
+      const start = lineEl !== null && highlightCovers.length > 0 ? lineStream(lineEl, el.lines[i], before)[0] + keepFrom : 0;
+      paintHighlightBackgrounds(el, linePaint, drawn, drawnX, ty, lineLH, start);
       if (part !== null) {
-        paintSelectionPart(linePaint, el.lines[i], tx, ty, lineLH, part, colors[0] >= 0 ? colors[0] : systemSelectionColor(el));
+        paintSelectionPart(linePaint, drawn, drawnX, ty, lineLH, part, colors[0] >= 0 ? colors[0] : systemSelectionColor(el));
       }
       let fieldCaret = NaN;
       if (editing !== null) {
@@ -2743,11 +3128,13 @@ function paintInlineContent(el: Node, x: number, y: number, opacity: number, scr
       const extraWord = el.lineExtraWord[i] ?? 0;
       const extraLetter = el.lineExtraLetter[i] ?? 0;
       // A justified line's hanging separators take none of its extra spacing.
-      const hang = extraWord !== 0 || extraLetter !== 0 ? trailingSeparators(el.lines[i]) : 0;
-      paintTextShadows(linePaint, el.lines[i], tx, ty, lineLH, lineColor, opacity, extraWord, extraLetter);
-      paintLineText(linePaint, el.lines[i], tx, ty, lineLH, lineColor, opacity,
-        first ? firstLetter : null, part, colors[1], start, extraWord, extraLetter, hang);
-      decorate(el, tx, ty + baselineOffset(el), el.lineWidths[i], opacity);
+      const hang = extraWord !== 0 || extraLetter !== 0 ? trailingSeparators(drawn) : 0;
+      paintTextShadows(linePaint, drawn, drawnX, ty, lineLH, lineColor, opacity, extraWord, extraLetter);
+      // A cut that kept only the line's end has hidden its first letter.
+      paintLineText(linePaint, drawn, drawnX, ty, lineLH, lineColor, opacity,
+        first && keepFrom === 0 ? firstLetter : null, part, colors[1], start, extraWord, extraLetter, hang);
+      decorate(el, drawnX, ty + baselineOffset(el), ellAt === ellAt ? textWidth(linePaint, drawn) : el.lineWidths[i], opacity);
+      if (ellAt === ellAt) paintEllipsis(el, ellAt, ty, lineLH, lineColor);
       // The marked text an input method is composing is underlined where it sits on the line.
       if (editing !== null && editing.composeStart >= 0 && editing.composeEnd > editing.composeStart) {
         const lineStart = lineStarts[i];
@@ -3336,7 +3723,10 @@ function paintBoxBody(el: Node, x: number, y: number, parentOpacity: number, ski
   if (scrollsHere) {
     noteSpecial();
     const transform = hostTransformPushIndexed(el.serial, P.PK_SCROLL, 1, 0, 0, 1, -scrollX, -scrollY);
-    if (own) noteScroll(el, transform, !paintState.partial);
+    // A box that elides its inline content draws differently at another offset — its ellipsis
+    // stays at the edge the line runs past — so what it painted can't be the raster a scroll step
+    // moves: its scrollport is painted instead (CSS Overflow 4, 5.2.1).
+    if (own) noteScroll(el, transform, !paintState.partial && !elidesText(el));
     else noteScrollFloat(el, transform);
     scrolledContent.push(el);
     openScrollX += scrollX;
@@ -3364,9 +3754,13 @@ function paintBoxBody(el: Node, x: number, y: number, parentOpacity: number, ski
   const py = y;
   // A box whose content is skipped paints nothing of its subtree (see layout/box.ts).
   const kids = el.sv[P.P_CONTENT_VISIBILITY] === P.CV_HIDDEN ? [] : childOrder(el);
+  // Inline-level boxes the lines' ellipsis replaces: `text-overflow: ellipsis` hides atomic
+  // inline-level boxes at the end edge as necessary to fit the ellipsis (CSS Overflow 3, 5.1).
+  const elidedKids = own && kids.length > 0 ? elidedBoxes(el) : null;
   if (own) {
     for (const c of kids) {
       if (paintedByContext(c) || isFloat(c)) continue;
+      if (elidedKids !== null && elidedKids.has(c)) continue;
       const cy = py + c.y;
       if (holdDepth > 0 && isInlineLevelBox(c)) holdBox(c, px + c.x, cy, opacity);
       // An inline-level box is inline content too: it keeps its place among the held-back text,
@@ -3513,7 +3907,7 @@ function paintsInsideBox(el: Node): boolean {
   if (boxShadows(el).length > 0) return false;
   // A text shadow is painted beyond the glyphs, outside the box as easily as inside it.
   if (textShadows(el).length > 0) return false;
-  if (el.sv[P.P_OUTLINE_STYLE] !== 0 && el.sv[P.P_OUTLINE_WIDTH] > 0) return false;
+  if (hasOutline(el)) return false;
   // A replaced box or a control draws what its own object says, not only its box's decoration.
   const name = el.localName;
   if (name === "img" || name === "canvas" || name === "video" || name === "svg" ||
@@ -3553,7 +3947,7 @@ function computeFits(el: Node): boolean {
   if (hasTransform(el) || effectKind(el) !== 0) return false;
   if (hasClipPath(el) || hasMask(el) || willChangeBits(el) !== 0) return false;
   if (boxShadows(el).length > 0 || textShadows(el).length > 0) return false;
-  if (el.sv[P.P_OUTLINE_STYLE] !== 0 && el.sv[P.P_OUTLINE_WIDTH] > 0) return false;
+  if (hasOutline(el)) return false;
   const name = el.localName;
   if (name === "img" || name === "canvas" || name === "video" || name === "svg" ||
       name === "input" || name === "select" || name === "textarea") return false;
@@ -3687,6 +4081,9 @@ function positionedClipOpen(x: number, y: number, w: number, h: number, serial: 
 /** Paints one positioned box and, when it is a stacking context, its own positioned layer. */
 function paintPositioned(el: Node, parentOpacity: number): void {
   if (el.sv[P.P_DISPLAY] === P.D_NONE) return;
+  // A box the ellipsis of an ancestor's line replaces draws nothing: that box's own walk leaves it
+  // to this layer, so the layer has to hide it too.
+  if (elidedByAncestor(el)) return;
   const p = absolutePosition(el);
   // A positioned box painted outside a scroll container it will move with carries a transform the
   // scroll edits, so where it stands now is not where a later scroll shows it: it paints whole.
@@ -3783,32 +4180,88 @@ function paintContextBody(el: Node, x: number, y: number, parentOpacity: number,
   }
 }
 
+/** Whether a box draws an outline: any style but `none`, at a width above zero unless `auto`. */
+function hasOutline(el: Node): boolean {
+  const style = el.sv[P.P_OUTLINE_STYLE];
+  return style !== P.OLS_NONE && (style === P.OLS_AUTO || el.sv[P.P_OUTLINE_WIDTH] > 0);
+}
+
 /**
- * Paints an outline: a ring of `outline-width` around the border box, moved out by
- * `outline-offset`. It takes no room in layout, so it can overlap whatever is beside the box.
- * The four sides are drawn in the outline's style, as border sides are, and `auto` paints solid.
+ * The corner radii of an outline whose outer edge is `g` past the border edge (CSS UI 4, the
+ * outline-offset property: the outline follows the border-radius curve, as a box-shadow's spread
+ * does). A rounded corner grows by `g`, or shrinks for a negative one, down to square; a square
+ * corner stays square. The radii are scaled to fit the outline's box as border radii are.
  */
+function outlineRadii(r: Radii, g: number, w: number, h: number): Radii {
+  const out: Radii = [0, 0, 0, 0, 0, 0, 0, 0];
+  for (let i = 0; i < 8; i += 2) {
+    if (!(r[i] > 0) || !(r[i + 1] > 0)) continue;
+    const rx = r[i] + g;
+    const ry = r[i + 1] + g;
+    if (rx > 0 && ry > 0) {
+      out[i] = rx;
+      out[i + 1] = ry;
+    }
+  }
+  const fit = (sum: number, size: number) => (sum > 0 ? Math.max(0, size) / sum : 1);
+  const f = Math.min(1, fit(out[0] + out[2], w), fit(out[6] + out[4], w), fit(out[1] + out[7], h), fit(out[3] + out[5], h));
+  if (f < 1) for (let i = 0; i < 8; i++) out[i] *= f;
+  return out;
+}
+
+/** Paints a block box's outline around its border box. */
 function paintOutline(el: Node, x: number, y: number, opacity: number): void {
+  if (!hasOutline(el)) return;
+  paintOutlineBox(el, x, y, el.w, el.h, borderRadii(el, el.w, el.h), opacity);
+}
+
+/**
+ * Paints an outline around one border box (a block's, or one fragment of an inline box's): a ring
+ * of `outline-width` outside it, moved out by `outline-offset`. It takes no room in layout, so it
+ * can overlap whatever is beside the box. The four sides are drawn in the outline's style, as
+ * border sides are, and the ring follows the box's rounded corners.
+ *
+ * A negative offset moves the outline into the box, but never so far that the outline's outer
+ * edge is less than twice `outline-width` across, in each dimension on its own (CSS UI 4,
+ * outline-offset): a large negative offset leaves a box filled with outline, centred on the box.
+ */
+function paintOutlineBox(el: Node, bx: number, by: number, bw: number, bh: number, r: Radii, opacity: number): void {
   const style = el.sv[P.P_OUTLINE_STYLE];
   if (style === P.OLS_NONE) return;
-  const t = el.sv[P.P_OUTLINE_WIDTH];
+  const auto = style === P.OLS_AUTO;
+  // `auto` draws the platform's ring at its own width, whatever `outline-width` says.
+  const t = auto ? AUTO_OUTLINE_WIDTH : el.sv[P.P_OUTLINE_WIDTH];
   if (!(t > 0)) return;
   const o = el.sv[P.P_OUTLINE_OFFSET];
-  const X = x - o - t;
-  const Y = y - o - t;
-  const W = el.w + 2 * (o + t);
-  const H = el.h + 2 * (o + t);
-  if (W <= 0 || H <= 0) return;
+  const g = o + t;
+  let X = bx - g;
+  let Y = by - g;
+  let W = bw + 2 * g;
+  let H = bh + 2 * g;
+  if (W < 2 * t) {
+    W = 2 * t;
+    X = bx + bw / 2 - t;
+  }
+  if (H < 2 * t) {
+    H = 2 * t;
+    Y = by + bh / 2 - t;
+  }
+  const rr = outlineRadii(r, g, W, H);
   const c = el.sv[P.P_OUTLINE_COLOR];
-  const color = withOpacity(c < 0 ? el.sv[P.P_COLOR] : c, opacity);
-  if (style === P.OLS_AUTO) {
+  if (auto) {
     // `outline-style: auto` takes the platform's wider halo shape, but its colour is the author's
     // `outline-color` when the page gives one; the focus ring's own colour is only the default.
-    const ring = c < 0 ? systemFocusRingColor() : c;
-    hostFillRing(X - 1, Y - 1, W + 2, H + 2, 6, t + 2, withOpacity(ring, opacity));
+    const ring = withOpacity(c < 0 ? systemFocusRingColor() : c, opacity);
+    if (rounded(rr)) fillRoundRing(X - 1, Y - 1, W + 2, H + 2, outlineRadii(rr, 1, W + 2, H + 2), t + 2, ring);
+    else hostFillRing(X - 1, Y - 1, W + 2, H + 2, 6, t + 2, ring);
     return;
   }
+  const color = withOpacity(c < 0 ? el.sv[P.P_COLOR] : c, opacity);
   const drawn = style + 1;
+  if (rounded(rr)) {
+    if (alpha(color) > 0) paintRoundedBorder(el.serial, drawn, color, X, Y, W, H, rr, t);
+    return;
+  }
   const sideH = Math.max(0, H - 2 * t);
   paintBorderSide(drawn, color, X, Y, W, t, false, true);
   paintBorderSide(drawn, color, X, Y + H - t, W, t, false, false);

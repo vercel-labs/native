@@ -230,7 +230,8 @@ check("U: an out-of-flow descendant resolves its percentages against the grid ar
   colorAt(220, U + 20) === "0,176,240" && colorAt(250, U + 20) === "255,255,255" &&
   colorAt(220, U + 45) === "255,255,255" && colorAt(205, U + 20) === "255,255,255",
   `got ${colorAt(220, U + 20)} / ${colorAt(250, U + 20)} / ${colorAt(220, U + 45)} / ${colorAt(205, U + 20)}`);
-check("the track list reads back as CSS text", out.includes("tracks=100px 1fr 2fr"), out.trim());
+check("the track list reads back as the tracks the layout used",
+  out.includes("tracks=100px 60px 120px"), out.trim());
 check("the alignment keywords read back with their overflow position", out.includes("align=right|safe center"), out.trim());
 
 // A subgrid's own line names: each bracket group names the next line, so `subgrid [a] [b]` makes

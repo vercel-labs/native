@@ -45,6 +45,14 @@ export const REF_VIEW_BOX = 4;
 export const REF_FILL_BOX = 5;
 export const REF_STROKE_BOX = 6;
 
+/**
+ * An inset row's third slot when the value was a geometry box alone (`clip-path: border-box`):
+ * CSS Shapes 1 (the <shape-box> value) rounds that box with the element's border-radius, adjusted
+ * to the box the way the padding and content edges' curves are. Distinct from the fill rules,
+ * which only polygons and paths use.
+ */
+export const INSET_BARE_BOX = 2;
+
 function boxKind(text: string, allowMargin: boolean, svgBoxes: boolean): number {
   switch (text) {
     case "border-box": return REF_BORDER_BOX;
@@ -263,10 +271,12 @@ export function clipPath(prop: string, value: string, out: Decl[], fonts?: FontC
   }
   let row: number[] | string;
   if (shape === null) {
-    // A bare geometry box clips to that box: inset(0) leaves the box itself.
+    // A bare geometry box clips to that box: inset(0) leaves the box itself. It is marked
+    // (INSET_BARE_BOX in the slot a polygon keeps its fill rule in) because its corners follow
+    // the element's border-radius, which only the runtime knows.
     const sides: Len[] = [0, 0, 0, 0].map(() => ({ v: 0, u: P.U_PX }));
     const flat: Len[] = [0, 0, 0, 0, 0, 0, 0, 0].map(() => ({ v: 0, u: P.U_PX }));
-    row = [SH_INSET, box, 0];
+    row = [SH_INSET, box, INSET_BARE_BOX];
     for (const l of sides) row.push(l.v, l.u);
     for (const l of flat) row.push(l.v, l.u);
   } else {

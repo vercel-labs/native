@@ -28,6 +28,24 @@ import { ownDetach } from "./own-detach.ts";
 /** Room around a box for antialiased edges and small overhangs; shadows and outlines add more. */
 const SLACK = 24;
 
+/**
+ * The width `outline-style: auto` draws at: the focus ring's own, the 1px the UA style sheet gives
+ * `:focus-visible`. CSS UI 4 (the outline-style property) lets the UA ignore `outline-width` for
+ * `auto`, so a page's width neither thickens the ring nor, at zero, removes it.
+ */
+export const AUTO_OUTLINE_WIDTH = 1;
+
+/**
+ * How far past its border box a box's outline can paint: its width and offset, or for `auto` the
+ * ring's own width plus the halo the painter draws a pixel each side of it. A negative offset can
+ * still leave the outline outside a box smaller than twice its width (CSS UI 4, outline-offset),
+ * which the offset's magnitude covers.
+ */
+export function outlineReach(el: Node): number {
+  const t = el.sv[P.P_OUTLINE_STYLE] === P.OLS_AUTO ? AUTO_OUTLINE_WIDTH + 2 : el.sv[P.P_OUTLINE_WIDTH];
+  return t + Math.abs(el.sv[P.P_OUTLINE_OFFSET]);
+}
+
 /** The margins a box's flow depends on: a change to one can move the boxes after it. */
 const MARGIN_PROPS = [
   P.P_MARGIN_TOP, P.P_MARGIN_RIGHT, P.P_MARGIN_BOTTOM, P.P_MARGIN_LEFT,
@@ -161,8 +179,12 @@ let primed = false;
 export function paintBoundsOf(node: Node): number[] | null {
   let el: Node | null = node;
   if (el !== null && el.nodeType === 3) el = el.parentElement;
-  // An inline box has no box of its own: the block it sits in paints its lines.
+  // An inline box has no box of its own: the block it sits in paints its lines. Its outline is
+  // painted per fragment around its piece, and a piece that meets the block's edge leaves its ring
+  // outside the block's box, so the walk keeps how far those rings reach.
+  let inlineOutline = 0;
   while (el instanceof Element && display(el) === P.D_INLINE && !isReplaced(el) && el.parentElement !== null) {
+    if (el.sv[P.P_OUTLINE_STYLE] !== 0) inlineOutline = Math.max(inlineOutline, outlineReach(el));
     el = el.parentElement;
   }
   if (el === null || !(el instanceof Element)) return null;
@@ -189,9 +211,8 @@ export function paintBoundsOf(node: Node): number[] | null {
   let grow = SLACK;
   for (const s of boxShadows(el)) grow = Math.max(grow, s.blur * 2 + Math.abs(s.dx) + Math.abs(s.dy) + s.spread + SLACK);
   for (const s of textShadows(el)) grow = Math.max(grow, s.blur * 2 + Math.abs(s.dx) + Math.abs(s.dy) + SLACK);
-  if (el.sv[P.P_OUTLINE_STYLE] !== 0) {
-    grow = Math.max(grow, el.sv[P.P_OUTLINE_WIDTH] + Math.abs(el.sv[P.P_OUTLINE_OFFSET]) + SLACK);
-  }
+  if (el.sv[P.P_OUTLINE_STYLE] !== 0) grow = Math.max(grow, outlineReach(el) + SLACK);
+  if (inlineOutline !== 0) grow = Math.max(grow, inlineOutline + SLACK);
   if (elementFilter(el).length > 0 || elementBackdropFilter(el).length > 0) {
     const [ex, ey] = filterReach(el, w, h);
     x -= ex; y -= ey; w += 2 * ex; h += 2 * ey;
@@ -570,9 +591,7 @@ function ownInk(el: Node, x: number, y: number, w: number, h: number): number[] 
   let grow = 1;
   for (const s of boxShadows(el)) grow = Math.max(grow, s.blur * 2 + Math.abs(s.dx) + Math.abs(s.dy) + s.spread + 1);
   for (const s of textShadows(el)) grow = Math.max(grow, s.blur * 2 + Math.abs(s.dx) + Math.abs(s.dy) + 1);
-  if (el.sv[P.P_OUTLINE_STYLE] !== 0) {
-    grow = Math.max(grow, el.sv[P.P_OUTLINE_WIDTH] + Math.abs(el.sv[P.P_OUTLINE_OFFSET]) + 1);
-  }
+  if (el.sv[P.P_OUTLINE_STYLE] !== 0) grow = Math.max(grow, outlineReach(el) + 1);
   if (elementFilter(el).length > 0 || elementBackdropFilter(el).length > 0) {
     const [ex, ey] = filterReach(el, w, h);
     x -= ex; y -= ey; w += 2 * ex; h += 2 * ey;
