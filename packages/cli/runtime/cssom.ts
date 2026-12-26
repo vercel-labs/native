@@ -1456,6 +1456,15 @@ export class StyleDeclaration {
     return this.longhand(p);
   }
 
+  /**
+   * The one inline declaration a custom property's value, priority and text come from: the block
+   * holds a single declaration per property, as CSSOM §6.6.1 requires a set to leave it.
+   */
+  private customDecl(prop: string): Decl | null {
+    for (const d of this.decls) if (d.prop === prop) return d;
+    return null;
+  }
+
   /** A custom property's value: computed, or as set inline. */
   private customValue(prop: string): string {
     // An existing empty custom property serializes as one space, so a script can tell it from a
@@ -1467,13 +1476,9 @@ export class StyleDeclaration {
       if (v === undefined) return "";
       return v === "" ? " " : v;
     }
-    for (let i = this.decls.length - 1; i >= 0; i--) {
-      const d = this.decls[i];
-      if (d.prop !== prop) continue;
-      if (d.value === undefined || d.value === "") return " ";
-      return d.value;
-    }
-    return "";
+    const d = this.customDecl(prop);
+    if (d === null) return "";
+    return d.value === undefined || d.value === "" ? " " : d.value;
   }
 
   // The parameters are DOMString in the CSSOM, so a script may pass anything and it is converted
@@ -1482,11 +1487,16 @@ export class StyleDeclaration {
   // ignores. The WPT interpolation harness calls setProperty(property, undefined) that way.
   setProperty(name: any, value: any, priority?: any): void {
     if (this.computed) return;
-    const written = String(name).trim();
-    if (written === "") return;
+    // A custom property name is taken as written: room around it, or a space inside it, leaves no
+    // property name to set, and the call does nothing (CSSOM §6.7.2 uses the property argument as
+    // it stands, so WPT's variable-definition sets "--varUnique2 " and expects no property).
+    const written = String(name);
+    if (written.trim() === "") return;
     // A custom property name is case-sensitive and may be written with escapes; every other
     // property name isn't.
-    let prop = written.startsWith("--") ? customPropertyName(written) ?? "" : written.toLowerCase();
+    let prop = written.startsWith("--") ? customPropertyName(written) ?? "" : written.trim().toLowerCase();
+    // Room before a name doesn't name a custom property, which starts with its two dashes.
+    if (prop.startsWith("--") && !written.startsWith("--")) prop = "";
     if (P.WEBKIT_ALIASES.has(prop)) prop = prop.slice("-webkit-".length);
     if (prop === "") return;
     const raw = value === null ? "" : String(value);
@@ -1573,17 +1583,26 @@ export class StyleDeclaration {
   private setDeclaration(prop: string, value: string, important: boolean): void {
     // Writing the value a declaration already holds, at the same priority, changes nothing: a
     // virtual list re-applies the same height to every mounted row each frame.
-    if (!this.computed && this.present && this.getPropertyValue(prop) === value) {
-      const id = prop.startsWith("--") ? -1 : P.propertyId(prop);
-      let prior = "";
-      for (let i = this.decls.length - 1; i >= 0; i--) {
-        const d = this.decls[i];
-        if (d.prop === prop || (id >= 0 && d.prop === undefined && d.p === id)) {
-          if (d.important) prior = "important";
-          break;
+    if (!this.computed && this.present) {
+      if (prop.startsWith("--")) {
+        // A custom property that isn't there reads back as the empty string, where an empty value
+        // reads back as one space, so the value is compared with the declaration the block holds:
+        // writing the empty value into a style that already has a declaration adds it, as it does
+        // in a browser, instead of matching the empty string an absent property reports.
+        const d = this.customDecl(prop);
+        if (d !== null && (d.value === undefined ? "" : d.value) === value && (d.important === true) === important) return;
+      } else if (this.getPropertyValue(prop) === value) {
+        const id = P.propertyId(prop);
+        let prior = "";
+        for (let i = this.decls.length - 1; i >= 0; i--) {
+          const d = this.decls[i];
+          if (d.prop === prop || (id >= 0 && d.prop === undefined && d.p === id)) {
+            if (d.important) prior = "important";
+            break;
+          }
         }
+        if (prior === (important ? "important" : "")) return;
       }
-      if (prior === (important ? "important" : "")) return;
     }
     // A system colour's value depends on the element's color-scheme, so a value that names one is
     // held as text too, with the keyword spelled the way CSS serializes it — the computed value
@@ -1738,8 +1757,9 @@ export class StyleDeclaration {
   }
 
   /**
-   * Sets a declaration kept as text. It replaces a numeric declaration of the same property, and
-   * a shorthand replaces every longhand it covers, as a shorthand declaration does.
+   * Sets a declaration kept as text. It replaces the declaration the block holds for the same
+   * property, keeping an important one a normal declaration can't override, and a shorthand
+   * replaces every longhand it covers, as a shorthand declaration does.
    */
   private putText(prop: string, value: string, important: boolean, parsed: boolean = false): void {
     this.present = true;
@@ -1749,14 +1769,28 @@ export class StyleDeclaration {
       if (d.prop !== undefined) {
         // A text declaration for the same name is replaced; one for a shorthand that covers a
         // longhand of this declaration is left where it is, so the later one still wins.
-        if (d.prop === prop) this.decls.splice(i, 1);
+        if (d.prop !== prop) continue;
+        // A parsed block holds one declaration per property (CSSOM §6.6.1). An important
+        // declaration wins over a normal one whatever order they are written in, so it stays in
+        // the position it was written and the normal one is dropped: "--x: a !important; --x: b"
+        // is one declaration that reads back a.
+        if (parsed && d.important === true && !important) return;
+        this.decls.splice(i, 1);
         continue;
       }
       // A parsed block keeps an !important longhand that a later shorthand covers, and the
       // cascade decides: "margin-top: 10px !important; margin: var(--m)" keeps 10px. A scripted
       // write of the shorthand replaces the longhands it covers, priority included, as Chrome
       // does: setting "margin" over an important "margin-top" leaves one normal shorthand.
-      if (ids !== null && ids.indexOf(d.p) >= 0 && !(parsed && d.important)) this.decls.splice(i, 1);
+      if (ids === null || ids.indexOf(d.p) < 0) continue;
+      // The same property written again is one declaration too, whichever form its value takes:
+      // "margin-top: 10px !important; margin-top: var(--m)" keeps the important 10px.
+      if (prop === P.PROPERTY_NAMES[d.p]) {
+        if (parsed && d.important === true && !important) return;
+        this.decls.splice(i, 1);
+        continue;
+      }
+      if (!(parsed && d.important)) this.decls.splice(i, 1);
     }
     this.decls.push({ p: -1, v: 0, u: 0, important, prop, value });
   }
