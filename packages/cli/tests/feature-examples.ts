@@ -86,6 +86,9 @@ const FILE_INPUT_ON = new Set([
   "three-game", "three-hero", "orbit",
   "chat", "checkout", "data-table", "gallery", "halyard", "kanban", "notes", "player",
   "pulse", "quarry", "strike", "tessel", "tonal", "ui-dashboard", "ui-settings",
+  // Verso renders the UI SDK's tree, toolbar and toggle components, whose reached sources carry
+  // the file-input and drop paths the scan reads.
+  "verso",
 ]);
 
 /** The examples that keep the drop-files feature: only a live HTML write from a run-time value.
@@ -94,6 +97,7 @@ const DROP_FILES_ON = new Set([
   "editor",
   "chat", "checkout", "data-table", "gallery", "halyard", "kanban", "notes", "player",
   "pulse", "quarry", "strike", "tessel", "tonal", "ui-dashboard", "ui-settings",
+  "verso",
 ]);
 
 let plain = 0;

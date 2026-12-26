@@ -29,6 +29,7 @@
     "dialogs": "Dialogs, menus and popovers",
     "links": "Links and navigation",
     "scroll-linked": "Page scroll driving scene or layout state",
+    "variable-fonts": "Variable font axes, and several faces and weights of one family",
     "realtime": "A live feed that updates the DOM and several canvases every frame"
   },
   "examples": {
@@ -247,6 +248,16 @@
       "text",
       "components",
       "framework"
+    ],
+    "verso": [
+      "variable-fonts",
+      "layout",
+      "text",
+      "animation",
+      "components",
+      "framework",
+      "svg",
+      "events"
     ]
   },
   "smoke": [
