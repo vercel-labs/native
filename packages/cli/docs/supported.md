@@ -1246,7 +1246,12 @@ before `connectedCallback`. Elements inserted later become instances of their cl
 inserted, and `connectedCallback`/`disconnectedCallback` run as the element enters and leaves the
 document. A class's `observedAttributes` can't be read through its class value yet (scriptc issue
 #20), so `attributeChangedCallback` is called for every attribute change instead of only the listed
-ones, and a change made through `el.style` isn't reported;
+ones, and a change made through `el.style` isn't reported. A class's `static formAssociated` can't be
+read through its class value for the same reason, and a page script can't declare one at all (a
+static initializer doesn't compile in that position), so a form-associated custom element sets the
+flag with the `formAssociated` option of `customElements.define()`: `customElements.define("x-field",
+Field, { formAssociated: true })`, which is what makes the element listed and labelable and puts it
+in its form;
 an upgrade replaces the element with a new one of its class,
 so a reference a script kept to the element before the upgrade is stale,
 and `upgrade()` leaves a detached root itself to be upgraded when it is inserted while upgrading its
