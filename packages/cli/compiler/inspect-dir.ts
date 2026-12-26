@@ -23,10 +23,10 @@
 // name, 0700 from the start. A session removes only its own directory.
 
 import { execFileSync } from "node:child_process";
-import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, realpathSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readlinkSync } from "node:fs";
 import type { Stats } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, sep } from "node:path";
 import { removeTree } from "./bundle.ts";
 
 /** What the base is chosen from; tests pass their own. */
@@ -81,7 +81,8 @@ function ownPrivate(held: Stats, uid: number): boolean {
  * Throws unless no one but root and `uid` can change where `path` leads: every directory from `/`
  * down to it is owned by one of them and is not writable by the group or others unless it is
  * sticky, and every symbolic link on the way is owned by one of them and leads to a path that
- * holds the same.
+ * holds the same. A link is followed one hop at a time, so the directories it passes through on the
+ * way to its target are checked as well, not only the place the whole chain ends.
  */
 export function assertTrustedPath(path: string, uid: number, links = 0): void {
   if (!isAbsolute(path)) throw new Error(`native: the inspector cannot use ${path}: it is not an absolute path`);
@@ -97,19 +98,32 @@ export function assertTrustedPath(path: string, uid: number, links = 0): void {
   };
   let current: string = sep;
   check(current, lstatSync(current));
-  for (const part of resolve(path).split(sep).filter((segment) => segment !== "")) {
+  // Components are walked as written: a link target can hold `..`, and resolving it on the string
+  // (as resolve or a join does) would jump over a component before it was looked at. Here `..` goes
+  // back to the parent of a directory already checked to be a real one.
+  const parts = path.split(sep).filter((segment) => segment !== "" && segment !== ".");
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index];
+    if (part === "..") {
+      current = dirname(current);
+      continue;
+    }
     const next = join(current, part);
     const held = lstatSync(next);
     check(next, held);
-    if (held.isSymbolicLink()) {
-      if (links >= MAX_LINKS) throw new Error(`native: the inspector cannot use ${path}: too many links`);
-      // The link's own directory was checked above; where it leads is checked from `/` again.
-      const target = realpathSync(next);
-      assertTrustedPath(target, uid, links + 1);
-      current = target;
-    } else {
+    if (!held.isSymbolicLink()) {
       current = next;
+      continue;
     }
+    if (links >= MAX_LINKS) throw new Error(`native: the inspector cannot use ${path}: too many links`);
+    // The link's own directory was checked above. What it points at is taken as written, one hop
+    // only, and the rest of the path after it is checked on the far side: resolving the whole chain
+    // at once (realpath) would hide a link that sits in a directory others can write to. A relative
+    // target is read against that directory, which is already walked and so holds no link itself.
+    const target = readlinkSync(next);
+    const rest = parts.slice(index + 1);
+    assertTrustedPath([isAbsolute(target) ? target : join(dirname(next), target), ...rest].join(sep), uid, links + 1);
+    return;
   }
 }
 

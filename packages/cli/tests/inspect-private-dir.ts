@@ -14,7 +14,7 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 if (process.platform === "win32") {
@@ -166,6 +166,36 @@ function rootDir(name: string, mode: number): string {
   symlinkSync(join(stickyMid, "inner"), join(dir, "to-sticky"));
   ok("a link that leads to a path that holds is followed and accepted",
     !throws(() => inspectBase({ env: {}, tmp: join(dir, "to-sticky") })));
+
+  // A link whose target is reached through another link: every hop is checked where it sits, so a
+  // link in a directory others can write to is refused even when the chain ends somewhere that holds.
+  const nestedLoose = rootDir("nested-loose", 0o777);
+  const nestedSafe = rootDir("nested-safe", 0o700);
+  symlinkSync(nestedSafe, join(nestedLoose, "hop"));
+  symlinkSync(join(nestedLoose, "hop"), join(dir, "to-nested"));
+  ok("a link that leads through a link below a directory others can write to is refused",
+    throws(() => inspectBase({ env: {}, tmp: join(dir, "to-nested") })));
+  ok("and nothing is made where that chain ends", readdirSync(nestedSafe).length === 0);
+  mkdirSync(join(dir, "relative"), { mode: 0o700 });
+  symlinkSync(join("..", "nested-loose", "hop"), join(dir, "relative", "to-relative"));
+  ok("a link with a target relative to its own directory is checked the same way",
+    throws(() => inspectBase({ env: {}, tmp: join(dir, "relative", "to-relative") })));
+  ok("and nothing is made where that chain ends either", readdirSync(nestedSafe).length === 0);
+  symlinkSync(`${nestedLoose}${sep}hop${sep}..`, join(dir, "to-parent"));
+  ok("a link that steps back out of a link below a directory others can write to is refused",
+    throws(() => inspectBase({ env: {}, tmp: join(dir, "to-parent") })));
+  const safeHop = rootDir("safe-hop", 0o700);
+  symlinkSync(join(stickyMid, "inner"), join(safeHop, "on"));
+  symlinkSync(join(safeHop, "on"), join(dir, "to-two-hops"));
+  ok("a chain of links that every hop of holds is followed and accepted",
+    !throws(() => inspectBase({ env: {}, tmp: join(dir, "to-two-hops") })));
+  let chain = join(stickyMid, "inner");
+  for (let hop = 0; hop < 41; hop++) {
+    const link = join(dir, `chain-${hop}`);
+    symlinkSync(chain, link);
+    chain = link;
+  }
+  ok("a chain of more links than the limit is refused", throws(() => inspectBase({ env: {}, tmp: chain })));
   const foreign = rootDir("tmp-foreign", 0o700);
   ok("a directory on the way that belongs to neither root nor the user is refused",
     throws(() => inspectBase({ env: {}, tmp: foreign, uid: uid + 12345 })));
