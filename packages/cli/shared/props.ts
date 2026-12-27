@@ -245,6 +245,7 @@ const PROPS: readonly (readonly [string, string])[] = [
   ["text-wrap-style", "text-wrap-style"],
   ["direction", "direction"],
   ["writing-mode", "writing-mode"],
+  ["unicode-bidi", "unicode-bidi"],
   ["border-image-source", "border-image-source"],
   ["border-image-slice", "border-image-slice"],
   ["border-image-width", "border-image-width"],
@@ -753,6 +754,12 @@ export const P_TEXT_WRAP_STYLE = id("text-wrap-style");
 export const P_DIRECTION = id("direction");
 // writing-mode: only `horizontal-tb` is laid out; the vertical modes aren't supported yet.
 export const P_WRITING_MODE = id("writing-mode");
+// unicode-bidi: how a box takes part in the bidi algorithm (CSS Writing Modes 3 §2.2). The value
+// is parsed and computed for every element but not inherited, so an undeclared child starts at
+// `normal`; the UA sheet isolates a <bdi> with it. Lines are still drawn in document order (see
+// direction above), so a value other than `normal` is kept for the computed value and the API
+// without reordering the text yet.
+export const P_UNICODE_BIDI = id("unicode-bidi");
 export const P_BORDER_IMAGE_SOURCE = id("border-image-source");
 export const P_BORDER_IMAGE_SLICE = id("border-image-slice");
 export const P_BORDER_IMAGE_WIDTH = id("border-image-width");
@@ -1242,6 +1249,16 @@ export const TWS_STABLE = 3;
 export const DIR_LTR = 0;
 export const DIR_RTL = 1;
 
+// unicode-bidi keywords, in the order UNICODE_BIDI_NAMES lists them for the computed value. The
+// initial one is `normal`; `isolate` is what the UA sheet gives a <bdi>.
+export const UB_NORMAL = 0;
+export const UB_EMBED = 1;
+export const UB_ISOLATE = 2;
+export const UB_BIDI_OVERRIDE = 3;
+export const UB_ISOLATE_OVERRIDE = 4;
+export const UB_PLAINTEXT = 5;
+export const UNICODE_BIDI_NAMES: string[] = ["normal", "embed", "isolate", "bidi-override", "isolate-override", "plaintext"];
+
 // writing-mode: horizontal-tb runs its lines across the page and stacks blocks down it; the
 // vertical modes run their lines down the page, with blocks stacking right to left (vertical-rl)
 // or left to right (vertical-lr). The sideways modes turn the glyphs with the line.
@@ -1602,6 +1619,10 @@ export const WEBKIT_FLEX_ALIASES = new Set([
   "-webkit-flex-grow", "-webkit-flex-shrink", "-webkit-flex-basis", "-webkit-order",
   "-webkit-align-content", "-webkit-align-items", "-webkit-align-self", "-webkit-justify-content",
 ]);
+
+/** Every prefixed spelling CSSOM reads and writes as its standard longhand: the flex aliases and
+ *  the old `-webkit-user-select`, which is `user-select` (CSS UI 4 §3). */
+export const WEBKIT_ALIASES: ReadonlySet<string> = new Set([...WEBKIT_FLEX_ALIASES, "-webkit-user-select"]);
 
 // text-align: which edge a line's content starts from. `justify` spreads a line's spaces to both
 // edges (text-justify says how), leaving the last line to text-align-last.

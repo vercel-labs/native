@@ -1,0 +1,656 @@
+@import "tailwindcss";
+@source "./index.html";
+@source "./app.tsx";
+
+@font-face {
+  font-family: "Geist";
+  src: url("fonts/Geist-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+}
+
+@font-face {
+  font-family: "Geist Mono";
+  src: url("fonts/GeistMono-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  overflow: hidden;
+  background: #ececea;
+  color: #1b1b1a;
+  font-family: "Geist", system-ui, sans-serif;
+  font-size: 12px;
+  cursor: default;
+}
+
+.app {
+  position: relative;
+  height: 100%;
+  overflow: hidden;
+}
+
+/* Title bar */
+.top {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 46px;
+  background: #f4f4f2;
+  border-bottom: 1px solid #cfcfcc;
+  app-region: drag;
+}
+
+.title {
+  position: absolute;
+  left: 92px;
+  top: 15px;
+  font-size: 12.5px;
+  font-weight: 580;
+  line-height: 16px;
+}
+
+.title span {
+  margin-left: 8px;
+  font-weight: 430;
+  color: #8a8a86;
+}
+
+[data-slot="segmented-control"] {
+  position: absolute;
+  left: 50%;
+  top: 9px;
+  display: flex;
+  padding: 2px;
+  transform: translateX(-50%);
+  border-radius: 6px;
+  background: #e2e2df;
+  box-shadow: inset 0 0 0 1px #cfcfcc;
+  app-region: no-drag;
+}
+
+[data-slot="segmented-control-item"] {
+  position: relative;
+  padding: 5px 15px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 14px;
+  color: #6c6c68;
+  outline: none;
+  transition: color 120ms linear;
+}
+
+[data-slot="segmented-control-item"][data-checked] {
+  color: #111111;
+}
+
+[data-slot="segmented-control-indicator"] {
+  position: absolute;
+  left: var(--segmented-control-indicator-left, 0);
+  top: var(--segmented-control-indicator-top, 2px);
+  width: var(--segmented-control-indicator-width, 0);
+  height: var(--segmented-control-indicator-height, 24px);
+  border-radius: 4px;
+  background: #ffffff;
+  box-shadow: 0 0 0 1px #c9c9c5;
+  transition: left 160ms ease-out, width 160ms ease-out;
+}
+
+.zoom {
+  position: absolute;
+  right: 88px;
+  top: 16px;
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 10.5px;
+  line-height: 14px;
+  color: #7c7c78;
+}
+
+.share {
+  position: absolute;
+  right: 14px;
+  top: 10px;
+  padding: 6px 14px;
+  border-radius: 5px;
+  background: #1b1b1a;
+  font-size: 11.5px;
+  font-weight: 560;
+  line-height: 14px;
+  color: #ffffff;
+  app-region: no-drag;
+  transition: background-color 120ms linear;
+}
+
+.share:hover { background: #333331; }
+.share:active { background: #000000; }
+
+/* The photograph, judged against grey. */
+.surround {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 47px;
+  height: 545px;
+  background: #8f8f8d;
+}
+
+.photo {
+  position: absolute;
+  left: 44px;
+  top: 73px;
+  width: 832px;
+  height: 468px;
+  overflow: hidden;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35), 0 10px 24px rgba(0, 0, 0, 0.22);
+  background: #6f6f6d;
+}
+
+.photo canvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: block;
+  width: 832px;
+  height: 468px;
+}
+
+#before {
+  filter: saturate(0.45) contrast(0.72) brightness(1.1);
+}
+
+.wipe {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 23px;
+  margin-left: -11.5px;
+  cursor: ew-resize;
+}
+
+.wipe::before {
+  content: "";
+  position: absolute;
+  left: 10.75px;
+  top: 0;
+  bottom: 0;
+  width: 1.5px;
+  background: #ffffff;
+}
+
+.wipe::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 22px;
+  height: 38px;
+  transform: translate(-50%, -50%);
+  border-radius: 4px;
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+}
+
+.wipe i {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 1.5px;
+  height: 12px;
+  transform: translate(-50%, -50%);
+  background: #8a8a86;
+  box-shadow: -4px 0 0 #8a8a86, 4px 0 0 #8a8a86;
+  z-index: 2;
+}
+
+.chip {
+  position: absolute;
+  left: 12px;
+  top: 12px;
+  padding: 5px 8px;
+  border-radius: 3px;
+  background: rgba(20, 20, 20, 0.62);
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 9.5px;
+  line-height: 12px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #ffffff;
+}
+
+.chip.live {
+  left: 0;
+  background: #f26a1b;
+}
+
+.probe {
+  position: absolute;
+  width: 34px;
+  height: 34px;
+  margin: -17px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1.5px #ffffff, 0 0 0 2.5px rgba(0, 0, 0, 0.35);
+}
+
+.probe::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 1px;
+  height: 11px;
+  margin: -5.5px 0 0 -0.5px;
+  background: #ffffff;
+}
+
+.probe::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 11px;
+  height: 1px;
+  margin: -0.5px 0 0 -5.5px;
+  background: #ffffff;
+}
+
+.reading {
+  position: absolute;
+  padding: 4px 7px;
+  border-radius: 3px;
+  background: rgba(20, 20, 20, 0.72);
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 9.5px;
+  line-height: 12px;
+  white-space: nowrap;
+  color: #ffffff;
+}
+
+.reading em,
+.read em {
+  font-style: normal;
+  color: #ffb07a;
+}
+
+.meta {
+  position: absolute;
+  left: 44px;
+  top: 556px;
+  width: 832px;
+  display: flex;
+  justify-content: space-between;
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 9.5px;
+  line-height: 12px;
+  letter-spacing: 0.04em;
+  color: #e9e9e7;
+}
+
+/* Tool panels */
+.tools {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 592px;
+  bottom: 0;
+  display: grid;
+  grid-template-columns: 268px 266px 1fr;
+  background: #ececea;
+  border-top: 1px solid #6f6f6d;
+}
+
+.panel {
+  position: relative;
+  padding: 13px 16px 0;
+  border-right: 1px solid #cfcfcc;
+}
+
+.panel.last {
+  border-right: 0;
+}
+
+.label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 26px;
+  padding-bottom: 9px;
+  border-bottom: 1px solid #d6d6d3;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.label b {
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 9px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #8a8a86;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: 74px 1fr 46px;
+  align-items: center;
+  gap: 10px;
+  height: 20px;
+  margin-top: 11px;
+  font-size: 11px;
+  color: #3d3d3b;
+}
+
+.row.hot {
+  font-weight: 560;
+  color: #1b1b1a;
+}
+
+.slider {
+  position: relative;
+  height: 16px;
+}
+
+.track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 7px;
+  height: 2px;
+  background: #c4c4c1;
+}
+
+.fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: #4a4a48;
+}
+
+.zero {
+  position: absolute;
+  left: 50%;
+  top: -3px;
+  width: 1px;
+  height: 8px;
+  background: #9c9c98;
+}
+
+.thumb {
+  position: absolute;
+  top: -5.5px;
+  width: 3px;
+  height: 13px;
+  margin-left: -1.5px;
+  border-radius: 1px;
+  background: #1b1b1a;
+}
+
+.row.hot .fill {
+  background: #f26a1b;
+}
+
+.row.hot .thumb {
+  top: -6.5px;
+  width: 5px;
+  height: 15px;
+  margin-left: -2.5px;
+  background: #f26a1b;
+}
+
+.field {
+  width: 46px;
+  padding: 3px 5px;
+  border-radius: 3px;
+  background: #ffffff;
+  box-shadow: inset 0 0 0 1px #cfcfcc;
+  text-align: right;
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 14px;
+  color: #1b1b1a;
+  outline: none;
+}
+
+.row.hot .field {
+  box-shadow: inset 0 0 0 1.5px #f26a1b;
+}
+
+/* Looks */
+.grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin-top: 11px;
+}
+
+.look {
+  position: relative;
+  height: 66px;
+  overflow: hidden;
+  background: #e2e2df;
+  box-shadow: inset 0 0 0 1px #cfcfcc;
+}
+
+.look::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 24px;
+  height: 2px;
+  background: #c4c4c1;
+}
+
+.look div {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  box-shadow: inset 0 0 0 1px #b9b9b6;
+  transition: opacity 240ms linear;
+}
+
+.look.on div {
+  box-shadow: inset 0 0 0 2px #f26a1b;
+}
+
+.look canvas {
+  display: block;
+  width: 100%;
+  height: 50px;
+}
+
+.look span {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 16px;
+  padding: 2px 5px;
+  background: #f7f7f5;
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 12px;
+  color: #3d3d3b;
+}
+
+.look.on span {
+  left: 2px;
+  right: 2px;
+  bottom: 2px;
+  height: 14px;
+  padding: 0 3px;
+}
+
+.matching {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 10.5px;
+  color: #3d3d3b;
+}
+
+.progress {
+  flex: 1;
+  height: 2px;
+  background: #c4c4c1;
+}
+
+.progress-fill {
+  height: 100%;
+  background: #4a4a48;
+  transition: width 240ms linear;
+}
+
+.matching span {
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 10px;
+  color: #6c6c68;
+}
+
+/* Tone curve */
+[data-slot="toggle-group"] {
+  display: flex;
+  gap: 4px;
+}
+
+[data-slot="toggle"] {
+  width: 20px;
+  height: 16px;
+  border-radius: 3px;
+  background: #f7f7f5;
+  box-shadow: inset 0 0 0 1px #c4c4c1;
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+  color: #6c6c68;
+  outline: none;
+}
+
+[data-slot="toggle"][data-pressed] {
+  background: #1b1b1a;
+  box-shadow: none;
+  color: #ffffff;
+}
+
+.plot {
+  position: absolute;
+  left: 16px;
+  top: 47px;
+  width: 252px;
+  height: 252px;
+  background: #fbfbfa;
+  box-shadow: inset 0 0 0 1px #b9b9b6;
+  cursor: crosshair;
+}
+
+.plot canvas,
+.plot svg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 252px;
+  height: 252px;
+}
+
+.read {
+  position: absolute;
+  padding: 4px 7px;
+  border-radius: 3px;
+  background: #1b1b1a;
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 10px;
+  font-weight: 560;
+  line-height: 12px;
+  white-space: nowrap;
+  color: #ffffff;
+  pointer-events: none;
+}
+
+.zones {
+  position: absolute;
+  left: 16px;
+  top: 307px;
+  width: 252px;
+  height: 12px;
+  display: flex;
+  gap: 1px;
+}
+
+.zones i {
+  position: relative;
+  display: block;
+  flex: 1;
+}
+
+.zones i.at {
+  outline: 1.5px solid #f26a1b;
+  outline-offset: 1px;
+  z-index: 2;
+}
+
+.io {
+  position: absolute;
+  left: 282px;
+  top: 47px;
+  right: 16px;
+  display: grid;
+  gap: 7px;
+}
+
+.io div {
+  padding: 6px 9px 7px;
+  border-radius: 3px;
+  background: #ffffff;
+  box-shadow: inset 0 0 0 1px #cfcfcc;
+}
+
+.io span {
+  display: block;
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 8.5px;
+  line-height: 11px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: #8a8a86;
+}
+
+.io b {
+  display: block;
+  margin-top: 2px;
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 17px;
+  font-weight: 500;
+  line-height: 21px;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.io .hot {
+  box-shadow: inset 0 0 0 1.5px #f26a1b;
+}
+
+.io .hot b {
+  color: #d9560c;
+}
+
+.io .small b {
+  font-size: 12px;
+  line-height: 16px;
+}

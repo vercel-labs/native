@@ -97,6 +97,56 @@ test(function () {
 }, "filters decide the walk");
 </script>`));
 
+// A filter object is taken as it is at construction: WebIDL's callback interface conversion
+// accepts any object and does not read acceptNode. The operation is looked up at each node test,
+// so a getter runs once per test and never before the first one; an object without a callable
+// acceptNode is refused with a TypeError at that first test, not when the walker is made.
+writeFileSync(join(root, "pages", "filter-objects.html"), page("filter objects", `<div id="root"><p id="a"></p><p id="b"></p></div>
+<script>
+test(function () {
+  var root = document.getElementById("root");
+  var reads = 0;
+  var filter: any = { get acceptNode() { reads++; return function (n: any) { return NodeFilter.FILTER_ACCEPT; }; } };
+  var w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, filter);
+  assert_equals(reads, 0, "making the walker does not read acceptNode");
+  assert_equals(w.nextNode().id, "a", "the walk finds the first element");
+  assert_equals(reads, 1, "the first test read acceptNode once");
+  assert_equals(w.nextNode().id, "b", "the walk goes on");
+  assert_equals(reads, 2, "each test reads it again");
+  var it = document.createNodeIterator(root, NodeFilter.SHOW_ELEMENT, filter);
+  assert_equals(reads, 2, "making the iterator does not read acceptNode");
+  assert_equals(it.nextNode().id, "root", "the iterator starts at its root");
+  assert_equals(reads, 3, "the iterator reads it at the test");
+}, "acceptNode is read when a node is tested, not at construction");
+
+test(function () {
+  var root = document.getElementById("root");
+  var w = document.createTreeWalker(root, NodeFilter.SHOW_ALL, { notAcceptNode: function () {} });
+  assert_throws_js(TypeError, function () { w.nextNode(); }, "an object without acceptNode throws at the first test");
+  var it = document.createNodeIterator(root, NodeFilter.SHOW_ALL, { acceptNode: 5 });
+  assert_throws_js(TypeError, function () { it.nextNode(); }, "a non-callable acceptNode throws at the first test");
+}, "an object without a callable acceptNode is refused at the test");
+
+test(function () {
+  var root = document.getElementById("root");
+  var w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, function (n) {
+    return NodeFilter.FILTER_ACCEPT;
+  });
+  assert_equals(w.nextNode().id, "a", "a function filters the walk");
+  var it = document.createNodeIterator(root, NodeFilter.SHOW_ELEMENT, function () {
+    return NodeFilter.FILTER_ACCEPT;
+  });
+  assert_equals(it.nextNode().id, "root", "a function filters the iterator");
+}, "a plain function is a NodeFilter");
+
+test(function () {
+  var root = document.getElementById("root");
+  var threw = false;
+  try { document.createTreeWalker(root, NodeFilter.SHOW_ALL, 5); } catch (e) { threw = e instanceof TypeError; }
+  assert_true(threw, "a primitive is not a NodeFilter");
+}, "a primitive filter is refused at construction");
+</script>`));
+
 // previousSibling and lastChild follow the filter, including a skipped last child.
 writeFileSync(join(root, "pages", "siblings.html"), page("siblings", `<div id="root"><p id="a"></p><p id="b"></p><p id="skip"></p></div>
 <script>
@@ -273,7 +323,7 @@ function check(name: string, ok: boolean, detail = ""): void {
   if (!ok) failed++;
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
 }
-for (const name of ["interfaces", "current-node", "filters", "siblings", "iterator", "remove-accepted", "remove-cursor", "remove-cleared", "doc-apis"]) {
+for (const name of ["interfaces", "current-node", "filters", "filter-objects", "siblings", "iterator", "remove-accepted", "remove-cursor", "remove-cleared", "doc-apis"]) {
   const got = results.find((x) => x.path === `pages/${name}.html`);
   check(`pages/${name}.html`, got !== undefined && got.status === "pass",
     got === undefined ? "missing" : `${got.status}: ${got.reason ?? ""}`);

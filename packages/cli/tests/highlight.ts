@@ -43,6 +43,13 @@ log("deleted " + hl.size + " " + hl.has(r) + " " + hl.has(other));
 const wordy = new Highlight(t);
 log("text " + wordy.size);
 
+// An iterator that finishes over an empty highlight must not make a live Range per iteration:
+// every live Range joins the document's list and is walked by every later text edit.
+const none = new Highlight();
+let emptyLoops = 0;
+for (let k = 0; k < 5000; k++) for (const range of none) emptyLoops += range.toString() === "" ? 0 : 1;
+log("empty loops " + emptyLoops);
+
 // A highlight loops and spreads as a set does.
 const both = new Highlight(r, other);
 let seen = 0;
@@ -77,7 +84,9 @@ try {
 }
 CSS.highlights.set("-dash-name", hl);
 CSS.highlights.clear();
-log("cleared " + CSS.highlights.size);
+let emptyRegistry = 0;
+for (let k = 0; k < 5000; k++) for (const entry of CSS.highlights) emptyRegistry += entry[0] === "" ? 1 : 0;
+log("cleared " + CSS.highlights.size + " empty registry loops " + emptyRegistry);
 `;
 
 const EXPECTED_LOG = [
@@ -86,6 +95,7 @@ const EXPECTED_LOG = [
   "priority 2",
   "deleted 1 false true",
   "text 1",
+  "empty loops 0",
   "loop 2 spread 2",
   "reg 2 true true true",
   "keys mark,note",
@@ -94,7 +104,7 @@ const EXPECTED_LOG = [
   "delete true 1 false",
   "digit rejected true",
   "reserved rejected true",
-  "cleared 0",
+  "cleared 0 empty registry loops 0",
 ];
 
 let failed = 0;

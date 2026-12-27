@@ -117,6 +117,7 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
       "HTMLUListElement",
       "HTMLUnknownElement",
       "HTMLVideoElement",
+      "ErrorEvent",
       "HashChangeEvent",
       "Image",
       "InputEvent",
@@ -152,7 +153,6 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
       "TreeWalker",
       "UIEvent",
       "ValidityState",
-      "WebGL2RenderingContext",
       "WheelEvent",
       "XMLDocument",
       "XMLSerializer",
@@ -163,6 +163,10 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
     ],
     types: [
       "SVGPathElement",
+      "SVGTextContentElement",
+      "SVGTextElement",
+      "SVGTextPathElement",
+      "SVGTSpanElement",
       "TexImageSource",
       "AddEventListenerOptions",
       "AnimationEventInit",
@@ -201,6 +205,7 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
       "NamedNodeMap",
       "NodeList",
       "NodeListOf",
+      "OnErrorEventHandler",
       "ParentNode",
       "PointerEventInit",
       "PopStateEventInit",
@@ -344,6 +349,16 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
     ],
   },
   {
+    // A build's canvas and WebGL classes are behind the generated features module, so the runtime
+    // module that still declares WebGL2RenderingContext as a value is webgl.ts: dom.ts sets the
+    // window property from the feature and no longer re-exports the class.
+    file: "webgl.ts",
+    values: [
+      "WebGL2RenderingContext",
+    ],
+    types: [],
+  },
+  {
     file: "window.ts",
     values: [
       "addEventListener",
@@ -356,6 +371,7 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
       "Navigator",
       "navigator",
       "removeEventListener",
+      "reportError",
       "requestAnimationFrame",
       "self",
       "window",

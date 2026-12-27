@@ -84,7 +84,12 @@ const dir = mkdtempSync(join(tmpdir(), "native-transformed-overflow-"));
 writeFileSync(join(dir, "index.html"), PAGE);
 writeFileSync(join(dir, "app.ts"), SCRIPT);
 const exe = join(dir, "app");
-const b = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8", cwd: process.cwd() });
+// The chain is deliberately 1500 deep. An unoptimized build's stack frames exhaust the thread's
+// 8 MB before 200 levels, so this app is compiled the way apps ship: the explicit-stack passes are
+// what the test measures, and the optimized frames are what let the depth be reached at all.
+const b = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], {
+  encoding: "utf8", cwd: process.cwd(), env: { ...process.env, NATIVE_TEST_DEV: "" },
+});
 if (b.status !== 0) throw new Error(`build failed\n${b.stderr}`);
 const r = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_STEPS: "frame | frame" } });
 if (r.status !== 0) throw new Error(`render failed\n${r.stderr}`);

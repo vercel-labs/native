@@ -11,7 +11,7 @@
 
 import { readFileSync } from "node:fs";
 import { Event, ListenerEntry, MessageEvent, type EventListenerObject, type EventListenerOrEventListenerObject, type ListenerOptions } from "./dom.ts";
-import { fetch } from "./fetch.ts";
+import { networkValue } from "./net-registry.ts";
 import { hostBundleDir } from "./host.ts";
 import { PAGE_TABLES_DIR } from "../shared/page-tables.ts";
 import { compareVersions, parseUpdateDocument, type UpdateConfig } from "../shared/updates.ts";
@@ -148,7 +148,9 @@ export class ServiceWorkerRegistration extends UpdateEventTarget {
   }
 
   private async check(): Promise<void> {
-    const response = await fetch(this.config.url, { cache: "no-store" });
+    const impl = networkValue("fetch");
+    const doFetch = impl === null ? globalThis.fetch : impl;
+    const response = await doFetch(this.config.url, { cache: "no-store" });
     if (!response.ok) throw new TypeError(`Failed to check for updates: ${response.status} ${response.statusText}`);
     let value: unknown;
     try {

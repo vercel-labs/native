@@ -2,8 +2,8 @@
 // stack frame names a copy in the build directory; this table says which line of the app that
 // copy's first line is, so an exception can point at the app's own file and line.
 
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { join, relative } from "node:path";
+import { prepareBuildDir, writeBuildFile } from "./build-dir.ts";
 import type { CompiledApp } from "./compile.ts";
 
 /** The file a dev build's runtime reads the table from. */
@@ -77,12 +77,11 @@ export function devSources(input: DevSourceInput): DevSources {
   return { appDir: input.appDir, entry: input.htmlPath, sdk: input.sdk, files };
 }
 
-/** Writes the table the dev executable's runtime reads, replacing it atomically. */
+/** Writes the table the dev executable's runtime reads, replacing it atomically: it lands through
+ *  a fresh exclusive name under the build directory, so a link planted at the file is replaced
+ *  rather than written through. */
 export function writeDevSources(input: DevSourceInput): string {
   const file = devSourcesPath(input.appDir);
-  mkdirSync(dirname(file), { recursive: true });
-  const tmp = file + ".tmp";
-  writeFileSync(tmp, JSON.stringify(devSources(input)));
-  renameSync(tmp, file);
+  writeBuildFile(prepareBuildDir(input.appDir), file, JSON.stringify(devSources(input)));
   return file;
 }

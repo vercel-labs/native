@@ -1,7 +1,7 @@
 // Pointer input: :hover/:active state, focus on press, click synthesis and text selection.
 
 import * as P from "../../shared/props.ts";
-import { Node, Element, Event, HTMLDialogElement, HTMLInputElement, HTMLOptionElement, HTMLSelectElement, HTMLTextAreaElement, MouseEvent, PointerEvent, document, dispatch, trusted, invalidateStyle, focusState, setFocus, runClickDefault, dispatchClick, noteUserActivation, inDisabledFormControl, noteInput, lightDismissPopovers, controlKind, setRangeValue, notePointerActive, pointerCaptureElement, endPointerCapture, CONTROL_NONE, CONTROL_RANGE, topLayerElements, dateKind, dateSetActive } from "../dom.ts";
+import { Node, Element, Event, HTMLDialogElement, HTMLInputElement, HTMLOptionElement, HTMLSelectElement, HTMLTextAreaElement, MouseEvent, PointerEvent, document, dispatch, trusted, focusState, setFocus, runClickDefault, dispatchClick, noteUserActivation, inDisabledFormControl, noteInput, lightDismissPopovers, controlKind, setRangeValue, notePointerActive, pointerCaptureElement, endPointerCapture, CONTROL_NONE, CONTROL_RANGE, topLayerElements, dateKind, dateSetActive } from "../dom.ts";
 import { restyleForState } from "../style.ts";
 import { invalidateLayout } from "../invalidation.ts";
 import { inputIndexAt } from "../layout.ts";
@@ -83,7 +83,27 @@ function setState(els: Node[], bit: number, on: boolean): void {
   }
 }
 
+/** Whether `target` and its ancestors are the element chain the pointer already hovers, compared
+ *  in place so a move within one element allocates nothing. */
+function sameHoverChain(target: Node | null): boolean {
+  const hovered = pointer.hovered;
+  let i = 0;
+  let el = target;
+  while (el !== null) {
+    if (i >= hovered.length || hovered[i] !== el) return false;
+    i++;
+    el = el.parentElement;
+  }
+  return i === hovered.length;
+}
+
 export function updateHover(target: Node | null): void {
+  // A move within the element already under the pointer enters and leaves nothing: skip the
+  // arrays, the state writes and the boundary events, and only refresh the cursor.
+  if (sameHoverChain(target)) {
+    updateCursor(target);
+    return;
+  }
   const next = chain(target);
   const leaving: Node[] = [];
   for (const el of pointer.hovered) if (next.indexOf(el) < 0) leaving.push(el);
@@ -123,6 +143,11 @@ export function updateHover(target: Node | null): void {
       dispatch(mouseEvent("mouseenter", pointer.x, pointer.y, 0, pointer.mods, 0, buttons, from, false), entering[i]);
     }
   }
+  updateCursor(target);
+}
+
+/** Shows the cursor `target` asks for, when it differs from the one the pointer already shows. */
+function updateCursor(target: Node | null): void {
   const cursor = target !== null ? target.sv[P.P_CURSOR] : P.C_DEFAULT;
   // A `cursor: url(…)` image wins over the keyword; its hotspot is in the image's pixels.
   const image = target !== null ? target.sv[P.P_CURSOR_IMAGE] : -1;
@@ -302,7 +327,6 @@ export function pointerDown(x: number, y: number, clicks: number = 1, mods: numb
     if (!inDisabledFormControl(area)) {
       area.moveCaret(textAreaIndexAt(area, x, y), false);
       caret.visible = true;
-      invalidateStyle();
     }
     return;
   }

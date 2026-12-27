@@ -14,9 +14,6 @@ plan, the edit log, the buttons and the field are `@ui-sdk/react` parts (`Tree`,
 stream runs from one `requestAnimationFrame` callback, so a headless run steps through it with
 `frame`. The minimap and the token bars are canvases. Press R to start the stream again.
 
-The context bar is a plain `role="progressbar"` element for now: the UI SDK's `Progress` formats its
-value with `Intl.NumberFormat`, which the macOS runtime doesn't have yet.
-
 ## Build
 
 ```console

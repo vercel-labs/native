@@ -28,6 +28,8 @@ html, body { margin: 0; background: #ffffff; }
 #outset { left: 120px; top: 120px; border-image-outset: 10px; }
 #wide { left: 260px; top: 120px; border: 5px solid transparent; border-image-width: 3; }
 #shorthand { left: 380px; top: 120px; border: 5px solid transparent; border-image: url(cells.png) 10 fill; }
+/* A 1x1 picture with the default 100% slice: every band is the whole picture, stretched. */
+#one { left: 380px; top: 0; border: 10px solid transparent; border-image: url(one.png) 100% fill / 10px stretch; }
 </style></head><body>
 <div class="box" id="stretch"></div>
 <div class="box" id="repeat"></div>
@@ -35,6 +37,7 @@ html, body { margin: 0; background: #ffffff; }
 <div class="box" id="outset"></div>
 <div class="box" id="wide"></div>
 <div class="box" id="shorthand"></div>
+<div class="box" id="one"></div>
 </body></html>`;
 
 let failed = 0;
@@ -45,6 +48,8 @@ function check(name: string, got: string, want: string): void {
 
 const dir = mkdtempSync(join(tmpdir(), "native-border-image-"));
 writeFileSync(join(dir, "cells.png"), encodePng(30, 30, CELLS));
+// One green pixel: the default 100% slice makes every band the whole picture.
+writeFileSync(join(dir, "one.png"), encodePng(1, 1, () => [0, 255, 0]));
 writeFileSync(join(dir, "index.html"), PAGE);
 const exe = join(dir, "app");
 const b = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
@@ -111,6 +116,12 @@ check("an outset picture starts no further out", at(104, 114), "white");
 // this box, not the slice's own 10px. The corner is 5px square and the top edge starts after it.
 check("an omitted width counts border widths", at(383, 123), "red");
 check("an omitted width ends the corner at the border width", at(387, 122), "magenta");
+
+// A 1x1 source under the default 100% slice paints every band with that pixel. The middle
+// source region of a 100% slice is empty (the insets are the whole picture), so fill has nothing
+// to paint there and the box's own background shows.
+check("a one-pixel picture fills the corner band", at(385, 5), "green");
+check("a one-pixel picture leaves the empty middle", at(410, 30), "white");
 
 check("a width of 3 counts border widths", at(262, 122), "red");
 check("a count width keeps the corner square", at(272, 132), "red");

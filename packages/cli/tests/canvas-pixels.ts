@@ -66,6 +66,72 @@ for (let i = 0; i < corner.data.length; i += 4) { corner.data[i + 2] = 255; corn
 ctx.putImageData(corner, -2, -2);
 console.log("corner " + at(ctx.getImageData(0, 0, 1, 1), 0, 0) + " " + at(ctx.getImageData(1, 1, 1, 1), 0, 0)
   + " " + at(ctx.getImageData(30, 30, 1, 1), 0, 0));
+
+// Chrome rounds a premultiplied byte back to straight through the float pipeline: 1 with alpha
+// 6 reads back as 42 (not 43), and 3 with alpha 10 as 77.
+const round = ctx.createImageData(2, 1);
+round.data[0] = 22; round.data[3] = 6;
+round.data[4] = 64; round.data[7] = 10;
+ctx.putImageData(round, 0, 20);
+const roundBack = ctx.getImageData(0, 20, 2, 1);
+console.log("rounding " + at(roundBack, 0, 0) + " " + at(roundBack, 1, 0));
+
+// A negative dirty size turns the rect around its origin, and the image's edges clip it.
+const neg = ctx.createImageData(8, 8);
+for (let i = 0; i < neg.data.length; i += 4) { neg.data[i + 2] = 255; neg.data[i + 3] = 255; }
+ctx.putImageData(neg, 50, 10, 6, 6, -4, -4);
+console.log("neg-dirty " + at(ctx.getImageData(51, 11, 1, 1), 0, 0) + " " + at(ctx.getImageData(52, 12, 1, 1), 0, 0)
+  + " " + at(ctx.getImageData(56, 16, 1, 1), 0, 0));
+
+// The dirty rect's origin picks the source pixels: every pixel carries its own coordinates, so a
+// write that reads from the wrong corner of the image shows.
+const grid = ctx.createImageData(8, 8);
+for (let gy = 0; gy < 8; gy++) {
+  for (let gx = 0; gx < 8; gx++) {
+    const gi = (gy * 8 + gx) * 4;
+    grid.data[gi] = gx * 10;
+    grid.data[gi + 1] = gy * 10;
+    grid.data[gi + 2] = 7;
+    grid.data[gi + 3] = 255;
+  }
+}
+ctx.putImageData(grid, 0, 25, 2, 3, 2, 2);
+const src = ctx.getImageData(2, 28, 2, 2);
+console.log("src-rect " + at(src, 0, 0) + " " + at(src, 1, 0) + " " + at(src, 0, 1) + " " + at(src, 1, 1));
+
+// Fractional arguments truncate toward zero, as WebIDL's [EnforceRange] longs do.
+ctx.putImageData(neg, 0, 32, 1.9, 1.9, 2.9, 2.9);
+console.log("frac-dirty " + at(ctx.getImageData(0, 32, 1, 1), 0, 0) + " " + at(ctx.getImageData(1, 33, 1, 1), 0, 0)
+  + " " + at(ctx.getImageData(3, 35, 1, 1), 0, 0));
+
+// A non-finite argument is a TypeError, and an empty read is an IndexSizeError.
+let errors = 0;
+try { ctx.putImageData(round, Infinity, 0); } catch (e) { errors++; }
+try { ctx.putImageData(round, 0, 0, NaN, 0, 1, 1); } catch (e) { errors++; }
+try { ctx.getImageData(-Infinity, 0, 1, 1); } catch (e) { errors++; }
+try { ctx.getImageData(0, 0, 0, 1); } catch (e) { errors++; }
+console.log("errors " + errors);
+
+// A negative size reads the rect turned around its origin.
+ctx.fillStyle = "#00ff00";
+ctx.fillRect(20, 20, 10, 10);
+const negRead = ctx.getImageData(29, 29, -10, -10);
+console.log("neg-read " + negRead.width + "x" + negRead.height + " " + at(negRead, 0, 0) + " " + at(negRead, 9, 9));
+
+// getImageData converts into the color space its settings name, and an ImageData in another
+// space converts back when put.
+ctx.fillStyle = "#ff0000";
+ctx.fillRect(0, 36, 1, 1);
+const p3 = ctx.getImageData(0, 36, 1, 1, { colorSpace: "display-p3" });
+const lin = ctx.getImageData(0, 36, 1, 1, { colorSpace: "srgb-linear" });
+const plin = ctx.getImageData(0, 36, 1, 1, { colorSpace: "display-p3-linear" });
+console.log("spaces " + p3.colorSpace + " " + at(p3, 0, 0) + " | " + at(lin, 0, 0) + " | " + at(plin, 0, 0));
+const p3data = new ImageData(new Uint8ClampedArray([234, 51, 35, 255]), 1, 1, { colorSpace: "display-p3" });
+ctx.putImageData(p3data, 2, 36);
+console.log("p3-put " + at(ctx.getImageData(2, 36, 1, 1), 0, 0));
+let badSpace = "none";
+try { new ImageData(1, 1, { colorSpace: "bogus" }); } catch (e) { badSpace = (e as Error).message.split(":")[0]; }
+console.log("bad-space " + badSpace + " " + new ImageData(1, 1, { colorSpace: "display-p3" }).colorSpace);
 `;
 
 const EXPECTED = [
@@ -77,6 +143,15 @@ const EXPECTED = [
   "dirty 0,0,0,0 | 255,255,0,255 255,255,0,255 | 0,0,0,0",
   "off 0,0,0,0 255,0,0,255",
   "corner 0,0,255,255 0,0,255,255 0,0,0,0",
+  "rounding 42,0,0,6 77,0,0,10",
+  "neg-dirty 0,0,0,0 0,0,255,255 0,0,0,0",
+  "src-rect 20,30,7,255 30,30,7,255 20,40,7,255 30,40,7,255",
+  "frac-dirty 0,0,0,0 0,0,255,255 0,0,0,0",
+  "errors 4",
+  "neg-read 10x10 0,0,0,0 0,255,0,255",
+  "spaces display-p3 234,51,35,255 | 255,0,0,255 | 210,8,4,255",
+  "p3-put 255,0,0,255",
+  "bad-space TypeError display-p3",
 ];
 
 const dir = mkdtempSync(join(tmpdir(), "native-canvas-pixels-"));

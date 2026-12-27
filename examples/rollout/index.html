@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="native-window" content="width=1100, height=760">
+  <title>Rollout · a deploy log streamed from the server</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="page">
+    <header class="bar">
+      <span class="mark">Rollout</span>
+      <p class="stats">
+        <span id="status" class="chip">Connecting…</span>
+        <span id="progress">0 / 4 steps</span>
+        <span id="lines">0 lines</span>
+        <span id="warnings">0 warnings</span>
+        <span id="event">event 0</span>
+      </p>
+    </header>
+    <section class="track" aria-hidden="true"><div id="bar" class="fill"></div></section>
+    <main>
+      <ol id="log" class="log" aria-label="Deploy log"></ol>
+    </main>
+  </div>
+  <script type="module" src="app.ts"></script>
+</body>
+</html>

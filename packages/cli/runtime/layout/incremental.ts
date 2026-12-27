@@ -366,10 +366,15 @@ export function recordLayout(el: Node, cbW: number, cbH: number, fixedW: number,
  * pass runs over the whole page every time, and a box whose layout was reused still carries what
  * the last one added, which may have shrunk or moved since.
  */
-export function resetNaturalSizes(el: Node): void {
-  resetNaturalSize(el);
-  if (display(el) === P.D_NONE) return;
-  for (const c of boxKids(el)) resetNaturalSizes(c);
+export function resetNaturalSizes(root: Node): void {
+  const stack: Node[] = [root];
+  while (stack.length > 0) {
+    const el = stack.pop() as Node;
+    resetNaturalSize(el);
+    if (display(el) === P.D_NONE) continue;
+    const kids = boxKids(el);
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+  }
 }
 
 /**
@@ -567,21 +572,25 @@ function laidOutAtAll(el: Node): boolean {
 }
 
 /** Clears the layout bits along every dirty path, once a pass has laid the page out. */
-export function clearLayoutDirty(el: Node): void {
-  if ((el.dirtyBits & LAYOUT_DIRTY) === 0) return;
-  if (!laidOutAtAll(el)) {
-    // Its parent was laid out with it hidden; what changed inside stays marked until it shows.
+export function clearLayoutDirty(root: Node): void {
+  const stack: Node[] = [root];
+  while (stack.length > 0) {
+    const el = stack.pop() as Node;
+    if ((el.dirtyBits & LAYOUT_DIRTY) === 0) continue;
+    if (!laidOutAtAll(el)) {
+      // Its parent was laid out with it hidden; what changed inside stays marked until it shows.
+      el.lOwnChanged = false;
+      continue;
+    }
     el.lOwnChanged = false;
-    return;
+    el.szOldN = 0;
+    el.dirtyBits &= ~LAYOUT_DIRTY;
+    if (el.sv[P.P_CONTENT_VISIBILITY] === P.CV_HIDDEN) continue;
+    for (let i = el.kids.length - 1; i >= 0; i--) stack.push(el.kids[i]);
+    const shadow = el.shadowTree();
+    if (shadow !== null) stack.push(shadow);
+    if (el.markerPseudo !== null) stack.push(el.markerPseudo);
   }
-  el.lOwnChanged = false;
-  el.szOldN = 0;
-  el.dirtyBits &= ~LAYOUT_DIRTY;
-  if (el.sv[P.P_CONTENT_VISIBILITY] === P.CV_HIDDEN) return;
-  for (const c of el.kids) clearLayoutDirty(c);
-  const shadow = el.shadowTree();
-  if (shadow !== null) clearLayoutDirty(shadow);
-  if (el.markerPseudo !== null) clearLayoutDirty(el.markerPseudo);
 }
 
 // ---------------------------------------------------------------------------

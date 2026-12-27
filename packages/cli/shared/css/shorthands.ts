@@ -34,8 +34,8 @@ const BORDER_INLINE_SIDES = [
 ];
 
 export function longhandIds(prop: string): number[] | null {
-  // The old webkit flex spellings set the same longhands as the standard names.
-  if (P.WEBKIT_FLEX_ALIASES.has(prop)) return longhandIds(prop.slice("-webkit-".length));
+  // The old webkit spellings set the same longhands as the standard names.
+  if (P.WEBKIT_ALIASES.has(prop)) return longhandIds(prop.slice("-webkit-".length));
   // A name that stands for two ids isn't found by propertyId(), which stops at the first.
   if (prop === "border-spacing") return [P.P_BORDER_SPACING_H, P.P_BORDER_SPACING_V];
   if (prop === "aspect-ratio") return [P.P_ASPECT_RATIO, P.P_ASPECT_RATIO_AUTO];

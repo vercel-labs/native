@@ -1,0 +1,25 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=420, height=160">
+<style>
+@font-face { font-family: Synth; src: url(inter.ttf); font-weight: 400; }
+html, body { margin: 0; background: #ffffff; }
+.line { position: absolute; left: 10px; font-family: Synth; font-size: 64px; color: #000000; white-space: pre; }
+#regular { top: 6px; font-weight: 400; }
+#bold { top: 82px; font-weight: 700; }
+#churn { position: absolute; left: 0; top: 0; color: #ffffff; white-space: pre; }
+</style></head><body>
+<div id="churn"></div>
+<div class="line" id="regular">Hamburgefonstiv</div>
+<div class="line" id="bold">Hamburgefonstiv</div>
+<script>
+// Evict the bold line's resolved font from the host cache after that line has been shaped: every
+// span asks for its own font size, more than the 256-entry bound, in the same full repaint.
+setTimeout(() => {
+  let s = '';
+  for (let i = 0; i < 600; i++) {
+    s += '<span style="font-family:Synth;font-size:' + (9 + i * 0.01) + 'px">A</span>';
+  }
+  document.getElementById('churn').innerHTML = s;
+}, 50);
+</script>
+</body></html>

@@ -20,11 +20,14 @@ body { margin: 0; }
 
 const SCRIPT = `
 const atLoad = window.open("#/settings", "settings");
-console.log("load=" + (atLoad === null ? "null" : "window"));
+// A window this page opens runs the same script, and its own load-time call is blocked too;
+// only the window the test drives reports, so each step's output is the launching page's.
+const launching = window.opener === null && process.env.NATIVE_WINDOW_URL === undefined;
+if (launching) console.log("load=" + (atLoad === null ? "null" : "window"));
 const hit = document.getElementById("hit") as HTMLElement;
 hit.addEventListener("click", () => {
   const atClick = window.open("#/settings", "settings", "width=420,height=300");
-  console.log("click=" + (atClick === null ? "null" : "window"));
+  if (launching) console.log("click=" + (atClick === null ? "null" : "window"));
 });
 `;
 

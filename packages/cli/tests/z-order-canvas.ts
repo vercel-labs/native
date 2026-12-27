@@ -42,7 +42,7 @@ const b = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { enco
 if (b.status !== 0) throw new Error(`build failed\n${b.stderr}`);
 
 /** Runs the app once and returns the snapshot the pass asked for: the flat page, or the frame the
- *  presenter composites from its layers. A composited pass asks for no flat snapshot at all, so
+ *  compositor builds from its layers. A composited pass asks for no flat snapshot at all, so
  *  the only image it can read is the one the compositor drew. */
 function render(composited: boolean): { at: (x: number, y: number) => number[] } {
   const flat = join(dir, "out.png");

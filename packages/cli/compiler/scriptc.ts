@@ -7,13 +7,12 @@
 // which keys on the compiler's identity) need to resolve the same compiler.
 
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { installedPackage, nodeModulesDirs } from "./installed.ts";
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+import { ROOT } from "./root.ts";
 
-const PLACEHOLDER_BYTES = 4096;
+export const PLACEHOLDER_BYTES = 4096;
 
 export function findScriptc(): string {
   // A path named outright wins: it is how a checkout of the compiler itself, or a build of it in a

@@ -4,7 +4,9 @@
 // with a small per-channel tolerance: cairo matches Chromium exactly, while CoreGraphics (and
 // Direct2D) interpolate a scaled draw a little differently, so those allow a wider spread.
 // Drawing the canvas into another canvas gives the same pixels back, and a canvas source drawn
-// through a quarter turn at globalAlpha 0.5 lands where Chromium puts it.
+// through a quarter turn at globalAlpha 0.5 lands where Chromium puts it. Two nearest-neighbour
+// draws take a source rect from below the top row, for an image and for a canvas source: the
+// row asked for is the row drawn, so a source y counted from the image's bottom cannot pass.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -24,6 +26,8 @@ canvas { display: block; }
 <canvas id="d" width="16" height="8"></canvas>
 <canvas id="s" width="8" height="4"></canvas>
 <canvas id="t" width="16" height="8"></canvas>
+<canvas id="e" width="4" height="1"></canvas>
+<canvas id="f" width="4" height="2"></canvas>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -61,6 +65,22 @@ img.decode().then(() => {
   let line3 = "";
   for (let i = 0; i < px3.length; i++) line3 += (i === 0 ? "" : ",") + px3[i];
   console.log("rot " + line3);
+  // A source rect that starts below the top row draws that row. The draw is 1:1, so the pixels
+  // are exact on every backend: a source y counted from the image's bottom cannot pass.
+  const e = document.getElementById("e") as HTMLCanvasElement;
+  const ec = e.getContext("2d")!;
+  ec.drawImage(img, 0, 1, 4, 1, 0, 0, 4, 1);
+  const px4 = ec.getImageData(0, 0, 4, 1).data;
+  let line4 = "";
+  for (let i = 0; i < px4.length; i++) line4 += (i === 0 ? "" : ",") + px4[i];
+  console.log("src " + line4);
+  // The same rule for a canvas source: the bottom-left quadrant is blue.
+  const fr = (document.getElementById("f") as HTMLCanvasElement).getContext("2d")!;
+  fr.drawImage(src, 0, 2, 4, 2, 0, 0, 4, 2);
+  const px5 = fr.getImageData(0, 0, 4, 2).data;
+  let line5 = "";
+  for (let i = 0; i < px5.length; i++) line5 += (i === 0 ? "" : ",") + px5[i];
+  console.log("srccan " + line5);
 }).catch((e: Error) => { console.log("decode-failed " + e.message); });
 `;
 
@@ -132,6 +152,27 @@ if (rotLine) {
   check(`rotated pixels within 2 of Chromium (max ${maxDiff}, mean ${mean.toFixed(2)})`,
     maxDiff <= 2 && mean <= 1, `max ${maxDiff}, mean ${mean.toFixed(2)}`);
 }
+
+/** A row of 16 RGBA pixels built from 4-pixel-wide bands. */
+/** The 1:1 source-rect draws copy pixels exactly, on every backend. */
+function exact(name: string, got: number[], want: number[]): void {
+  let at = -1;
+  for (let i = 0; i < Math.min(got.length, want.length); i++) if (got[i] !== want[i]) { at = i; break; }
+  const how = got.length !== want.length ? `got ${got.length} values, want ${want.length}`
+    : at < 0 ? "" : `at ${at}: ${got[at]} not ${want[at]}`;
+  check(name, how === "", how);
+}
+
+// The source rect starts at the image's second row: the bottom row (yellow, cyan, magenta, black).
+const srcLine = lines.find((l) => l.startsWith("src "));
+check("prints the source-rect draw", srcLine !== undefined);
+if (srcLine) exact("a source rect from the bottom row draws that row",
+  srcLine.slice(4).split(",").map(Number), [255, 255, 0, 255, 0, 255, 255, 255, 255, 0, 255, 255, 0, 0, 0, 255]);
+// The same rule for a canvas source: its bottom-left quadrant is blue.
+const srccanLine = lines.find((l) => l.startsWith("srccan "));
+check("prints the canvas source-rect draw", srccanLine !== undefined);
+if (srccanLine) exact("a canvas source rect from the bottom half draws it",
+  srccanLine.slice(7).split(",").map(Number), [0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255]);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

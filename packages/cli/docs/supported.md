@@ -84,7 +84,9 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   across inline box edges and at line edges, hanging preserved spaces at the end of a line (an ideographic space among them),
   `white-space` (`normal`, `nowrap`, `pre`, `pre-wrap`, `pre-line`, `break-spaces`), inline backgrounds,
   borders and horizontal padding (one box per line, with a box broken by a block keeping its left border on its first piece and its right border on its last),
-  atomic inline-blocks such as buttons and inputs on the baseline, block-level boxes inside an inline box (the inline is broken around them and the block joins the surrounding block flow,
+  atomic inline-blocks such as buttons and inputs on the baseline (an inline-block that clips its overflow, and one that holds no in-flow
+  line box, stands on its bottom margin edge instead, and a single-line select on the baseline of the label line it draws,
+  CSS 2.1 10.8.1 and CSS Inline 3 4.1), block-level boxes inside an inline box (the inline is broken around them and the block joins the surrounding block flow,
   margins included, like CSS's anonymous block boxes), and clicks that target the innermost inline element under the pointer. A collapsible space is dropped at the start or end of a line whatever inline box edges sit around it,
   so it neither takes room nor starts a line; a line box holding only an inline box's edges keeps its height when that box has a margin,
   padding or border, and a piece an inline box is split into that holds nothing draws none of its edges
@@ -297,6 +299,11 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   the box's start edge), `direction` (`ltr` or `rtl`, inherited, and set by the `dir`
   attribute: it moves `start` and `end`, and an rtl line takes its `text-indent` off the right edge;
   bidi reordering isn't done, so a run of another script stays in the order the document gives it),
+  `unicode-bidi` (`normal`, `embed`, `isolate`, `bidi-override`, `isolate-override`, `plaintext`;
+  not inherited, so an undeclared child starts at `normal`; the UA sheet gives `isolate` to a
+  `<bdi>`, an `<output>`, the block, list and table elements and an element with a `dir`
+  attribute, and `isolate-override` to a `<bdo>`, as Chrome's does. The value is parsed and computed for every element and kept for the API; with no bidi
+  reordering the text it would reorder is still drawn in document order),
   `writing-mode` (`horizontal-tb`, and `vertical-rl`/`vertical-lr`: the lines run down the page and stack across it, right
   to left or left to right, each line turned a quarter clockwise. The box's content is laid out in that frame, so an element
   child's width is the frame's block size and its height the frame's inline size, its margins, borders and padding swap and
@@ -535,8 +542,11 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   top-layer elements were shown (later ones on top), at its own place in the viewport rather than where it sits in the
   tree, and a `::backdrop` box fills the viewport under it with that pseudo-element's background (`rgba(0, 0, 0, 0.1)`
   from the UA sheet; only the background is painted, so a blur or an image there isn't). `close()`, a closed `open`
-  attribute or `hidePopover()` takes the element back out, and it paints where it sits again. Light dismiss, Escape and
-  the dialog's `close` event behave as above. A popover in the top layer takes Chrome's place for it — the UA sheet
+  attribute or `hidePopover()` takes the element back out, and it paints where it sits again. Light dismiss and the
+  dialog's `close` event behave as above. Escape is a close request: the topmost modal dialog fires a cancelable
+  `cancel` event and, unless a listener cancels it, closes with the close steps and an empty return value, as Chrome's
+  does; the next press reaches the dialog under it. An open auto popover takes the press as its light dismiss, while a
+  non-modal dialog and a manual popover take no part. A popover in the top layer takes Chrome's place for it — the UA sheet
   gives it `position: fixed`, `inset: 0`, a `fit-content` size in both axes and `margin: auto`, so it sits as big as
   its content wants, centred in the viewport, and an author's `left`/`top` combine with the auto margins Chrome's
   style leaves the other insets at.
@@ -631,7 +641,8 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   intersecting while its box is `display: none` or out of the document. The intersection is clipped by the root's box
   and margin only, not by the scroll containers in between.
 - **Geometry:** `offsetParent`, `offsetLeft`, `offsetTop` and `ResizeObserver`. Offsets measure
-  from the padding edge of the nearest positioned ancestor (a table or table cell counts), and a box with none measures
+  from the padding edge of the nearest positioned ancestor, or of a `table`, `td` or `th` that holds a
+  static box (the tag decides, not the computed display), and a box with none measures
   from the initial containing block. A `ResizeObserver` callback runs in the next frame with the content box as
   `contentRect` and the border box as `borderBoxSize`, once for each observed element and again when a frame's size
   for it differs.
@@ -827,12 +838,18 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `lineWidth`, `lineCap`, `lineJoin`, `setLineDash`/`getLineDash` and `lineDashOffset` (an odd pattern is
   repeated so it has no seam, a list with a negative or non-finite length leaves the pattern as it was, an
   all-zero pattern strokes solid, a value that can't be a sequence is a `TypeError`, and the dash is part of
-  `save()`/`restore()`), `fillText`/`strokeText` with `font`, `textAlign` and `textBaseline`,
+  `save()`/`restore()`), `fillText`/`strokeText` with `font` (the CSS shorthand:
+  style, weight, size and a family list, the face coming from the same `@font-face` and system
+  families DOM text uses, and the first family the page or system has drawing the text; `ctx.font`
+  reads back the serialized shorthand, without the line height a canvas font doesn't have, and a
+  value it can't parse leaves the font as it was), `textAlign` and `textBaseline`,
   and `measureText` (the advance, the ink box `actualBoundingBox*`, the font box `fontBoundingBox*` and the
   hanging/alphabetic/ideographic baselines). `createImageData`, `getImageData` and `putImageData` move the bitmap's
   pixels in and out as straight RGBA (`putImageData` writes where it is told and ignores the transform, the clip and
   `globalAlpha`, as a browser's does; the bitmap is premultiplied inside, so a translucent colour reads back within a
-  step). The bitmap is backed by a CoreGraphics bitmap context in the host and drawn into the page as an image,
+  step). The `ImageDataSettings` color space (`srgb`, `srgb-linear`, `display-p3` or `display-p3-linear`) is converted
+  to and from the canvas's sRGB, a negative dirty or read size turns the rect around its origin, non-finite arguments
+  are a `TypeError`, and an unknown color space or pixel format is one too (`rgba-float16` ImageData is not supported). The bitmap is backed by a CoreGraphics bitmap context in the host and drawn into the page as an image,
   so a canvas scales and clips like any replaced element, and a snapshot is pixel-exact.
 - **WebGL 2:** `canvas.getContext("webgl2", attributes)` returns a typed `WebGL2RenderingContext` backed by a desktop OpenGL core context of its own (CGL on macOS, EGL surfaceless on Linux);
   calls execute as they are made, and each paint resolves the drawing buffer into the canvas bitmap the page draws,
@@ -995,17 +1012,17 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   with `matches`, `addEventListener("change")`, the legacy `addListener`, and a `change` event when the window is resized or a
   system setting (the appearance, contrast, transparency, reduce motion) changes under the running app; window `addEventListener`/`removeEventListener` for `resize`,
   `load` (fired once the page's first layout is done, as a `<body onload>` attribute waits for) and the key events;
-  `localStorage` (`length`, `getItem`, `setItem`, `removeItem`, `clear`, `key`), one file per app under `~/Library/Application Support/native/<title>/localStorage.json`,
+  `localStorage` (`length`, `getItem`, `setItem`, `removeItem`, `clear`, `key`), one file per app under `~/Library/Application Support/native/<bundle-id>/localStorage.json` (the directory is keyed by the app's bundle identifier from `.app.json`, so two apps with one title never share it),
   created the first time it is used (`NATIVE_STORAGE` points tests at another file, and `NATIVE_REDUCED_MOTION` pins the reduced-motion preference),
   and `sessionStorage` with the same members, which lasts only as long as the app runs;
   the constructors a page reaches through `window` — `ResizeObserver`, `IntersectionObserver`, `MutationObserver` — and
   `window.CSS` / `window.customElements` are the same objects the bare names are.
   `navigator` reports a macOS identity (a Macintosh user agent naming this runtime, platform, language `en-US`,
-  no touch points, `cookieEnabled` false as there are no cookies, `onLine`) and `window.navigator` is the same object.
+  no touch points, `cookieEnabled` true in an app that stores cookies (one that names fetch, XMLHttpRequest, EventSource or WebSocket), `onLine`) and `window.navigator` is the same object; in such an app `document.cookie` answers "" and ignores writes, as a `file:` page in Chrome, while the network's cookie jar keeps what a server sets.
   `navigator.serviceWorker` is the app's update check when its web app manifest names `update_url`: `getRegistration()`,
   `ready`, `registration.update()` and the browser's `updatefound`/`installing`/`waiting` shape (see [updates.md](updates.md)).
   The window's titlebar can be hidden, inset or transparent (`<meta name="native-window" content="titlebar=…">`,
-  with `min-width`, `min-height` and `resizable=no`); `env(titlebar-area-x/-y/-width/-height)` and `env(safe-area-inset-top)`
+  with `min-width`, `min-height`, `max-width`, `max-height` and `resizable=no`); `env(titlebar-area-x/-y/-width/-height)` and `env(safe-area-inset-top)`
   give the area beside the traffic lights, `navigator.windowControlsOverlay` reports it as `visible` and
   `getTitlebarAreaRect()` with `geometrychange` on a resize, and `app-region: drag`/`no-drag` (also `-webkit-app-region`) marks what drags the window;
   `env()` of any other name takes its fallback.
@@ -1024,9 +1041,14 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `width`, `height`, `left` and `top`. `window.open()` returns a `WindowProxy` — `closed`, `name`,
   `close()`, `focus()`, `blur()`, `postMessage()` — and `window.opener` and a message's `source` are
   the same kind of handle; a handle reaches the windows the page opened and the window that opened
-  it, and nothing of another window's document. `postMessage` carries JSON data to the window, whose
-  `message` listener gets a `MessageEvent` with `data`, `source` and the app's opaque `"null"`
-  origin. A window has `name`, `close()`, `closed`, `focus()`, `blur()`, `resizeTo()`, `moveTo()`,
+  it, and nothing of another window's document. An `http`, `https` or `mailto` address is another
+  site, which the system's browser or mail client opens from a link or `window.open()` during a
+  user gesture (outside one the call is blocked, and any other scheme is refused); `window.open()`
+  answers a handle, or null under `noopener`/`noreferrer` (which a link's `rel` can ask for too, and
+  a `_blank` link has unless it says `rel=opener`). `postMessage` carries JSON data to the
+  window, whose `message` listener gets a `MessageEvent` with `data`, `source` and the app's opaque
+  `"null"` origin. A window has `name`, `close()`, `closed`, `focus()`, `blur()`, `resizeTo()`,
+  `moveTo()`, `resizable`, `minWidth`/`minHeight`/`maxWidth`/`maxHeight`,
   `screenX`/`screenY`, `outerWidth`/`outerHeight`, and the Fullscreen API's
   `requestFullscreen()`/`exitFullscreen()` with `document.fullscreenElement` and
   `fullscreenchange`. Its lifecycle events are `focus`, `blur`, `resize`, `move`, `beforeunload`
@@ -1064,10 +1086,15 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   request with an integrity list throws at construction. After a successful check the body is still
   readable by the page.
   The network client is the native runtime's, with TLS through the platform's certificate store.
-  The app is a desktop program with no origin, so CORS isn't enforced (no `Origin` header is sent) and cookies are not
-  stored or sent: `credentials` is accepted and ignored, and a `Set-Cookie` header is readable on the response. A URL that
-  names nothing readable, and a network failure, reject with a `TypeError` (`Failed to fetch`). `mode: "no-cors"` and
-  `mode: "same-origin"` are accepted but not enforced, and an `Authorization` header is sent as given.
+  The app is a desktop program with no origin, so CORS isn't enforced (no `Origin` header is sent). Cookies work through
+  a per-app jar in the app's own data directory (`cookies.sqlite`, readable only by the user): a request sends the cookies
+  its URL matches and stores what the server sets, following RFC 6265bis as Chrome does (`Domain`, `Path`, `Secure`,
+  `SameSite`, the `__Secure-`/`__Host-` prefixes, `Max-Age`/`Expires`, the Public Suffix List, session cookies in memory
+  only). `credentials: "omit"` neither sends nor stores; `"same-origin"` (the default) and `"include"` both take part.
+  `Set-Cookie` is hidden from the page's headers, as in Chrome, and a script's own `Cookie` header is dropped. The jar is
+  linked only into an app that names a network API. A URL that names nothing readable, and a network failure, reject with a
+  `TypeError` (`Failed to fetch`). `mode: "no-cors"` and `mode: "same-origin"` are accepted but not enforced, and an
+  `Authorization` header is sent as given.
 - **`XMLHttpRequest`:** asynchronous requests over the same transport and URLs as `fetch()`, with `open`, `send`,
   `setRequestHeader`, `abort`, `timeout`, `responseType` (`""`, `"text"`, `"json"`, `"arraybuffer"` and `"blob"`),
   `responseText`, `response`, `responseURL`, `getResponseHeader`, `getAllResponseHeaders`, `overrideMimeType` and the
@@ -1203,7 +1230,7 @@ the form states beyond what a control's own attributes and value say (`:indeterm
 `:invalid` reports a missing `required` value, a failed number range and a custom message, so `pattern`, `step` and a type mismatch don't make a field invalid),
 `@page` (its `size`, `margin` and page-orientation descriptors are parsed but print output has no pagination yet; the media type is `screen` unless the app runs with NATIVE_MEDIA=print, which makes `@media print` and `matchMedia("print")` match and `screen` not), laying a page out for print, `break-inside` (every CSS Fragmentation keyword, with the `all` alias), `orphans`, `widows` and `print-color-adjust`, which parse and inherit as the spec says but take no effect of their own (a `break-before` or `break-after` on a column child picks where the columns break, and boxes split across columns at their own children's boundaries, but `break-inside` doesn't hold a box together there, as the multi-column entry above says), rubber-band overscroll, transitions, `perspective` (a `w` that varies across the element's plane can't be drawn,
 so the divide is dropped), `transform-box`, `backface-visibility`, `transform-style: preserve-3d`, what a transformed descendant adds to a scroll container's scrollable overflow area,
-a windowed host on Linux, a cookie jar and CORS enforcement in `fetch()` (an app is a privileged client with no origin, and its cookies are not stored), synchronous `XMLHttpRequest`, and WebSocket extensions. Caret movement counts UTF-16 code units, so it can land inside an emoji. Only ASCII spaces and tabs collapse: an ideographic space (U+3000) is preserved,
+a windowed host on Linux, CORS enforcement in `fetch()` (an app is a privileged client with no origin), synchronous `XMLHttpRequest`, and WebSocket extensions. Caret movement counts UTF-16 code units, so it can land inside an emoji. Only ASCII spaces and tabs collapse: an ideographic space (U+3000) is preserved,
 gives a break opportunity and hangs at the end of a line (with `break-spaces` it wraps to the next line instead),
 while other Unicode spaces are drawn as ordinary characters.
 A handler attribute a script adds at runtime (through `setAttribute()` or `innerHTML`) is inert,

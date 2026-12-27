@@ -9,7 +9,7 @@
 // size.
 
 import * as P from "../props.ts";
-import { calcAngle, parseLength } from "./declarations.ts";
+import { calcAngle, calcNumber, parseLength } from "./declarations.ts";
 import { evalExpr, exprText } from "./length-exprs.ts";
 import { splitValue } from "./fonts.ts";
 import { RowTable } from "./rows.ts";
@@ -62,11 +62,12 @@ export function parseAngle(s: string): number | null {
   return null;
 }
 
-/** A plain number, as scale() takes. */
+/** A plain number or a calc() of them, as scale() takes. An infinite one is no scale factor: the
+ *  matrix it makes is NaN where it meets a zero. */
 function parseNumber(s: string): number | null {
   const t = s.trim().toLowerCase();
-  if (!/^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?$/.test(t)) return null;
-  return parseFloat(t);
+  const n = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?$/.test(t) ? parseFloat(t) : calcNumber(t);
+  return n !== null && Number.isFinite(n) ? n : null;
 }
 
 /** The arguments of a function `name(...)`, or null when the text isn't that function. */
@@ -74,19 +75,38 @@ function fnArgs(value: string, name: string): string[] | null {
   if (!value.startsWith(name + "(") || !value.endsWith(")")) return null;
   const inner = value.slice(name.length + 1, value.length - 1).trim();
   if (inner === "") return [];
-  // Split on top-level commas or spaces: translate(x y) and translate(x, y) both count.
+  // Split on top-level commas or spaces: translate(x y), translate(x, y) and translate(x , y) all
+  // count. A comma needs an argument on both sides, so a leading, trailing or doubled one is a
+  // parse error rather than a missing argument.
   const args: string[] = [];
-  let depth = 0, start = -1;
+  let depth = 0, start = -1, expectArg = true;
   for (let i = 0; i < inner.length; i++) {
     const ch = inner[i];
     if (ch === "(") depth++;
     else if (ch === ")") depth--;
-    if (depth === 0 && (ch === "," || /\s/.test(ch))) {
-      if (start >= 0) args.push(inner.slice(start, i));
-      start = -1;
+    if (depth === 0 && ch === ",") {
+      if (start >= 0) {
+        args.push(inner.slice(start, i));
+        start = -1;
+        expectArg = true;
+      } else if (expectArg) {
+        return null;
+      } else {
+        expectArg = true;
+      }
+    } else if (depth === 0 && /\s/.test(ch)) {
+      if (start >= 0) {
+        args.push(inner.slice(start, i));
+        start = -1;
+        expectArg = false;
+      }
     } else if (start < 0) start = i;
   }
-  if (start >= 0) args.push(inner.slice(start));
+  if (start >= 0) {
+    args.push(inner.slice(start));
+    expectArg = false;
+  }
+  if (expectArg) return null;
   return args;
 }
 

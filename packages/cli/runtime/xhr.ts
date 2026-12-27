@@ -8,6 +8,7 @@
 // reported the same way, from the request body's size.
 
 import { plainBytes } from "./bytes.ts";
+import { registerNetwork } from "./net-registry.ts";
 import { Blob, Event } from "./dom.ts";
 import { fetch, Headers, ProgressEvent, Response } from "./fetch.ts";
 
@@ -368,3 +369,6 @@ export class XMLHttpRequest {
     this.sending = false;
   }
 }
+
+registerNetwork("XMLHttpRequest", XMLHttpRequest);
+registerNetwork("XMLHttpRequestUpload", XMLHttpRequestUpload);

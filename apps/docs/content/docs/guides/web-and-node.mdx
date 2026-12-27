@@ -1,0 +1,138 @@
+---
+title: "Web and Node in one app"
+description: "DOM code and Node's built-in modules run in one process: files, the right API for each job, and sharing code with the web."
+---
+
+A Native SDK app is one compiled binary. There is no main process and renderer process, no preload
+script and no IPC channel like Electron's: the page's DOM code and any `node:` module you import
+run on the same thread, in the same program, and call each other directly.
+
+Fresh apps need no boundary: import `node:fs/promises` from an event handler or a helper module and
+use it. A boundary is only worth adding when code is shared with a web build or ported from a
+framework that already has one — see [Sharing code](#sharing-code-with-the-web).
+
+## Reading and writing files
+
+Use `node:fs/promises`. The runtime has Node's file system API, so directories, `rename`, streams
+and `stat` behave as they do in Node:
+
+```ts
+import { readFile, writeFile, rename, mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { homedir } from "node:os";
+
+async function saveNote(text: string): Promise<void> {
+  const dir = join(homedir(), "Notes");
+  await mkdir(dir, { recursive: true });          // an existing directory is fine
+  const file = join(dir, "today.md");
+  const temp = file + ".tmp";
+  await writeFile(temp, text);                    // write beside the file…
+  await rename(temp, file);                       // …then swap it in atomically
+  console.log(await readFile(file, "utf8"));
+}
+```
+
+The synchronous calls (`readFileSync`, `execFileSync`) work too, but layout, paint, input and your
+JavaScript share one thread: a sync call stops the frame and drops input while it runs. Keep the
+async forms anywhere a frame can be waiting.
+
+When work is unavoidably synchronous or CPU-heavy, move it to a Web Worker — `new Worker(...)`
+compiles natively, and the worker has its own thread:
+
+```ts
+const worker = new Worker(new URL("./hash-worker.ts", import.meta.url), { type: "module" });
+worker.postMessage(fileBytes);
+worker.onmessage = (event: MessageEvent<Uint8Array>) => console.log(event.data.length);
+```
+
+## Choosing the right API
+
+The web platform and Node overlap. These are the choices a web developer already knows, applied
+here:
+
+| Need | Use | Not | Why |
+| --- | --- | --- | --- |
+| Read the app's own bundled assets (JSON, icons, models) | `fetch("./data.json")` | `node:fs` | The build collects `fetch()`'s assets and the same code works on the web. |
+| Read or write user or system files at a known path | `node:fs/promises` | `fetch("file:…")` | Full file system semantics: directories, atomic rename, streams, stats. `fetch` is read-only. |
+| Small app preferences or a structured local database | `localStorage` / `IndexedDB` | Hand-rolled JSON files | A managed per-app directory, atomic and SQLite-backed, with the standard web API. |
+| User-visible documents, exports and large files | `node:fs/promises`, or a picker and `<a download>` | `localStorage` | The user owns the path; no serialization overhead. |
+| Let the user choose a file or folder | A native picker (`<input type="file">`, `showOpenFilePicker`) | A hard-coded `fs` path | The OS picker's UX, and macOS grants access through the user's choice instead of a permission prompt. Until the file dialogs land (see [Not yet supported](/reference/not-yet-supported)), take the path from the user some other way and write it with `node:fs`. |
+
+`fetch()` with a page-relative, `/` or `file:` URL reads the app's bundle; `http(s)` goes to the
+network. `localStorage`, `sessionStorage` and `IndexedDB` live in the app's own data directory.
+
+## macOS permissions
+
+Reading `~/Desktop`, `~/Documents`, `~/Downloads`, iCloud Drive or a removable volume directly with
+`node:fs` triggers macOS's privacy permission sheet, and fails outright inside the App Sandbox. A
+native picker grants access through the user's own choice instead, so prefer a picker when the user
+is the one naming the file, and `node:fs` for the app's own data. The pickers are landing after this
+guide's first release; until then a path the user gives another way, written with `node:fs`, is the
+alternative.
+
+## TypeScript setup
+
+Extend the preset, which type-checks the page against the browser's DOM library and Node's module
+declarations together:
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": ["@native-sdk/cli/types"],
+    "customConditions": ["native", "browser"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true
+  },
+  "files": ["app.ts"]
+}
+```
+
+`@native-sdk/cli` ships the same settings as a preset, so a shorter `tsconfig.json` is
+`{ "extends": "@native-sdk/cli/tsconfig.json", "files": ["app.ts"] }`.
+
+`"types": ["@native-sdk/cli/types"]` loads Node's module declarations beside the browser's DOM
+library. Without it, `"types": ["node"]` loads `@types/node`'s `timers.d.ts`, whose global
+`setTimeout` returns `NodeJS.Timeout`, even though the runtime returns a number as a browser does;
+the shipped types load the module declarations without that global. Install `@types/node` beside
+it when you import `node:` modules. `"customConditions"` carries both conditions the compiler
+accepts, so a package that ships a `native` or `browser` build resolves to the same file in the
+editor as in the app.
+
+Import Node modules with the `node:` prefix (`node:fs/promises`, not `fs/promises`) so a tool that
+isn't the native build can tell a built-in from a package. When a Node call returns a `Buffer`,
+keep it as a `Uint8Array` where a Web API takes it (`new Blob([bytes])`, `fetch(…, { body: bytes })`):
+`Buffer` and `Uint8Array` are the same bytes, and the Web API is typed for the `Uint8Array` shape.
+
+## Sharing code with the web
+
+A library can ship a Native SDK build beside its browser and Node builds, named with a standard
+package condition:
+
+```json
+{
+  "imports": {
+    "#storage": {
+      "native": "./storage.native.ts",
+      "browser": "./storage.web.ts",
+      "default": "./storage.node.ts"
+    }
+  }
+}
+```
+
+Both `native build` and `native dev` resolve packages and `#` imports with
+`["native", "import", "node", "browser", "default"]`, in the map's own key order. Use ordinary
+feature detection (`"showOpenFilePicker" in window`) for web APIs.
+
+A full-stack framework's own server boundary — a Next.js Server Action or route handler, a Remix
+loader or action, a TanStack Start `createServerFn` — is the boundary to keep when porting one of
+those apps: a thin build adapter can compile those modules natively and call them in process,
+with no HTTP or IPC hop.

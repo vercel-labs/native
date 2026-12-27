@@ -11,6 +11,7 @@ import { EXPR_LEAF, EXPR_SUM, exprRows } from "../shared/css/length-exprs.ts";
 import { AnimationEvent, Element, TransitionEvent, dispatch, parseKeyframes, type Node } from "./dom.ts";
 import { dirty, incremental, invalidateStyleOf, markFullPaint, markLayoutDirty, markPaintDirty } from "./invalidation.ts";
 import { invalidateComposite } from "./compositor.ts";
+import { paintOnlyProp } from "./style.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { matrixRow, rowMatrix } from "./transform.ts";
 import { rootFontSize } from "./root-size.ts";
@@ -637,6 +638,26 @@ export function now(): number {
   return clock;
 }
 
+/**
+ * The document's timeline: the clock every CSS animation, CSS transition and script animation
+ * runs on. A page reads `document.timeline.currentTime` to see the time of the last frame and to
+ * tell one frame from the next, as WPT's animation helpers do.
+ */
+export class DocumentTimeline {
+  get [Symbol.toStringTag](): string { return "DocumentTimeline"; }
+  /** The time of the frame being applied, in ms since the document's clock started at zero. */
+  get currentTime(): number {
+    return clock;
+  }
+  /** A document timeline runs for as long as its document does, so it has no duration. */
+  get duration(): number | null {
+    return null;
+  }
+}
+
+/** The timeline a document's animations share: every read of `document.timeline` answers it. */
+export const documentTimeline: DocumentTimeline = new DocumentTimeline();
+
 // ---------------------------------------------------------------------------
 // Keyframes
 
@@ -783,6 +804,9 @@ function timingAt(el: Element, p: number, i: number): number[] {
  */
 function needsBehavior(p: number, au: number, bu: number): boolean {
   if (p === P.P_DISPLAY) return true;
+  // A vertical-align keyword and a length can't interpolate (baseline alone stands for 0): the
+  // pair changes only where transition-behavior allows a discrete change.
+  if (p === P.P_VERTICAL_ALIGN) return true;
   if (au === P.U_AUTO || bu === P.U_AUTO) {
     return p === P.P_WIDTH || p === P.P_HEIGHT || p === P.P_MIN_WIDTH || p === P.P_MAX_WIDTH ||
       p === P.P_MIN_HEIGHT || p === P.P_MAX_HEIGHT || p === P.P_FLEX_BASIS;
@@ -792,13 +816,9 @@ function needsBehavior(p: number, au: number, bu: number): boolean {
 
 function discretePair(p: number, av: number, au: number, bv: number, bu: number): boolean {
   if (p === P.P_VERTICAL_ALIGN) {
-    // `baseline` interpolates as the length 0, so only another keyword makes the pair discrete.
-    const aKw = au === P.U_NONE;
-    const bKw = bu === P.U_NONE;
-    if (aKw && bKw) return false;
-    if (aKw) return av !== P.VA_BASELINE;
-    if (bKw) return bv !== P.VA_BASELINE;
-    return false;
+    // A keyword and a length never interpolate (baseline included): the pair changes discretely,
+    // and only transition-behavior: allow-discrete starts a transition for it.
+    return au === P.U_NONE || bu === P.U_NONE;
   }
   if (p === P.P_DISPLAY) return true;
   return needsSameUnit(p) && au !== bu;
@@ -1017,6 +1037,17 @@ function mixShadows(el: Element, av: number, bv: number, t: number, current: num
   return shadowRows.register(row);
 }
 
+/**
+ * Forgets an element's transition and animation state. A computed-style read of a pseudo-element
+ * computes a temporary box that never enters the tree, and its baseline has no use after the
+ * read: without this, every read left another box in the state map.
+ */
+export function forgetAnimationState(el: Element): void {
+  states.delete(el);
+  const at = running.indexOf(el);
+  if (at >= 0) running.splice(at, 1);
+}
+
 function stateFor(el: Element): AnimState {
   const st = new AnimState();
   for (let p = 0; p < P.PROP_COUNT; p++) {
@@ -1038,19 +1069,62 @@ function copyBase(el: Element, st: AnimState): void {
 }
 
 /**
- * Whether the element's own values can move between style passes: a declared transition or
- * animation list, or one running (a script animation included). A pass that would otherwise leave
- * the element's style alone has to compute it when this holds, since only a compute compares the
- * values a transition or animation starts from.
+ * Whether one of the values `mask` names can start or feed something this element transitions,
+ * animates or has a script animation for. A pass that leaves the element's own cascade alone — the
+ * inherited-only fast path, a descendant of a line whose font moved — only has to compute the
+ * element when a value it moved is one the element transitions or animates; the rest are copied
+ * to it as inherited values, as a browser's inherited-only recalc does. (The state is made by the
+ * element's first style pass, so a box without one has never had a style to compare against: its
+ * first style starts its transitions and animations from scratch.) Note that every element's
+ * animation-name list has one entry, `none`, so only a run that exists moves anything.
  */
-export function elementMoves(el: Element): boolean {
-  // The state is made by the element's first style pass, so a box without one has never had a
-  // style to compare against: its first style starts its transitions and animations from scratch.
-  // (The compiled style array can be pre-sized, so its length says nothing about that.)
+export function elementMovesFor(el: Element, mask: Uint32Array): boolean {
   const st = states.get(el);
-  if (st === undefined) return false;
-  if (st.trans.length > 0 || st.anims.length > 0 || st.script.length > 0) return true;
-  return el.sv[P.P_TRANSITION_PROPERTY] !== -1 || el.sv[P.P_ANIMATION_NAME] !== -1;
+  if (st !== undefined) {
+    for (const t of st.trans) if (t !== null && hasBit(mask, t.p)) return true;
+    for (const a of st.anims) if (a !== null && runMovesMask(a, mask)) return true;
+    for (const a of st.script) if (a !== null && runMovesMask(a, mask)) return true;
+  }
+  // A declaration that would start moving a value the pass changed: a transition that names it
+  // (or `all`) with a duration, or an animation, whose keyframes this can't read from here — one
+  // is a list whose keyframes may name any property.
+  if (el.sv[P.P_ANIMATION_NAME] !== -1) return true;
+  if (el.sv[P.P_TRANSITION_PROPERTY] !== -1) {
+    const props = items(el, P.P_TRANSITION_PROPERTY);
+    const durs = items(el, P.P_TRANSITION_DURATION);
+    for (let p = 0; p < P.PROP_COUNT; p++) {
+      if (!hasBit(mask, p)) continue;
+      const i = transitionIndex(props, p);
+      if (i >= 0 && cycle(durs, i) > 0) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The inherited-only fast path copied new inherited values to the element without computing it.
+ * A transition compares the value it moves with the cascade's last one (st.base), so the copy is
+ * that new baseline: a later compute must not start a transition for a move the fast path already
+ * made. A mask property this element transitions never reaches here (elementMovesFor says so).
+ */
+export function noteCopiedInherited(el: Element, copied: readonly number[]): void {
+  const st = states.get(el);
+  if (st === undefined) return;
+  for (const p of copied) {
+    st.base[p] = el.sv[p];
+    st.baseU[p] = el.su[p];
+  }
+}
+
+/** Whether one of these properties is set in a bitset. */
+function hasBit(bits: Uint32Array, p: number): boolean {
+  return (bits[p >>> 5] & (1 << (p & 31))) !== 0;
+}
+
+/** Whether a keyframe run moves one of the properties a bitset names. */
+function runMovesMask(run: KeyframeRun, mask: Uint32Array): boolean {
+  for (const p of run.props) if (hasBit(mask, p)) return true;
+  return false;
 }
 
 /**
@@ -1368,26 +1442,43 @@ function pseudoText(el: Element): string {
 // ---------------------------------------------------------------------------
 // Per-frame updates
 
-/** One property value for this frame. */
-class Value {
-  p: number = 0;
-  v: number = 0;
-  u: number = 0;
+// The values one element's update produced this frame, as parallel arrays: a frame that moves a
+// dozen properties allocates nothing, and looking up a property is a stamp rather than a scan.
+const outP: number[] = [];
+const outV: number[] = [];
+const outU: number[] = [];
+const outIndex = new Int32Array(P.PROP_COUNT);
+const outSeen = new Int32Array(P.PROP_COUNT);
+// The frame's stamp and count live in one const object, not in module-level let bindings: this
+// module is part of an import cycle with dom.ts and style.ts, and the runtime's compiler refuses
+// a module-level let that such a cycle can reach before its declaration runs (SC1016). A const
+// object is initialized with the module's other consts, so the cycle has nothing to be unsure of.
+const outState = { stamp: 0, count: 0 };
+
+function outBegin(): void {
+  outState.stamp++;
+  if (outState.stamp === 0x7fffffff) {
+    outSeen.fill(0);
+    outState.stamp = 1;
+  }
+  outState.count = 0;
 }
 
-function addValue(out: Value[], p: number, v: number, u: number): void {
-  for (const x of out) {
-    if (x.p === p) {
-      x.v = v;
-      x.u = u;
-      return;
-    }
+/** Files a value: a later one for the same property replaces the earlier, as the cascade of runs does. */
+function addValue(p: number, v: number, u: number): void {
+  if (outSeen[p] === outState.stamp) {
+    const i = outIndex[p];
+    outV[i] = v;
+    outU[i] = u;
+    return;
   }
-  const x = new Value();
-  x.p = p;
-  x.v = v;
-  x.u = u;
-  out.push(x);
+  const i = outState.count;
+  outSeen[p] = outState.stamp;
+  outIndex[p] = i;
+  outP[i] = p;
+  outV[i] = v;
+  outU[i] = u;
+  outState.count = i + 1;
 }
 
 /** The direction-adjusted progress of one iteration. */
@@ -1510,7 +1601,7 @@ function blockComposite(row: readonly number[]): number {
 }
 
 /** Adds the values an animation shows at `t` of the way through. */
-function applyKeyframes(a: KeyframeRun, t: number, el: Element, out: Value[]): void {
+function applyKeyframes(a: KeyframeRun, t: number, el: Element): void {
   const current = el.sv[P.P_COLOR];
   const st = states.get(el);
   for (const p of a.props) {
@@ -1549,7 +1640,7 @@ function applyKeyframes(a: KeyframeRun, t: number, el: Element, out: Value[]): v
         v = st.base[p] + v * copies;
       }
     }
-    addValue(out, p, v, u);
+    addValue(p, v, u);
   }
   if (a.customs.length > 0) applyCustomKeyframes(a, t, el);
 }
@@ -1717,24 +1808,53 @@ function isCompositorProperty(p: number): boolean {
   return COMPOSITOR_PROPS.indexOf(p) >= 0;
 }
 
+/** The properties that can make the box a containing block for its out-of-flow descendants (see
+ *  layout/positioned.ts). What matters is the effect of the value, not whether it is set: see
+ *  containmentEffect below. */
+const CONTAINING_BLOCK_PROPS: number[] = [
+  P.P_FILTER, P.P_BACKDROP_FILTER, P.P_CLIP_PATH, P.P_MASK_IMAGE, P.P_PERSPECTIVE,
+  P.P_BACKFACE_VISIBILITY, P.P_CONTAIN, P.P_WILL_CHANGE,
+];
+
+/**
+ * What layout reads from one of those values: `contain` carries its own bits, so moving between two
+ * set values can still add or drop containment — size and its two axes change the box's intrinsic
+ * size, layout and paint make it a containing block, style scopes counters and quotes; `will-change`
+ * promises a list, and a different promise is a different effect; the rest are on or off.
+ */
+const CONTAINMENT_BITS = P.CONTAIN_SIZE | P.CONTAIN_LAYOUT | P.CONTAIN_STYLE | P.CONTAIN_PAINT |
+  P.CONTAIN_INLINE_SIZE | P.CONTAIN_BLOCK_SIZE;
+
+function containmentEffect(p: number, v: number, u: number): number {
+  if (p === P.P_CONTAIN) return v & CONTAINMENT_BITS;
+  if (p === P.P_WILL_CHANGE) return v;
+  return v !== INITIAL_V[p] || u !== INITIAL_U[p] ? 1 : 0;
+}
+
+/** The family's effect before this update wrote anything, so the change can be seen afterwards. */
+const cbBefore = new Int32Array(CONTAINING_BLOCK_PROPS.length);
+
 /**
  * Advances one element's transitions and animations and writes the values they show over the
  * cascade. Returns false when nothing is left to update. `propagate` asks for another style pass
  * when an inherited property moved, so the element's descendants follow it.
  */
 function updateElement(el: Element, st: AnimState, propagate: boolean): boolean {
-  const out: Value[] = [];
+  outBegin();
+  for (let i = 0; i < CONTAINING_BLOCK_PROPS.length; i++) {
+    cbBefore[i] = containmentEffect(CONTAINING_BLOCK_PROPS[i], el.sv[CONTAINING_BLOCK_PROPS[i]], el.su[CONTAINING_BLOCK_PROPS[i]]);
+  }
   for (const t of st.trans) {
     const local = clock - t.start - t.delay;
     if (local < 0) {
-      addValue(out, t.p, t.fromV, t.fromU);
+      addValue(t.p, t.fromV, t.fromU);
     } else if (local >= t.dur) {
       // A frame that skipped the whole active phase still reports its start, then its end.
       if (!t.started) {
         t.started = true;
         queue("transitionstart", el, P.PROPERTY_NAMES[t.p], "", 0);
       }
-      addValue(out, t.p, t.toV, t.toU);
+      addValue(t.p, t.toV, t.toU);
       t.done = true;
       queue("transitionend", el, P.PROPERTY_NAMES[t.p], "", t.dur);
     } else {
@@ -1744,7 +1864,7 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
         queue("transitionstart", el, P.PROPERTY_NAMES[t.p], "", 0);
       }
       const mixed = transitionValue(el, t, el.sv[P.P_COLOR]);
-      addValue(out, t.p, mixed[0], mixed[1]);
+      addValue(t.p, mixed[0], mixed[1]);
     }
   }
   for (let i = st.trans.length - 1; i >= 0; i--) {
@@ -1767,7 +1887,7 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
       const total = a.iter < 0 ? -1 : a.dur * a.iter;
       if (local < 0) {
         // Before its delay: only a backwards fill shows anything.
-        if (a.fill === P.AF_BACKWARDS || a.fill === P.AF_BOTH) applyKeyframes(a, directed(a.dir, 0, 0), el, out);
+        if (a.fill === P.AF_BACKWARDS || a.fill === P.AF_BOTH) applyKeyframes(a, directed(a.dir, 0, 0), el);
         continue;
       }
       if (total >= 0 && local >= total) {
@@ -1781,7 +1901,7 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
         const held = a.handle;
         a.handle = null;
         settle(held);
-        if (a.fill === P.AF_FORWARDS || a.fill === P.AF_BOTH) applyKeyframes(a, endProgress(a), el, out);
+        if (a.fill === P.AF_FORWARDS || a.fill === P.AF_BOTH) applyKeyframes(a, endProgress(a), el);
         continue;
       }
       // The active phase.
@@ -1798,9 +1918,9 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
         if (iter > 0 && a.lastIter >= 0) queue("animationiteration", el, "", animNames.name(a.name), iter * a.dur);
         a.lastIter = iter;
       }
-      applyKeyframes(a, directed(a.dir, iter, frac), el, out);
+      applyKeyframes(a, directed(a.dir, iter, frac), el);
     } else {
-      if (a.fill === P.AF_FORWARDS || a.fill === P.AF_BOTH) applyKeyframes(a, endProgress(a), el, out);
+      if (a.fill === P.AF_FORWARDS || a.fill === P.AF_BOTH) applyKeyframes(a, endProgress(a), el);
     }
   }
 
@@ -1811,18 +1931,29 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
   // A value that only moves how the box is composited leaves its style and layout alone: the
   // frame updates the recorded layer instead of painting the page again (compositor.ts).
   let compositorOnly = true;
+  // A value that only changes what the box paints moves no box: the frame repaints the box and
+  // leaves layout alone, as a colour write from script does.
+  let movesLayout = false;
   const moved = (p: number): void => {
     changed = true;
-    if (!isCompositorProperty(p)) compositorOnly = false;
+    if (!isCompositorProperty(p)) {
+      compositorOnly = false;
+      // The paint-only table leaves out what descendants read from the box; the containing-block
+      // family among those is decided by the effect comparison below, so a filter that stays set
+      // is free.
+      if (!paintOnlyProp(p) && CONTAINING_BLOCK_PROPS.indexOf(p) < 0) movesLayout = true;
+    }
     if (P.INHERITED.indexOf(p) >= 0) inherited = true;
   };
-  for (const x of out) {
-    if (el.sv[x.p] !== x.v || el.su[x.p] !== x.u) moved(x.p);
+  const count = outState.count;
+  const stamp = outState.stamp;
+  for (let i = 0; i < count; i++) {
+    const p = outP[i];
+    if (el.sv[p] !== outV[i] || el.su[p] !== outU[i]) moved(p);
   }
   for (const p of st.props) {
-    let kept = false;
-    for (const x of out) if (x.p === p) kept = true;
-    if (!kept && (el.sv[p] !== st.base[p] || el.su[p] !== st.baseU[p])) {
+    if (outSeen[p] === stamp) continue;
+    if (el.sv[p] !== st.base[p] || el.su[p] !== st.baseU[p]) {
       el.sv[p] = st.base[p];
       el.su[p] = st.baseU[p];
       moved(p);
@@ -1831,14 +1962,29 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
   st.props.length = 0;
   // An animated value can be a font setting, so the node's remembered run goes with it.
   el.featValid = false;
-  for (const x of out) {
-    el.sv[x.p] = x.v;
-    el.su[x.p] = x.u;
-    if (st.props.indexOf(x.p) < 0) st.props.push(x.p);
+  for (let i = 0; i < count; i++) {
+    const p = outP[i];
+    el.sv[p] = outV[i];
+    el.su[p] = outU[i];
+    st.props.push(p);
   }
   if (changed) {
+    for (let i = 0; i < CONTAINING_BLOCK_PROPS.length; i++) {
+      const p = CONTAINING_BLOCK_PROPS[i];
+      if (containmentEffect(p, el.sv[p], el.su[p]) !== cbBefore[i]) {
+        movesLayout = true;
+        compositorOnly = false;
+        break;
+      }
+    }
     if (compositorOnly) {
       invalidateComposite(el);
+    } else if (!movesLayout) {
+      // A paint-only frame still has to cover what it painted before: with incremental layout the
+      // box's own bounds are the damage; without it the frame repaints the page, as the layout
+      // branch below does, so a shadow or outline that shrinks leaves no pixels behind.
+      if (incremental.on) markPaintDirty(el);
+      else markFullPaint();
     } else {
       dirty.layout = true;
       // A box that moved paints its own bounds; with incremental layout the boxes after it are

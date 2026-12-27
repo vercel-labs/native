@@ -23,7 +23,8 @@ body { margin: 0; background: #fff; }
 
 const SCRIPT = `
 function log(s: string): void { console.log(s); }
-function name(t: EventTarget | null): string {
+// target is a node, the window or a plain event target here, as the dispatch path carries it.
+function name(t: EventTarget | Node | Window | null): string {
   return t instanceof Element ? t.tagName.toLowerCase() + "#" + t.id : "none";
 }
 const pad = document.getElementById("pad")!;

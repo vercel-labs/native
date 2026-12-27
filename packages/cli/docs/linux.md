@@ -35,6 +35,10 @@ $ sudo apt-get install build-essential clang pkg-config libcairo2-dev libfreetyp
     libasound2-dev libsqlite3-dev libegl-dev libgl-dev
 ```
 
+The Vulkan backend's headers (`libvulkan-dev`) are optional: with them the host builds its GPU
+renderer, without them it builds the Cairo paths it has always had. `libvulkan.so.1` is opened at
+run time when a window opens, never linked.
+
 The `.deb` names no `Depends` because the library package names differ across distributions;
 install them with the package, or let your distribution's packaging add the right names.
 

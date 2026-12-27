@@ -24,9 +24,11 @@ const SCRIPT = `
 function log(s: string): void { console.log(s); }
 const t = document.getElementById("t") as HTMLTextAreaElement;
 t.addEventListener("input", () => log("input " + JSON.stringify(t.value) + " " + t.selectionStart + "," + t.selectionEnd));
-// A browser puts the caret at 0 when a never-focused textarea takes focus, and setting the value
-// of the focused field then puts the caret after it (Chrome, measured).
+// A browser puts the caret at 0 when a never-focused textarea takes focus. Writing the value it
+// already holds is a no-op that leaves the caret there (WPT defaultSelection), so clear it first:
+// a write that really changes the value puts the caret after the text (Chrome, measured).
 t.focus();
+t.value = "";
 t.value = "ab\\ncd";
 log("start " + JSON.stringify(t.value) + " " + t.selectionStart + "," + t.selectionEnd);
 log("focused " + String(document.activeElement === t));

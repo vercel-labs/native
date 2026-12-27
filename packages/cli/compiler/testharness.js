@@ -81,10 +81,20 @@ function __hRun(t, fn, args) {
   __hCurrent = t;
   // A test's function runs with the test as `this`, so `this.add_cleanup(...)` works, as in the
   // real harness. A step function registered as a listener gets the listener's own arguments (the
-  // event); a test function gets the test.
+  // event); a test function gets the test. A step registered with no function at all runs nothing
+  // and still finishes its test, as `onload = t.step_func_done()` asks. A callable without
+  // Function.prototype.call, as scriptc can compile one, runs as a plain call.
   try {
-    if (args === undefined) fn.call(t, t);
-    else fn.apply(t, args);
+    if (fn === undefined || fn === null) {
+      // Nothing to run.
+    } else {
+      // The listener's arguments when there are any, else the test itself, which is what a test
+      // function gets. A callable compiled without Function.prototype.apply still takes them, as a
+      // plain call through the real apply does.
+      var runArgs = args === undefined ? [t] : args;
+      if (typeof fn.apply === "function") fn.apply(t, runArgs);
+      else Function.prototype.apply.call(fn, t, runArgs);
+    }
   } catch (e) { t._fail(e); }
   __hCurrent = prev;
 }
@@ -262,6 +272,11 @@ __hActions.prototype.__tickFor = function (slot) {
   }
   return cur;
 };
+__hActions.prototype.addPointer = function (pointerType) {
+  // The runtime has one pointer stream; a named pointer joins it rather than starting a second.
+  void pointerType;
+  return this;
+};
 __hActions.prototype.addTick = function () {
   this.tick++;
   if (this.ticks[this.tick] === undefined) this.ticks[this.tick] = {};
@@ -327,6 +342,64 @@ __hActions.prototype.send = function () {
   return test_driver.action_sequence(this.serialize());
 };
 
+function EventWatcher(test, watchedNode, eventTypes, timeoutPromise) {
+  if (typeof eventTypes === "string") eventTypes = [eventTypes];
+  var waitingFor = null;
+  var recordedEvents = null;
+  var eventHandler = test.step_func(function (evt) {
+    assert_true(!!waitingFor, "Not expecting event, but got " + evt.type + " event");
+    assert_equals(evt.type, waitingFor.types[0],
+      "Expected " + waitingFor.types[0] + " event, but got " + evt.type + " event instead");
+    if (Array.isArray(recordedEvents)) recordedEvents.push(evt);
+    if (waitingFor.types.length > 1) {
+      waitingFor.types.shift();
+      return;
+    }
+    var resolveFunc = waitingFor.resolve;
+    waitingFor = null;
+    var result = recordedEvents || evt;
+    recordedEvents = null;
+    resolveFunc(result);
+  });
+  for (var i = 0; i < eventTypes.length; i++) watchedNode.addEventListener(eventTypes[i], eventHandler, false);
+  function stopWatching() {
+    for (var j = 0; j < eventTypes.length; j++) watchedNode.removeEventListener(eventTypes[j], eventHandler, false);
+  }
+  this.stop_watching = stopWatching;
+  // The listeners belong to the test that made the watcher: remove them when it finishes, so a
+  // later event on a shared target cannot fail a test that had passed.
+  if (typeof test.add_cleanup === "function") test.add_cleanup(stopWatching);
+  this.wait_for = function (types, options) {
+    if (waitingFor !== null) return Promise.reject(new Error("Already waiting for an event"));
+    if (typeof types === "string") types = [types];
+    recordedEvents = options !== undefined && options !== null && options.record === "all" ? [] : null;
+    return new Promise(function (resolve) {
+      var mine = { types: types.slice(), resolve: resolve };
+      waitingFor = mine;
+      // A timeoutPromise handed to the watcher bounds the wait: when it settles first, the events
+      // never came, which is a failure unless none were expected.
+      if (typeof timeoutPromise === "function") {
+        timeoutPromise().then(function () {
+          if (waitingFor === null || waitingFor !== mine) return;
+          var missing = mine.types.slice();
+          var result = recordedEvents;
+          recordedEvents = null;
+          waitingFor = null;
+          // The wait settles whether the events came or not, so the test that made the watcher is
+          // never left pending; a timeout fails that test — the one the watcher was made for —
+          // rather than an implicit one, even though this runs outside any of its steps.
+          if (missing.length > 0) {
+            var report = function () { assert_true(false, "Timed out waiting for " + missing.join(", ")); };
+            if (test !== undefined && test !== null) __hRun(test, report);
+            else report();
+          }
+          resolve(result);
+        });
+      }
+    });
+  };
+}
+
 var test_driver = {
   get_computed_role: function (element) {
     return Promise.resolve(accessibleNode(element).role);
@@ -380,6 +453,18 @@ var test_driver = {
     __nativeSendKeys(element, keys);
     return Promise.resolve();
   },
+  // Permission overrides are a browser-driver feature; this environment grants nothing, so the
+  // call is accepted and answered without changing what the page may do.
+  set_permission: function (descriptor, state, origin) {
+    void descriptor;
+    void state;
+    void origin;
+    return Promise.resolve();
+  },
+  set_permissions: function (descriptors) {
+    void descriptors;
+    return Promise.resolve();
+  },
   action_sequence: function (actions) { return __hRunActions(actions === undefined ? [] : actions); },
   get_computed_accessibility_tree: function (element) {
     var a = accessibleNode(element);
@@ -397,11 +482,16 @@ function test_timeout() { return 10000; }
 function test_set_timeout(ms) { void ms; }
 function step_timeout(fn, ms) { setTimeout(fn, ms === undefined ? 0 : ms); return 0; }
 
+// The listener a page or a WPT utility registers on an object for one event, in the bubbling phase.
+function on_event(object, event, callback) {
+  object.addEventListener(event, callback, false);
+}
+
 // A completion function a page may hand to an event listener or a timer: run, then finish the test.
 function step_func(fn) {
   return function () {
     if (__hCurrent !== null) __hRun(__hCurrent, fn, arguments);
-    else fn.apply(this, arguments);
+    else if (fn !== undefined && fn !== null) fn.apply(this, arguments);
   };
 }
 function step_func_done(fn) {
@@ -424,14 +514,22 @@ function test(fn, name) {
   return t;
 }
 
-function async_test(fn, name) {
-  // WPT's form also allows async_test("name") when the test is driven by a listener it
-  // registers later, so a string first argument is the name and there is no test function.
-  if (typeof fn !== "function" && fn !== undefined && fn !== null) {
-    name = fn;
+function async_test(fn, name, properties) {
+  // WPT's forms: async_test(test_fn, "name", {timeout}) when a function starts the test,
+  // async_test("name") and async_test("name", {timeout}) when a listener the test registers later
+  // drives it, and async_test(undefined, "name") for the same with the function slot left empty.
+  if (typeof fn !== "function") {
+    if (typeof name === "object" && name !== null) {
+      properties = name;
+      name = fn;
+    } else if (fn !== undefined && fn !== null) {
+      properties = name;
+      name = fn;
+    }
     fn = undefined;
   }
-  var t = __hTest(name === undefined ? ((fn !== undefined && fn !== null && fn.name) || "async_test") : String(name), false);
+  var optional = properties !== undefined && properties !== null && properties.optional === true;
+  var t = __hTest(name === undefined ? ((fn !== undefined && fn !== null && fn.name) || "async_test") : String(name), optional);
   __hPending++;
   if (fn !== undefined && fn !== null) __hRun(t, fn);
   return t;
@@ -547,6 +645,60 @@ function assert_array_equals(a, b, message) {
   if (ok) for (var i = 0; i < a.length; i++) if (!__hSame(a[i], b[i])) { ok = false; break; }
   if (!ok) __hFail("assert_array_equals", a, b, message);
 }
+function assert_array_approx_equals(actual, expected, epsilon, message) {
+  if (actual === null || actual === undefined || expected === null || expected === undefined ||
+    actual.length !== expected.length) {
+    __hFail("assert_array_approx_equals", actual, expected, message);
+    return;
+  }
+  for (var i = 0; i < actual.length; i++) {
+    // A missing element, or one that isn't a number, is not within any epsilon of its pair.
+    if (typeof actual[i] !== "number" || !(Math.abs(actual[i] - expected[i]) <= epsilon)) {
+      __hFail("assert_array_approx_equals", actual[i], expected[i], message);
+      return;
+    }
+  }
+}
+// The value has to match one of the expected ones: an assertion that fails its trial marks nothing,
+// so a later trial still passes the test. WPT's version reads the same way, through a throw. The
+// arguments after the expected ones go to each trial, as `assert_any(assert_approx_equals, v, [a],
+// epsilon, message)` passes them.
+function assert_any(assert_func, actual, expected_array) {
+  var extra = [];
+  for (var k = 3; k < arguments.length; k++) extra.push(arguments[k]);
+  // Outside a step the assertion still belongs to the page's single test, as WPT's harness has it.
+  var t = __hCurrent !== null ? __hCurrent : __hImplicitTest;
+  var real = t === null ? null : t._fail;
+  var failed = false;
+  var passed = false;
+  if (t !== null) t._fail = function () { failed = true; };
+  try {
+    for (var i = 0; i < expected_array.length; i++) {
+      failed = false;
+      try {
+        assert_func.apply(null, [actual, expected_array[i]].concat(extra));
+      } catch (e) {
+        failed = true;
+      }
+      if (!failed) {
+        passed = true;
+        break;
+      }
+    }
+  } finally {
+    if (t !== null) t._fail = real;
+  }
+  if (!passed) {
+    var message;
+    for (var j = extra.length - 1; j >= 0; j--) {
+      if (typeof extra[j] === "string") {
+        message = extra[j];
+        break;
+      }
+    }
+    __hFail("assert_any", actual, expected_array, message);
+  }
+}
 function assert_object_equals(a, b, message) {
   if (format_value(a) !== format_value(b)) __hFail("assert_object_equals", a, b, message);
 }
@@ -589,6 +741,19 @@ function assert_does_not_throw(fn, message) {
   try { fn(); } catch (e) { __hFail("assert_does_not_throw", String(e), "no exception", message); }
 }
 function assert_idl_attribute(obj, name, message) { if (!(name in obj)) __hFail("assert_idl_attribute", name, "a member", message); }
+// The property has to come from the prototype chain, not from the object itself.
+function assert_inherits(object, property_name, message) {
+  // A primitive has no prototype chain to look through, and `"x" in 42` throws where this asserts.
+  if ((typeof object !== "object" || object === null) && typeof object !== "function") {
+    __hFail("assert_inherits", object, "an object", message);
+    return;
+  }
+  if (Object.prototype.hasOwnProperty.call(object, property_name)) {
+    __hFail("assert_inherits", property_name, "a property of the prototype chain", message);
+    return;
+  }
+  if (!(property_name in object)) __hFail("assert_inherits", property_name, "an inherited property", message);
+}
 function assert_own_property(obj, name, message) {
   if (!Object.prototype.hasOwnProperty.call(obj, name)) __hFail("assert_own_property", name, "an own property", message);
 }
@@ -639,6 +804,15 @@ function generate_tests(make_test, tests) {
     var args = row.slice(1);
     test(function () { make_test.apply(null, args); }, String(row[0]));
   }
+}
+// WPT's subset utility: a query string can select the tests that carry one key. A page here runs
+// every test, so the key names the subset and the call runs the test it was given.
+function subsetTestByKey(key, testFunc) {
+  void key;
+  if (typeof testFunc !== "function") return null;
+  var args = [];
+  for (var i = 2; i < arguments.length; i++) args.push(arguments[i]);
+  return testFunc.apply(null, args);
 }
 function garbageCollect() { }
 

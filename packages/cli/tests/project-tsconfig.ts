@@ -1,6 +1,7 @@
 // An app without a tsconfig of its own gets one in .native naming the entry as the project, so
 // scriptc reads the packages copied beside it as dependencies rather than as the app's own
-// sources. An app that has a tsconfig keeps it.
+// sources. An app that has a tsconfig keeps it; the build's config extends it, carrying its
+// paths and the @native/features mapping into the build directory.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -56,10 +57,14 @@ if (existsSync(generated)) {
 
 // --- An app with its own tsconfig ------------------------------------------------------------
 
-const own = app("own", JSON.stringify({ compilerOptions: { strictNullChecks: true } }));
+const ownText = JSON.stringify({ compilerOptions: { strictNullChecks: true } });
+const own = app("own", ownText);
 const built2 = build(own);
 check("an app with its own tsconfig builds", built2.status === 0, built2.stderr.slice(-600));
-check("its tsconfig is not replaced", !existsSync(join(own, ".native", "tsconfig.json")));
+check("its tsconfig is not replaced", readFileSync(join(own, "tsconfig.json"), "utf8") === ownText);
+const ownGenerated = join(own, ".native", "tsconfig.json");
+check("the build's tsconfig extends the app's", existsSync(ownGenerated) &&
+  JSON.parse(readFileSync(ownGenerated, "utf8")).extends === "../tsconfig.json");
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

@@ -1,7 +1,7 @@
 // Keyboard input: key events, focus cycling and text-field editing.
 
 import * as P from "../../shared/props.ts";
-import { Node, Element, HTMLButtonElement, HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement, InputEvent, KeyboardEvent, document, dispatch, trusted, implicitSubmit, markPaintDirty, invalidatePaint, focusState, setFocus, noteInput, noteUserActivation, dismissPopover, openSelectMenu, controlKind, rangeSpec, setRangeValue, CONTROL_NONE, CONTROL_RANGE, inDisabledFormControl, dateKind, dateSegments, dateTypeText, dateStepActive, dateMoveActive, dateClearActive, dateSetActive, editingHostFor } from "../dom.ts";
+import { Node, Element, HTMLButtonElement, HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement, InputEvent, KeyboardEvent, document, dispatch, trusted, implicitSubmit, markPaintDirty, invalidatePaint, focusState, setFocus, noteInput, noteUserActivation, requestClose, openSelectMenu, controlKind, rangeSpec, setRangeValue, CONTROL_NONE, CONTROL_RANGE, inDisabledFormControl, dateKind, dateSegments, dateTypeText, dateStepActive, dateMoveActive, dateClearActive, dateSetActive, editingHostFor } from "../dom.ts";
 import { deleteTextIn, insertTextInto, moveCaretIn, selectHost } from "../editable.ts";
 import { datePickerKey, closeDatePicker } from "../date-picker.ts";
 import { focusgroupBehavior, moveInSegment, rememberSegmentItem, segmentFor, segmentStop } from "./focusgroup.ts";
@@ -469,9 +469,10 @@ export function keyDown(code: number, mods: number, text: string, repeat: boolea
       }
     }
   }
-  // Escape is the open auto popover's light dismiss; a cancelled keydown never gets here.
+  // Escape is a close request: the topmost modal dialog (which may cancel it) or open auto
+  // popover takes it; a cancelled keydown never gets here.
   if (code === KEY_ESCAPE) {
-    dismissPopover();
+    requestClose();
     return;
   }
   // Enter or Space on a focused button clicks it, as a browser does.

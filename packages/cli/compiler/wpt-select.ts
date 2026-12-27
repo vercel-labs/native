@@ -7,6 +7,7 @@
 // least fifteen pages per directory (or all of them when a directory has fewer) with the rest
 // chosen by the SHA-256 of the page's path, so every run picks the same pages.
 
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 
 /** `--shard i/n`, with `index` zero-based. */
@@ -38,6 +39,38 @@ export function parseSmoke(spec: string | undefined): number | null {
   if (!Number.isFinite(fraction) || fraction <= 0 || fraction > 1)
     throw new Error(`--smoke takes a fraction above 0 and at most 1, as 0.2; got ${JSON.stringify(spec)}`);
   return fraction;
+}
+
+/**
+ * The pages the base branch's committed results mark `skip`. A pull-request smoke sample leaves
+ * them out: they were never expected to run on this platform, and running one can error for
+ * reasons the pull request cannot affect. The list comes from the base commit, never the pull
+ * request's tree; a missing or empty base answers nothing, and the sample then includes them as
+ * before.
+ */
+export function baseSkipPages(baseRef: string | undefined, cwd = process.cwd()): Set<string> {
+  if (typeof baseRef !== "string" || baseRef === "" || baseRef.startsWith("-")) return new Set();
+  if (spawnSync("git", ["check-ref-format", "--branch", baseRef]).status !== 0) return new Set();
+  const git = (args: string[]): string | null => {
+    const run = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    return run.status === 0 && run.error === undefined ? run.stdout : null;
+  };
+  const rev = `origin/${baseRef}`;
+  if (git(["rev-parse", "--verify", "--quiet", rev]) === null) return new Set();
+  const out = git(["show", `${rev}:packages/cli/wpt/results.json`]);
+  if (out === null || out.trim() === "") return new Set();
+  try {
+    const data = JSON.parse(out);
+    const results = Array.isArray(data) ? data : data.results;
+    if (!Array.isArray(results)) return new Set();
+    return new Set(
+      results
+        .filter((result) => result?.status === "skip" && typeof result.path === "string")
+        .map((result) => result.path as string),
+    );
+  } catch {
+    return new Set();
+  }
 }
 
 /** The longest configured directory that holds `path`, else the path's own directory. */

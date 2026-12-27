@@ -30,14 +30,14 @@ writeFileSync(stub, `#!/bin/sh\nprintf '%s' "$NODE_OPTIONS" > ${JSON.stringify(r
 chmodSync(stub, 0o755);
 
 /** Builds the app with the stub compiler and returns the NODE_OPTIONS it was given. */
-function recordHeap(preset: string | undefined): string {
+async function recordHeap(preset: string | undefined): Promise<string> {
   const previousScriptc = process.env["NATIVE_SCRIPTC"];
   const previousOptions = process.env["NODE_OPTIONS"];
   process.env["NATIVE_SCRIPTC"] = stub;
   if (preset === undefined) delete process.env["NODE_OPTIONS"];
   else process.env["NODE_OPTIONS"] = preset;
   try {
-    build(dir, join(dir, "out", "heap"));
+    await build(dir, join(dir, "out", "heap"));
   } catch {
     // The stub refuses; what it recorded is the point of the run.
   } finally {
@@ -53,12 +53,12 @@ function recordHeap(preset: string | undefined): string {
   }
 }
 
-const chosen = recordHeap(undefined);
+const chosen = await recordHeap(undefined);
 const m = /--max-old-space-size=(\d+)/.exec(chosen);
 check("the compiler is given a heap", m !== null, JSON.stringify(chosen));
 check("the heap is a large one", m !== null && Number(m[1]) >= 2048 && Number(m[1]) <= 8192, chosen);
 
-const preset = recordHeap("--max-old-space-size=1234");
+const preset = await recordHeap("--max-old-space-size=1234");
 check("a heap the environment chose is kept", /--max-old-space-size=1234/.test(preset), JSON.stringify(preset));
 check("no second heap is added to it", (preset.match(/--max-old-space-size/g) ?? []).length === 1, JSON.stringify(preset));
 

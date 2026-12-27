@@ -16,7 +16,9 @@ function nameList(value: string): string[] | null {
   const words = value.trim().split(/\s+/);
   const out: string[] = [];
   for (const w of words) {
-    if (!/^-?[A-Za-z_][A-Za-z0-9_-]*$/.test(w) || RESERVED.indexOf(w.toLowerCase()) >= 0) return null;
+    // A name is a custom-ident, and one that starts with "--" is one of those: the double dash
+    // reserves property names, not the identifiers a value may carry.
+    if (!/^(--|-?[A-Za-z_])[A-Za-z0-9_-]*$/.test(w) || RESERVED.indexOf(w.toLowerCase()) >= 0) return null;
     if (out.indexOf(w) < 0) out.push(w);
   }
   return out.length > 0 ? out : null;
