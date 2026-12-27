@@ -3269,12 +3269,15 @@ function runStreaming(command: string, args: string[], env: NodeJS.ProcessEnv | 
     let child;
     try {
       // The options are a literal here: the CLI is compiled by scriptc, which reads the call's
-      // shape at compile time (SC2020). `batch` is set only for a Windows batch shim, whose
-      // command line cmd must see verbatim.
+      // shape at compile time (SC2020). `batch` is set only for a Windows batch shim, whose tokens
+      // the caller quotes and passes through the command processor as written. The shim cannot be
+      // started without a shell, and `windowsVerbatimArguments` used to carry that line: a
+      // scriptc-built binary refuses the option because its launch always quotes arguments, so the
+      // shell runs the line and every token is quoted once, by the caller.
       child = spawn(command, args, {
         stdio: ["ignore", "pipe", "pipe"],
         env: env === undefined ? process.env : { ...process.env, ...env },
-        windowsVerbatimArguments: batch,
+        shell: batch,
       });
     } catch (error) {
       resolve({ status: null, stdout: "", stderr: "", error: error as Error });
@@ -3321,11 +3324,11 @@ export async function runScriptc(args: string[], env?: NodeJS.ProcessEnv,
   // spawnSync had to be given a maxBuffer well above its 1 MB default to keep them; this reader
   // streams and keeps every line, so nothing is truncated at any size.
   if (isBatchShim(scriptcPath)) {
-    // cmd strips the first and last quote of a /c line that starts with one, so the line carries a
-    // wrapping pair of its own: without it the trailing arguments are cut off and the compiler
-    // sees no command at all.
-    const command = '"' + [batchQuote(scriptcPath), ...args.map(batchQuote)].join(" ") + '"';
-    return runStreaming(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", command], env, onTiming, true);
+    // The shim runs through the command processor with every token quoted here, because a path
+    // with a space in it would otherwise arrive split in two. Passing that line as one argument
+    // asked the runtime to keep it as written (`windowsVerbatimArguments`), which a scriptc-built
+    // binary refuses: its launch always quotes arguments itself.
+    return runStreaming(batchQuote(scriptcPath), args.map(batchQuote), env, onTiming, true);
   }
   return runStreaming(scriptcPath, args, env, onTiming);
 }
