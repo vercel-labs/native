@@ -39,7 +39,8 @@ static size_t gl_pixel_bytes(double format, double type) {
     case 0x8363: /* UNSIGNED_SHORT_5_6_5 */
       return (unsigned)format == 0x1907u ? 2u : 0u;
     case 0x8033: /* UNSIGNED_SHORT_4_4_4_4 */ case 0x8034: /* UNSIGNED_SHORT_5_5_5_1 */
-      return (unsigned)format == 0x1908u ? 4u : 0u;
+      // Both pack a whole RGBA pixel into one 16-bit value: two bytes, not four.
+      return (unsigned)format == 0x1908u ? 2u : 0u;
     case 0x8368: /* UNSIGNED_INT_2_10_10_10_REV */
       return (unsigned)format == 0x1908u || (unsigned)format == 0x8D99u ? 4u : 0u;
     case 0x8C3E: /* UNSIGNED_INT_5_9_9_9_REV */
@@ -97,7 +98,10 @@ static int gl_upload_fits(double width, double height, double depth, double form
   double row_length = u->row_length > 0u ? (double)u->row_length : width;
   double image_height = u->image_height > 0u ? (double)u->image_height : height;
   double skip_rows = (double)u->skip_rows, skip_pixels = (double)u->skip_pixels;
-  double skip_images = (double)u->skip_images;
+  // UNPACK_SKIP_IMAGES moves a 3D upload's start past whole source images. A 2D upload reads the
+  // one image it names, and the driver ignores the skip there, so counting it would refuse a valid
+  // 2D upload whose view is only as long as its rows.
+  double skip_images = depth > 1.0 ? (double)u->skip_images : 0.0;
   // The rows the region skips inside its source image are counted, not waved through: a desktop
   // driver does not enforce the WebGL rule that a region past its image's bottom is an error
   // before it reads, so a view that cannot cover the rows below the skip must be refused here.

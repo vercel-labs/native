@@ -64,11 +64,20 @@ int main(void) {
   ok(!gl_upload_fits(4, 2, 1, 0x1908, 0x1401, 79u, &skipped), "a region past its source image is refused");
   ok(gl_upload_fits(4, 2, 1, 0x1908, 0x1401, 80u, &skipped), "a region past its source image fits its count");
 
+  const GlUnpack tight_2d = gl_unpack_tight();
   // A skipped image moves the start on by whole source images: two images of 2x2 RGBA8.
   GlUnpack images = gl_unpack_tight();
   images.skip_images = 1u;
   ok(gl_upload_fits(2, 2, 2, 0x1908, 0x1401, 48u, &images), "a skipped image fits the view it needs");
   ok(!gl_upload_fits(2, 2, 2, 0x1908, 0x1401, 47u, &images), "a view short of the skipped image is refused");
+  // A 2D upload reads the one image it names and the driver ignores the skip, so a leftover
+  // UNPACK_SKIP_IMAGES must not lengthen what its view has to cover: 2x2 RGBA8 is 16 bytes.
+  ok(gl_upload_fits(2, 2, 1, 0x1908, 0x1401, 16u, &images), "a 2D upload ignores the skipped image");
+  ok(!gl_upload_fits(2, 2, 1, 0x1908, 0x1401, 15u, &images), "a 2D view short of its rows is refused");
+
+  // The packed 16-bit RGBA types carry a whole pixel in one 16-bit value: two bytes, not four.
+  ok(gl_upload_fits(2, 2, 1, 0x1908, 0x8033, 8u, &tight_2d), "UNSIGNED_SHORT_4_4_4_4 counts two bytes a pixel");
+  ok(gl_upload_fits(2, 2, 1, 0x1908, 0x8034, 8u, &tight_2d), "UNSIGNED_SHORT_5_5_5_1 counts two bytes a pixel");
 
   // The alignment pads every row but the last: 3 RGB8 pixels a row pad 9 to 12.
   GlUnpack aligned = gl_unpack_tight();

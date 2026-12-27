@@ -130,7 +130,8 @@ function pixelBytes(format: number, type: number): number {
     case 0x8363 /* UNSIGNED_SHORT_5_6_5 */:
       return format === 0x1907 ? 2 : 0;
     case 0x8033 /* UNSIGNED_SHORT_4_4_4_4 */: case 0x8034 /* UNSIGNED_SHORT_5_5_5_1 */:
-      return format === 0x1908 ? 4 : 0;
+      // Both pack a whole RGBA pixel into one 16-bit value: two bytes, not four.
+      return format === 0x1908 ? 2 : 0;
     case 0x8368 /* UNSIGNED_INT_2_10_10_10_REV */:
       return format === 0x1908 || format === 0x8D99 /* RGBA_INTEGER */ ? 4 : 0;
     case 0x8C3E /* UNSIGNED_INT_5_9_9_9_REV */:
@@ -2649,6 +2650,10 @@ export class WebGL2RenderingContext {
   }
 
   private noteIndexedBinding(target: number, index: number, buffer: WebGLBuffer | null): void {
+    // BindBufferBase and BindBufferRange also bind the buffer to the target's generic binding
+    // point, so a later getBufferSubData (or a data upload) reads the buffer just bound rather
+    // than whichever bindBuffer left there before.
+    this.bufferBindings.set(target, buffer);
     let byIndex = this.indexedBindings.get(target);
     if (byIndex === undefined) {
       byIndex = new Map();
