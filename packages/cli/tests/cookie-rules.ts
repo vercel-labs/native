@@ -5,10 +5,12 @@
 
 import {
   MAX_COOKIE_BYTES,
+  MAX_TOTAL,
   cookieAllowedFor,
   defaultPath,
   domainMatches,
   isPublicSuffix,
+  oldestCookie,
   parseCookieDate,
   parseCookieUrl,
   parseSetCookie,
@@ -155,6 +157,21 @@ check("a plain response stores a cookie whose path does not overlap",
   mayStoreCookie({ ...cookie("/deep/ab", "lax") }, [{ ...cookie("/deep/a", "lax"), secure: true }], plainAt));
 check("a non-secure cookie is replaced either way", mayStoreCookie(cookie("/", "lax"), [cookie("/", "lax")], plainAt));
 check("a new cookie is stored beside the jar", mayStoreCookie(cookie("/", "lax"), [], plainAt));
+
+// --- The jar's total bound: over MAX_TOTAL, the oldest cookies go, so a wildcard's many names
+// can't grow the jar (and the work each request does scanning it) without bound.
+const many = (count: number) => Array.from({ length: count }, (_, i) => ({ ...cookie("/", "lax"), name: "n" + i, created: i + 1 }));
+let fullJar = many(MAX_TOTAL + 3);
+while (fullJar.length > MAX_TOTAL) {
+  const oldest = oldestCookie(fullJar);
+  if (oldest === null) break;
+  fullJar = fullJar.filter((held) => held !== oldest);
+}
+check("the oldest cookie is the one a full jar drops", oldestCookie(many(3))?.name === "n0");
+check("an empty jar has nothing to drop", oldestCookie([]) === null);
+check("an over-full jar keeps its newest MAX_TOTAL cookies",
+  fullJar.length === MAX_TOTAL && fullJar[0].name === "n3" && fullJar[fullJar.length - 1].name === "n" + (MAX_TOTAL + 2));
+check("the total bound is Chrome's 3300", MAX_TOTAL === 3300);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

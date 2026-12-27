@@ -289,6 +289,9 @@ function connectWithJar(this: any): void {
     this.fail("", 1006);
     return;
   }
+  // The runtime's handshake keeps the request here: a close() while the connection is still
+  // opening destroys it, so the socket doesn't linger after the page let the connection go.
+  this.req = req;
   req.on("upgrade", (res: any, socket: any, head: any) => {
     const raw = res === null || res === undefined || res.headers === undefined ? undefined : res.headers["set-cookie"];
     const list: string[] = [];

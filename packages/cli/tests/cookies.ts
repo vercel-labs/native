@@ -49,6 +49,12 @@ function handler(req: http.IncomingMessage, res: http.ServerResponse): void {
       return;
     }
     case "/expire": echo({ "Set-Cookie": "sid=; Max-Age=0; Path=/" }); return;
+    case "/expire-epoch": echo({ "Set-Cookie": "sid=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/" }); return;
+    case "/pending": {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ closed: pendingClosed }));
+      return;
+    }
     case "/ws-seen": {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ cookie: wsSeen }));
@@ -65,21 +71,45 @@ function handler(req: http.IncomingMessage, res: http.ServerResponse): void {
 
 /** The Cookie header the last WebSocket handshake carried, for the app to read back. */
 let wsSeen = "";
+/** Whether a server that never answered a handshake saw its socket close. */
+let pendingClosed = false;
 
 const serverA = http.createServer(handler);
 const serverB = http.createServer(handler);
 // A WebSocket handshake: answer with the accept the RFC computes, record the Cookie it carried,
 // and set a cookie in the 101 response. The socket closes once the client has its open event.
-serverA.on("upgrade", (req, socket) => {
+function handleUpgrade(req: http.IncomingMessage, socket: any, cookie: string): void {
   wsSeen = req.headers.cookie ?? "";
   const key = String(req.headers["sec-websocket-key"] ?? "");
   const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
   socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
-    "Sec-WebSocket-Accept: " + accept + "\r\nSet-Cookie: ws=1; Path=/\r\n\r\n");
+    "Sec-WebSocket-Accept: " + accept + "\r\nSet-Cookie: " + cookie + "\r\n\r\n");
   setTimeout(() => { try { socket.end(); } catch (e) { void e; } }, 20);
-});
+}
+serverA.on("upgrade", (req, socket) => handleUpgrade(req, socket, "ws=1; Path=/"));
+// An IPv6 listener: the handshake must connect to the bare address, not the bracketed hostname a
+// URL keeps. Skipped where the machine has no IPv6 loopback.
+const serverC = http.createServer(handler);
+serverC.on("upgrade", (req, socket) => handleUpgrade(req, socket, "v6=1; Path=/"));
+let port6 = 0;
+try {
+  await new Promise<void>((resolve, reject) => {
+    serverC.once("error", reject);
+    serverC.listen(0, "::1", () => resolve());
+  });
+  port6 = (serverC.address() as { port: number } | null)?.port ?? 0;
+} catch (e) {
+  port6 = 0;
+}
 await new Promise<void>((resolve) => serverA.listen(0, "127.0.0.1", () => resolve()));
 await new Promise<void>((resolve) => serverB.listen(0, "127.0.0.1", () => resolve()));
+// A listener that accepts the socket and never answers the handshake: a close() while the
+// connection is still opening must destroy the request rather than leave it, and the socket,
+// alive after the page let the connection go.
+const serverD = http.createServer();
+serverD.on("connection", (socket: any) => socket.on("close", () => { pendingClosed = true; }));
+await new Promise<void>((resolve) => serverD.listen(0, "127.0.0.1", () => resolve()));
+const portD = (serverD.address() as { port: number }).port;
 const portA = (serverA.address() as { port: number }).port;
 const portB = (serverB.address() as { port: number }).port;
 const BASE = `http://127.0.0.1:${portA}`;
@@ -91,6 +121,8 @@ const SCRIPT = `
 const log = (s: string): void => { console.log(s); };
 const BASE = ${JSON.stringify(BASE)};
 const OTHER = ${JSON.stringify(OTHER)};
+const V6 = ${JSON.stringify(port6 === 0 ? "" : `http://[::1]:${port6}`)} as string;
+const PENDING = ${JSON.stringify(`ws://127.0.0.1:${portD}/`)};
 const PHASE = process.env["PHASE"] ?? "1";
 
 /** The cookie names a Cookie header carries, sorted, so the test doesn't depend on their order. */
@@ -164,6 +196,12 @@ async function main(): Promise<void> {
 
   await fetch(BASE + "/expire");
   log("expired [" + (await seen(BASE)) + "]");
+  // A deletion cookie with an epoch Expires (the form servers have written for years) deletes the
+  // cookie at once; an expiry of 0 would otherwise read as "session cookie" and keep it alive.
+  await fetch(BASE + "/set");
+  log("epoch set [" + (await seen(BASE)) + "]");
+  await fetch(BASE + "/expire-epoch");
+  log("epoch gone [" + (await seen(BASE)) + "]");
 
   await fetch(BASE + "/samesite-strict");
   await fetch(BASE + "/samesite-lax");
@@ -184,6 +222,27 @@ async function main(): Promise<void> {
   log("ws sent [" + names(String((await (await fetch(BASE + "/ws-seen")).json()).cookie)) + "]");
   log("ws stored [" + (await seen(BASE)) + "]");
   socket.close();
+
+  // An IPv6 literal: the handshake and the fetch both reach the bare address if and only if the
+  // brackets URL.hostname keeps are kept out of the connection's host.
+  if (V6 !== "") {
+    await fetch(V6 + "/set");
+    log("ws6 set [" + (await seen(V6)) + "]");
+    const socket6 = new WebSocket(V6.replace("http", "ws") + "/ws");
+    const opened6 = await new Promise<boolean>((resolve) => { socket6.onopen = () => resolve(true); socket6.onerror = () => resolve(false); });
+    log("ws6 open " + opened6);
+    log("ws6 sent [" + names(String((await (await fetch(V6 + "/ws-seen")).json()).cookie)) + "]");
+    log("ws6 stored [" + (await seen(V6)) + "]");
+    socket6.close();
+  }
+
+  // A close before the server ever answers: the connection's request is destroyed, so the socket
+  // doesn't stay open behind a page that let the connection go.
+  const pending = new WebSocket(PENDING);
+  pending.close();
+  await new Promise<void>((resolve) => setTimeout(resolve, 500));
+  const pendingState = await (await fetch(BASE + "/pending")).json();
+  log("pending close " + String(pendingState.closed));
 
   log("document.cookie [" + document.cookie + "] " + navigator.cookieEnabled);
   log("phase done");
@@ -271,12 +330,21 @@ const EXPECTED = [
   "path deep [__Host-ok,d,p,sid]",
   "redirect [__Host-ok,p,r,sid]",
   "expired [__Host-ok,p,r]",
+  "epoch set [__Host-ok,p,r,sid]",
+  "epoch gone [__Host-ok,p,r]",
   "samesite direct [__Host-ok,lx,n,p,r,st]",
   "crosssite [n]",
   "hop-port auth [] cookie [__Host-ok,lx,n,p,r,st]",
   "ws open true",
   "ws sent [__Host-ok,lx,n,p,r,st]",
   "ws stored [__Host-ok,lx,n,p,r,st,ws]",
+  ...(port6 === 0 ? [] : [
+    "ws6 set [sid]",
+    "ws6 open true",
+    "ws6 sent [sid]",
+    "ws6 stored [sid,v6]",
+  ]),
+  "pending close true",
   "document.cookie [] true",
   "phase done",
 ];
@@ -332,6 +400,8 @@ check("a sanitized identifier keeps a hash so it can't collide",
 
 serverA.close();
 serverB.close();
+serverD.close();
+if (port6 !== 0) serverC.close();
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

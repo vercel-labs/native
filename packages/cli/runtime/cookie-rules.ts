@@ -38,6 +38,11 @@ export const MAX_COOKIE_BYTES = 4096;
 /** How many cookies one domain may keep, as Chrome limits them. */
 export const MAX_PER_DOMAIN = 180;
 
+/** How many cookies the whole jar may keep, as Chrome limits a profile's jar: the per-domain limit
+ *  alone leaves a hostile site free to add 180 cookies under each of a wildcard's many names, so
+ *  the jar would grow without bound and every request would scan it. */
+export const MAX_TOTAL = 3300;
+
 /** The parts of a parsed URL that cookie matching needs. The runtime parses a request's URL once
  *  and gives the same object to the cookie rules and to the client, so they can never disagree
  *  about the host a request connects to (`new URL`). */
@@ -174,6 +179,22 @@ export function isPublicSuffix(host: string): boolean {
   // `*.ck`: the host is one label above a wildcard suffix, and the suffix's reversed form is the
   // part before the last dot ("ck" for "ck.foo").
   return list.wildcard.has(reversed.slice(0, dot));
+}
+
+// ---------------------------------------------------------------------------
+// The jar's bounds
+
+/** The cookie a jar over `max` drops next: its oldest, or null for an empty jar. The per-domain
+ *  limit keeps one site small, and a total limit keeps the jar itself small: a wildcard's many
+ *  names would otherwise add 180 cookies each, and every request would scan an ever-growing jar.
+ *  A scan rather than a sort, since a response can name many cookies and each store drops one. */
+export function oldestCookie(held: readonly CookieRecord[]): CookieRecord | null {
+  if (held.length === 0) return null;
+  let oldest = held[0];
+  for (let i = 1; i < held.length; i++) {
+    if (held[i].created < oldest.created) oldest = held[i];
+  }
+  return oldest;
 }
 
 // ---------------------------------------------------------------------------

@@ -20,7 +20,7 @@ import { hostStorageDir, hostStorageOpen } from "./host.ts";
 import { SqliteDb, SqliteStmt, SQLITE_ROW } from "./sqlite.ts";
 import { appDataName } from "./app-data.ts";
 import {
-  MAX_PER_DOMAIN, cookieAllowedFor, mayStoreCookie, parseSetCookie,
+  MAX_PER_DOMAIN, MAX_TOTAL, cookieAllowedFor, mayStoreCookie, oldestCookie, parseSetCookie,
   type CookieRecord, type CookieUrl,
 } from "./cookie-rules.ts";
 
@@ -108,6 +108,7 @@ function loadPersisted(): void {
   }
   stmt.finalize();
   for (let i = 0; i < expired.length; i++) removeStored(expired[i]);
+  enforceTotal();
 }
 
 /** Forgets a cookie in memory and in the database. */
@@ -177,6 +178,18 @@ function enforcePerDomain(domain: string): void {
   for (let i = 0; i < drop; i++) removeStored(held[i]);
 }
 
+/** Keeps the whole jar at MAX_TOTAL cookies, dropping the oldest. One domain's limit alone would
+ *  let a wildcard's many names hold 180 each, so a hostile site could grow the jar, and the work
+ *  every request does scanning it, without bound. */
+function enforceTotal(): void {
+  if (cookies === null) return;
+  while (cookies.length > MAX_TOTAL) {
+    const oldest = oldestCookie(cookies);
+    if (oldest === null) return;
+    removeStored(oldest);
+  }
+}
+
 /** Stores one Set-Cookie header from a response to `urlText`, as RFC 6265bis §5.6 says. */
 export function storeSetCookie(url: CookieUrl, header: string): void {
   ensureOpen();
@@ -208,6 +221,7 @@ export function storeSetCookie(url: CookieUrl, header: string): void {
   // A session cookie never reaches the file, so relaunching the app ends it.
   if (cookie.expires !== 0) writeStored(cookie);
   enforcePerDomain(cookie.domain);
+  enforceTotal();
 }
 
 /** Stores every Set-Cookie header a response carried. */
