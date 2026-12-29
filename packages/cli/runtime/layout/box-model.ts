@@ -790,6 +790,9 @@ export function isBfcRoot(el: Node): boolean {
   const d = display(el);
   if (d === P.D_INLINE || d === P.D_INLINE_BLOCK) return true;
   if (d === P.D_FLOW_ROOT) return true;
+  // align-content other than normal on a block container makes it an independent formatting
+  // context (CSS Box Alignment 3 §5.4).
+  if ((d === P.D_BLOCK || d === P.D_LIST_ITEM) && el.sv[P.P_ALIGN_CONTENT] !== P.AC_NORMAL) return true;
   if (isFlexContainer(el) || isGridContainer(el) || isLanesContainer(el)) return true;
   // Table boxes and table cells establish a block formatting context too.
   if (d === P.D_TABLE || d === P.D_INLINE_TABLE || d === P.D_TABLE_CELL || d === P.D_TABLE_CAPTION) return true;

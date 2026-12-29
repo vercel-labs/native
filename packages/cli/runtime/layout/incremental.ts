@@ -617,6 +617,7 @@ function snapshotInto(el: Node, out: number[], nodes: Node[]): void {
   nodes.push(el);
   out.push(el.x, el.y, el.w, el.h, el.contentX, el.contentY, el.contentW, el.contentH, el.naturalW, el.naturalH,
     el.relX, el.relY, el.scrollX, el.scrollY, el.lines.length, arraySum(el.lineWidths), el.fragKind.length,
+    el.lineShift,
     arraySum(el.fragX) + arraySum(el.fragTop) * 3 + arraySum(el.fragW) * 7 + arraySum(el.lineBaseline) * 11,
     el.staticValid ? el.staticX * 3 + el.staticY : -1);
   for (const c of boxKids(el)) {

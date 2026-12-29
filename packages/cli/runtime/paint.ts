@@ -3008,8 +3008,14 @@ function paintInlineContent(el: Node, x: number, y: number, opacity: number, scr
     // coordinate, so a vertical-lr box starts its first line one height below the content's
     // top to put it against the left edge.
     let ty = vturn ? (vlr ? -lh : 0) : y - scrollY + el.contentY;
-    // Buttons center their content vertically, as browsers do.
-    if (el.tagName === "BUTTON") ty += Math.max(0, (el.contentH - el.lines.length * lh) / 2);
+    // align-content places the box's own text down its block axis. A turned frame whose block
+    // axis runs the other way hands that offset over flipped, as it does the lines' own step.
+    ty += vturn && vlr ? -el.lineShift : el.lineShift;
+    // Buttons center their content vertically, as browsers do, unless the button's own
+    // align-content places it (see the layout).
+    if (el.tagName === "BUTTON" && el.sv[P.P_ALIGN_CONTENT] === P.AC_NORMAL) {
+      ty += Math.max(0, (el.contentH - el.lines.length * lh) / 2);
+    }
     const align = lineAlign(el);
     const alignLast = lastLineAlign(el);
     const rtl = isRtl(el);

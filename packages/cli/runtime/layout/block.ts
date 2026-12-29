@@ -9,12 +9,97 @@ import { breakLines, floatLineTop, isBlankPieces, isCollapsibleRun, isNoLineBoxR
 import { anonymousTableWidth, isTableDisplay, isTableInternal, layoutAnonymousTable, tableShrinkWidth, tableUsedWidth } from "./table.ts";
 import { maxContentWidth, minContentWidth } from "./text.ts";
 import { floatShapePolygon } from "../clip.ts";
+import { isMulticol } from "./multicol.ts";
+import { isRtl, isVerticalText, usedWritingMode } from "../style.ts";
 
 /** Whether a block-level box takes its width from its content rather than its containing block.
  * A button's box does: the HTML button layout rules lay it out as an inline-block does, whatever
- * its display value is. */
+ * its display value is. So does a box that justify-self moves off the line's edges. */
 function shrinksToFit(el: Node): boolean {
-  return isButtonBox(el) && sizeUnit(el, P.P_WIDTH) === P.U_AUTO;
+  if (sizeUnit(el, P.P_WIDTH) !== P.U_AUTO) return false;
+  // A block-level box aligned by justify-self to anything but normal or stretch sizes as
+  // fit-content, auto margins or not (CSS Box Alignment 3 §6.1; WPT
+  // css-align/blocks/justify-self-auto-margins-2).
+  return isButtonBox(el) || justifySide(el) !== JS_NONE;
+}
+
+// Where a block-level box sits along its containing block's inline axis, in the coordinates the
+// block flow lays it out in: that axis runs left to right in a horizontal flow and top to bottom
+// in a vertical one, whatever the direction.
+const JS_NONE = 0; // normal or stretch: the box fills the line, auto margins aside
+const JS_LOW = 1;
+const JS_CENTER = 2;
+const JS_HIGH = 3;
+
+/**
+ * The used justify-self of a block-level box: its own value, or the parent's justify-items for
+ * `auto` (a `legacy` keyword aligns the same way; CSS Box Alignment 3 §6.1 and §6.2). The
+ * baseline positions fall back to start and end (§9.3), and the flex positions mean start and
+ * end outside a flex container.
+ */
+export function effectiveJustifySelf(parent: Node, child: Node): number {
+  const own = child.sv[P.P_JUSTIFY_SELF];
+  // justify-items does not apply to an inline box, so `auto` under one is `normal` (CSS Box
+  // Alignment 3 §6.2; WPT css-align/blocks/justify-self-block-in-inline-002).
+  if (own === P.A_AUTO && display(parent) === P.D_INLINE) return P.A_NORMAL;
+  let v = own === P.A_AUTO ? parent.sv[P.P_JUSTIFY_ITEMS] : own;
+  const vertical = isVerticalText(parent);
+  if (v === P.A_SELF_START || v === P.A_SELF_END) {
+    // The box's own start edge along the parent's inline axis: the inline start of a box written
+    // the same way, the block start of an orthogonal one (CSS Box Alignment 3 §4.3).
+    let startHigh: boolean;
+    if (isVerticalText(child) === vertical) startHigh = isRtl(child);
+    else if (vertical) startHigh = false;
+    else {
+      const m = usedWritingMode(child);
+      startHigh = m === P.WM_VERTICAL_RL || m === P.WM_SIDEWAYS_RL;
+    }
+    const high = v === P.A_SELF_START ? startHigh : !startHigh;
+    return high ? P.A_RIGHT : P.A_LEFT;
+  }
+  // left and right are line-left and line-right, which a vertical inline axis puts at its top and
+  // bottom whatever the direction (CSS Box Alignment 3 §4.2; CSS Writing Modes 3 §6.4).
+  if (v === P.A_FLEX_START || v === P.A_BASELINE) v = P.A_START;
+  if (v === P.A_FLEX_END || v === P.A_LAST_BASELINE) v = P.A_END;
+  if (v === P.A_START) return isRtl(parent) ? P.A_RIGHT : P.A_LEFT;
+  if (v === P.A_END) return isRtl(parent) ? P.A_LEFT : P.A_RIGHT;
+  return v;
+}
+
+/** The width `justify-self: stretch` gives an orthogonal block-level box whose own width is auto,
+ *  which otherwise sizes to its content: the whole line, less its margins (CSS Box Alignment 3
+ *  §6.1). NaN for any other box. */
+function stretchedWidth(c: Node, innerW: number): number {
+  const parent = c.parentElement;
+  if (parent === null || sizeUnit(c, P.P_WIDTH) !== P.U_AUTO) return NaN;
+  if (isVerticalText(c) === isVerticalText(parent)) return NaN;
+  if (effectiveJustifySelf(parent, c) !== P.A_STRETCH) return NaN;
+  return clampW(c, Math.max(0, innerW - marginH(c, innerW)), innerW);
+}
+
+/** effectiveJustifySelf as the side of the line the box goes to, JS_NONE for a box that fills it. */
+function justifySide(c: Node): number {
+  const parent = c.parentElement;
+  if (parent === null || isOutOfFlow(c) || isFloat(c)) return JS_NONE;
+  const v = effectiveJustifySelf(parent, c);
+  if (v === P.A_LEFT) return JS_LOW;
+  if (v === P.A_RIGHT) return JS_HIGH;
+  if (v === P.A_CENTER) return JS_CENTER;
+  return JS_NONE;
+}
+
+/** Whether the box's used justify-self carries the `safe` keyword: its own when it states the
+ *  value, or the parent's justify-items it takes `auto` from (CSS Box Alignment 3 §4.4, §6.1). */
+function safeJustify(c: Node): boolean {
+  if (c.sv[P.P_JUSTIFY_SELF] !== P.A_AUTO) return c.su[P.P_JUSTIFY_SELF] === P.U_SAFE;
+  const parent = c.parentElement;
+  return parent !== null && parent.su[P.P_JUSTIFY_ITEMS] === P.U_SAFE;
+}
+
+/** The side a box's line starts at: the inline-start edge of its containing block. */
+function justifyStart(c: Node): number {
+  const parent = c.parentElement;
+  return parent !== null && isRtl(parent) ? JS_HIGH : JS_LOW;
 }
 
 /** Horizontal offset of a block-level child: its left margin, solving auto margins. */
@@ -30,6 +115,17 @@ function blockOffsetIn(c: Node, avail: number, cbW: number): number {
   const spare = avail - c.w - marginH(c, cbW);
   if (autoL && autoR) ml += spare / 2;
   else if (autoL) ml += spare;
+  else if (!autoR) {
+    // With no auto margin, justify-self places the margin box in the space left (CSS Box
+    // Alignment 3 §6.1); auto margins take precedence over it. A box that overflows its
+    // containing block and asks for `safe` alignment goes to its line's start edge instead of as
+    // specified (§4.4); with no overflow alignment stated, self-alignment stays as specified
+    // (§4.4.1.3), and an unaligned box stays where block layout puts it.
+    let side = justifySide(c);
+    if (side !== JS_NONE && spare < 0 && safeJustify(c)) side = justifyStart(c);
+    if (side === JS_CENTER) ml += spare / 2;
+    else if (side === JS_HIGH) ml += spare;
+  }
   return ml;
 }
 
@@ -569,8 +665,9 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
     const boxesBefore = ctx.boxes.length;
     // A button's box is as wide as its content, even as a block-level box.
     const shrink = shrinksToFit(c);
-    if (childFlow !== undefined) layoutBox(c, innerW, innerH, NaN, NaN, shrink, undefined, childFlow);
-    else layoutBox(c, innerW, innerH, NaN, NaN, shrink);
+    const stretchW = stretchedWidth(c, innerW);
+    if (childFlow !== undefined) layoutBox(c, innerW, innerH, stretchW, NaN, shrink, undefined, childFlow);
+    else layoutBox(c, innerW, innerH, stretchW, NaN, shrink);
     // The child's top margin, collapsed with whatever escapes the child's own top edge. That is
     // the margin above its top border edge, which is where a box that collapses through sits.
     const mtP = Math.max(0, mt, c.escTopP);
@@ -685,7 +782,7 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       while (ctx.boxes.length > boxesBefore) ctx.boxes.pop();
       const again = new Flow(ctx, bx + cx, by + pt + top + blockStartBorder(c) +
         zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mtP, mtN, trimTop, trimChildEnd);
-      layoutBox(c, innerW, innerH, NaN, NaN, shrink, undefined, again);
+      layoutBox(c, innerW, innerH, stretchW, NaN, shrink, undefined, again);
     }
     top = top2;
     pendP = 0;
@@ -929,3 +1026,36 @@ function overlapsFloats(ctx: FloatCtx, x: number, w: number, y: number, h: numbe
   return false;
 }
 
+/**
+ * How far align-content moves a block container's content down inside its content box (CSS Box
+ * Alignment 3 §5.1 and §5.4): the content is one alignment subject, placed in the space its box
+ * leaves it. A distribution falls back to its position (space-between to start, space-around and
+ * space-evenly to center), the baseline positions to start and end, and `normal` and `stretch`
+ * leave the content at the start. Content taller than the box stays at the start unless the value
+ * says `unsafe` (§4.4).
+ */
+export function alignContentOffset(el: Node, contentH: number, boxH: number): number {
+  const v = el.sv[P.P_ALIGN_CONTENT];
+  let share = 0;
+  if (v === P.J_CENTER || v === P.J_SPACE_AROUND || v === P.J_SPACE_EVENLY) share = 0.5;
+  else if (v === P.J_END || v === P.J_FLEX_END || v === P.J_LAST_BASELINE) share = 1;
+  if (share === 0) return 0;
+  if (breaksAcrossColumns(el)) return 0;
+  const spare = boxH - contentH;
+  if (spare < 0 && el.su[P.P_ALIGN_CONTENT] !== P.U_UNSAFE) return 0;
+  return spare * share;
+}
+
+/** Whether a box is taller than the columns of the multi-column container it sits in, so it breaks
+ *  across them. How a fragmented box aligns its content is not defined, and leaving it unaligned is
+ *  one of the outcomes allowed (WPT css-align/blocks/align-content-block-break-content-010). */
+function breaksAcrossColumns(el: Node): boolean {
+  for (let a = el.parentElement; a !== null; a = a.parentElement) {
+    if (!isMulticol(a)) continue;
+    const h = len(a, P.P_HEIGHT, NaN);
+    const max = len(a, P.P_MAX_HEIGHT, NaN);
+    const col = Number.isNaN(h) ? max : Number.isNaN(max) ? h : Math.min(h, max);
+    if (!Number.isNaN(col) && el.h > col) return true;
+  }
+  return false;
+}
