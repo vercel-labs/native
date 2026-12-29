@@ -8,6 +8,17 @@ description: "JSX, events, the window, fetch and the page lifecycle."
 An app's `.tsx` and `.jsx` sources build like its `.ts` ones, whether the page's `<script src>` names one or another of the app's files imports it. The app's `tsconfig.json` picks the JSX mode: the automatic runtime (`react-jsx`, its `jsxImportSource` naming the package) or the classic one (`react`, with `jsxFactory` and `jsxFragmentFactory`).
 The runtime's package is compiled with the app from the app's own `node_modules`, so the imports the transform writes into each file and the app's own imports reach one copy of it, and a dev build uses the package's `jsx-dev-runtime` when it ships one.
 
+## Node modules
+
+A page may import Node's built-in modules, such as `node:fs/promises`, `node:path` or
+`node:child_process`, and call them from any event handler or helper. They run in the page's own
+process: there is no separate main or renderer process, and no IPC between DOM code and a Node
+call. Use the `node:` prefix, and prefer the async forms — a synchronous call stops the frame loop
+and drops input while it runs. Unavoidable blocking work belongs in a Web Worker (`new Worker(...)`,
+which compiles natively and runs on its own thread). The [Web and Node in one app](/guides/web-and-node)
+guide covers choosing between `fetch()` and `node:fs`, the editor's types, and the package
+conditions that let one module ship a native build beside its browser one.
+
 ## Events
 
 `click`, `mousedown`, `mouseup`, `keydown`, `keyup`, `input`, `change`, `focus`, `blur`, `scroll`;

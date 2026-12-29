@@ -120,9 +120,14 @@ log("made " + String(div instanceof HTMLDivElement) +
 const file = new File(["123456789012"], "resume.txt", { type: "text/plain" });
 const picker = document.createElement("input") as HTMLInputElement;
 picker.type = "file";
-picker.files = [file];
-log("file " + picker.files.length + " " + picker.files[0].name + " " + picker.files[0].size +
-  " " + picker.files[0].type);
+// A file field takes a FileList, as a browser's does, never a plain array.
+const carried = new DataTransfer();
+carried.items.add(file);
+picker.files = carried.files;
+const picked = picker.files;
+if (picked === null) throw new Error("the file field kept no list");
+log("file " + picked.length + " " + picked[0].name + " " + picked[0].size +
+  " " + picked[0].type);
 const bar = document.createElement("progress") as HTMLProgressElement;
 log("progress " + String(bar.position));
 bar.value = 5;

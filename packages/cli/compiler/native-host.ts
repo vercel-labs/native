@@ -87,6 +87,7 @@ export const LINUX_WINDOW_SOURCES = [
  *  calls is part of the host source itself, as on macOS. */
 export const LINUX_GPU_SOURCES = [
   "compositor/vulkan.c",
+  "compositor/gpu_vulkan.c",
 ];
 
 /** Every source a build compiles into the host, the platform's own first. */
@@ -113,7 +114,12 @@ export function isPlatformSource(source: string, hostDir: string, platform: Node
 export function hostSources(hostDir: string, platform: NodeJS.Platform = process.platform,
                              target = buildTarget(), withPickers: boolean = true): string[] {
   const sources = [hostSource(hostDir, platform, target)];
-  if (withPickers) sources.push(pickerSource(hostDir, platform, target));
+  if (withPickers) {
+    sources.push(pickerSource(hostDir, platform, target));
+    // The folder walk is only reachable from the file features; an app without them links none
+    // of it, just as it links none of the picker.
+    sources.push(join(hostDir, "file-walk.c"));
+  }
   sources.push(...HOST_COMMON_SOURCES.map((name) => join(hostDir, name)));
   if (buildingWindows(platform, target)) {
     for (const name of WINDOWS_COMPOSITOR_SOURCES) sources.push(join(hostDir, name));

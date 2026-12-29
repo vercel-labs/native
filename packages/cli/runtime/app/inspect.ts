@@ -29,6 +29,7 @@ const STYLE_PROPERTIES = [
   "background-color", "background-image", "background-position", "background-size", "background-repeat",
   "color", "font-family", "font-size", "font-weight", "font-style", "line-height", "letter-spacing", "word-spacing",
   "text-align", "text-decoration", "text-transform", "text-overflow", "white-space", "vertical-align", "direction",
+  "unicode-bidi",
   "overflow-x", "overflow-y", "visibility", "opacity", "transform", "transform-origin", "perspective",
   "filter", "backdrop-filter", "mix-blend-mode", "isolation", "clip-path", "mask-image",
   "flex-direction", "flex-wrap", "justify-content", "align-items", "align-content", "align-self", "gap", "row-gap", "column-gap", "order",

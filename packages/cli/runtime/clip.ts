@@ -8,7 +8,7 @@ import * as P from "../shared/props.ts";
 import { clipRows } from "../shared/css/clip.ts";
 import {
   clipPathRows, SH_INSET, SH_CIRCLE, SH_ELLIPSE, SH_POLYGON, SH_PATH, SH_REF, REF_PADDING_BOX,
-  REF_CONTENT_BOX, REF_MARGIN_BOX, REF_FILL_BOX, pathText,
+  REF_CONTENT_BOX, REF_MARGIN_BOX, REF_FILL_BOX, INSET_BARE_BOX, pathText,
 } from "../shared/css/clip-path.ts";
 import { localName, mul, parseTransform, shapePath, transformOps } from "../shared/svg.ts";
 import { paintUrlAt } from "./svg-paint.ts";
@@ -19,6 +19,7 @@ import type { Node } from "./dom.ts";
 import { viewport } from "./layout/box-model.ts";
 import { rootFontSize } from "./root-size.ts";
 import { hostClipPush, hostClipPushRound, hostClipPushEllipse, hostClipPushShape } from "./host.ts";
+import { borderRadii, insetRadii } from "./radius.ts";
 
 /**
  * The four clip sides in px: top, right, bottom and left, each measured from its border box
@@ -219,9 +220,15 @@ export function pushClipPath(el: Node, border: number[], padding: number[], cont
     const w = Math.max(0, bw - left - right), h = Math.max(0, bh - top - bottom);
     // The eight corner radii follow the sides: for each corner a horizontal radius and a vertical
     // one, in CSS's order — top-left, top-right, bottom-right, bottom-left.
-    const radii = [0, 0, 0, 0, 0, 0, 0, 0];
+    let radii = [0, 0, 0, 0, 0, 0, 0, 0];
     let rounded = false;
-    if (row.length >= 27) {
+    if (row[2] === INSET_BARE_BOX) {
+      // A bare box takes the border box's corners, inset to the box it names as the padding and
+      // content edges' curves are.
+      radii = insetRadii(borderRadii(el, border[2], border[3]), bx - border[0], by - border[1],
+        border[0] + border[2] - (bx + bw), border[1] + border[3] - (by + bh));
+      for (let i = 0; i < 8; i++) if (radii[i] > 0) rounded = true;
+    } else if (row.length >= 27) {
       for (let c = 0; c < 4; c++) {
         radii[c * 2] = Math.max(0, len(row[11 + c * 4], row[12 + c * 4], el, w));
         radii[c * 2 + 1] = Math.max(0, len(row[13 + c * 4], row[14 + c * 4], el, h));

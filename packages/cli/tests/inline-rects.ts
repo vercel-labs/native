@@ -64,7 +64,8 @@ requestAnimationFrame(() => {
 });
 `;
 
-// The lines Chrome prints for the same page and script.
+// The lines Chrome prints for the same page and script, with the fixture font: measured at
+// deviceScaleFactor 1 with --font-render-hinting=none, whose unhinted advances the hosts draw.
 const EXPECTED_LOG: [string, string][] = [
   ["an inline box's rect is its font box, not its line height", "a bcr=0,0,8.47,22 rects=0,0,8.47,22"],
   ["a taller line box leaves the rect where it is", "b bcr=0,26,8.47,22 rects=0,26,8.47,22"],

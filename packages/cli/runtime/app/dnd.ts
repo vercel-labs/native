@@ -9,6 +9,8 @@
 import {
   DataTransfer, DragEvent, Element, File, HTMLAnchorElement, HTMLElement, HTMLImageElement, Node, document, dispatch, trusted,
 } from "../dom.ts";
+import { fileListOf } from "../file-list.ts";
+import { FEATURE_DROP_FILES } from "@native/features";
 import { MOD_META, MOD_SHIFT, MOD_ALT, MOD_CTRL, hostDropFileCount, hostDropFileName, hostDropFilePath, hostFileSize } from "../host.ts";
 
 /** How far the pointer moves with the button down before the press becomes a drag, in CSS px. */
@@ -178,8 +180,8 @@ export function dragUp(x: number, y: number, target: Node | null, mods: number):
   return true;
 }
 
-/** The MIME type a file's name suggests, for a drop's File; "" when the name says nothing. */
-export function fileTypeNamed(name: string): string {
+/** The MIME type a file's name suggests, for a drop's or a picker's File; "" when it names none. */
+function fileTypeNamed(name: string): string {
   const dot = name.lastIndexOf(".");
   if (dot < 0) return "";
   const ext = name.slice(dot + 1).toLowerCase();
@@ -214,7 +216,11 @@ export function fileFromPath(path: string): File {
  */
 export function dropFilesAt(x: number, y: number, target: Node | null, files: File[], mods: number = 0): void {
   const dt = new DataTransfer();
-  dt.files = files;
+  if (FEATURE_DROP_FILES) {
+    dt.files = fileListOf(files);
+  } else {
+    dt.files = files;
+  }
   // The drag began outside the app, where a copy is what dragging files offers.
   dt.effectAllowed = "copy";
   const at = target === null ? document.documentElement : target;

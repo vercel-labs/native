@@ -13,6 +13,17 @@ body { display: block; margin: 8px; }
    dir="auto" isn't taken: it needs the first strong character of the text to decide. */
 [dir="rtl"] { direction: rtl; }
 [dir="ltr"] { direction: ltr; }
+/* A <bdi> isolates its content from the bidi context around it, as HTML's rendering section has
+   it: the element's own direction applies to its text and not to its neighbours'. */
+bdi { unicode-bidi: isolate; }
+/* HTML's rendering section, and Chrome's sheet with it, isolates the flow, grouping and table
+   elements, an <output>, and an element with a dir attribute in the same way; a <bdo> overrides
+   the bidi order of its text inside the isolate, whatever its dir says. */
+address, blockquote, center, div, figure, figcaption, footer, form, header, hr, legend, listing,
+main, p, plaintext, pre, summary, xmp, article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav,
+section, search, table, caption, colgroup, col, thead, tbody, tfoot, tr, td, th, dir, dd, dl, dt,
+menu, ol, ul, li, output, [dir="ltr"], [dir="rtl"], [dir="auto"] { unicode-bidi: isolate; }
+bdo, bdo[dir] { unicode-bidi: isolate-override; }
 head, style, script, link, meta, title, template, noscript, base, basefont, bgsound, area,
 datalist, noembed, noframes, param, rp, frame { display: none; }
 /* The hidden attribute hides an element whose sheet doesn't say otherwise, as HTML's rendering
@@ -193,5 +204,19 @@ textarea {
 }
 :root:-native-dark dialog, :root:-native-dark [popover] {
   background-color: #121212; border-color: #ffffff; color: #ffffff;
+}
+`;
+
+/** The file field's own UA rules: only a build whose app can use a file input carries them. */
+export const FILE_UA_CSS = `
+/* A file field keeps its field's box and draws a button inside it; the button is the push button
+   Chrome draws, in a style ::file-selector-button can change. */
+input[type=file] { white-space: nowrap; cursor: default; }
+input[type=file]::file-selector-button {
+  padding: 1px 6px; border: 1px solid #767676; border-radius: 3px;
+  background: #efefef; color: #000; font-family: Arial; font-size: 13.33px;
+}
+:root:-native-dark input[type=file]::file-selector-button {
+  background: #6b6b6b; border-color: #ffffff; color: #ffffff;
 }
 `;

@@ -1310,6 +1310,18 @@ export class Window extends EventTarget {
     return fn === undefined ? null : fn;
   }
 
+  /**
+   * Forgets every listener and handler property: the next page gets a window of its own. Page
+   * teardown reaches this through a name a page script cannot take: a classic script publishes its
+   * top-level declarations as window properties, so a page that defines a global `reset()` (as
+   * css/css-scroll-snap/scroll-padding-focus.html does) would otherwise stand in for the `reset`
+   * method below, and the next page's teardown would run that page's own helper against the wrong
+   * document. The state itself is reset by `resetWindowState`, which no window property reaches.
+   */
+  resetPageState(): void {
+    resetWindowState(this);
+  }
+
   /** Forgets every listener and handler property: the next page gets a window of its own. */
   reset(): void {
     resetWindowState(this);

@@ -1,8 +1,9 @@
 // offsetTop/offsetLeft when the body is the offsetParent: a static body measures from the
 // initial containing block (so its margin, border and padding all show), while a positioned body
-// measures from its border box origin. Chrome's values are the reference:
+// is an offset parent like any other, so the offsets come off its padding edge and only its
+// padding shows (CSSOM View, 7.1's offsetTop and offsetLeft steps):
 //   static   flow 23 23  abs 20 30
-//   relative flow 15 15  abs 25 35
+//   relative flow 10 10  abs 20 30
 //   npm test
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -37,8 +38,8 @@ requestAnimationFrame(() => {
     String(abs.offsetParent === (body as unknown as Element)));
   body.style.setProperty("position", "relative");
   requestAnimationFrame(() => {
-    // A positioned body: offsets are measured from its border box origin, without its page
-    // offset (Chrome's behavior; the WPT cssom-view offset tests are the reference).
+    // A positioned body: the offsets are measured from its padding edge, as from any other offset
+    // parent's, so the border comes off on each axis and only the box's own padding shows.
     log("relative " + values() + " parents " +
       String(flow.offsetParent === (body as unknown as Element)) + " " +
       String(abs.offsetParent === (body as unknown as Element)));
@@ -48,7 +49,7 @@ requestAnimationFrame(() => {
 
 const EXPECTED_LOG = [
   "static 23 23 20 30 parents true true",
-  "relative 15 15 25 35 parents true true",
+  "relative 10 10 20 30 parents true true",
 ];
 
 let failed = 0;

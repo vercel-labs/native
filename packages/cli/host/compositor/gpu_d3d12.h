@@ -105,6 +105,9 @@ typedef struct {
   int draw_count;
 } GpuD3D12Scene;
 
+/** How many fallback spans the cache has uploaded since start, for the frame stats. */
+unsigned long gpu_d3d12_fallback_uploads(void);
+
 /** The Direct3D 12 rasterizer as the backend-neutral device the scene builder draws through
  *  (compositor/gpu_device.h). The device borrows the process's one D3D12 device and frame ring. */
 GpuRasterDevice *gpu_d3d12_raster_device(void);

@@ -79,6 +79,12 @@ export function textProperty(prop: string, value: string, out: Decl[], fonts?: F
       }, P.P_TEXT_JUSTIFY, out);
     case "direction":
       return kw(prop, value, { ltr: P.DIR_LTR, rtl: P.DIR_RTL }, P.P_DIRECTION, out);
+    case "unicode-bidi":
+      return kw(prop, value, {
+        normal: P.UB_NORMAL, embed: P.UB_EMBED, isolate: P.UB_ISOLATE,
+        "bidi-override": P.UB_BIDI_OVERRIDE, "isolate-override": P.UB_ISOLATE_OVERRIDE,
+        plaintext: P.UB_PLAINTEXT,
+      }, P.P_UNICODE_BIDI, out);
     case "writing-mode":
       return kw(prop, value, {
         "horizontal-tb": P.WM_HORIZONTAL_TB, "vertical-rl": P.WM_VERTICAL_RL,

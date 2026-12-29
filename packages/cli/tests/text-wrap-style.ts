@@ -4,10 +4,13 @@
 //   npm test
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
+
+const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 
 interface Image {
   w: number;
@@ -76,9 +79,14 @@ function words(n: number): string {
 }
 
 const PAGE = `<!doctype html>
-<html><head><meta name="native-window" content="width=600, height=2600"><style>
+<html><head><meta name="native-window" content="width=600, height=3000"><style>
 body { margin: 0; font-size: 16px; font-family: Helvetica; line-height: 20px; color: black; }
 .row { width: 200px; }
+/* The rows that measure text against a box use the bundled Inter fixture, so their widths are the
+   same on every platform. */
+@font-face { font-family: "Fixture"; src: url("inter-regular.ttf"); }
+.fx { font-family: Fixture; width: 100px; }
+.ib { display: inline-block; width: 20px; height: 10px; }
 .big { font-size: 40px; line-height: 50px; width: 60px; height: 100px; }
 </style></head><body>
 <div class="row" id="w1">${words(9)}</div>
@@ -108,6 +116,16 @@ body { margin: 0; font-size: 16px; font-family: Helvetica; line-height: 20px; co
 <div class="row" id="n2" style="white-space: nowrap">${words(16)}</div>
 <div class="row" id="n3" style="text-wrap: nowrap; white-space: normal">${words(16)}</div>
 <div class="row" id="n4" style="text-wrap: balance; white-space: nowrap">${words(16)}</div>
+<div class="row" id="m1" style="text-wrap: balance; width: 120px"><span style="white-space: nowrap">aaaa bbbbbb</span> <span>ccc</span></div>
+<div class="row" id="m2" style="text-wrap: balance; width: 120px"><span style="white-space: nowrap">aaaa <span style="white-space: normal"> bbbbbb</span></span> <span>ccc</span></div>
+<div class="row" id="m3" style="text-wrap: balance; width: 120px"><span style="text-wrap: nowrap">aaaa <span style="text-wrap: wrap"> bbbbbb</span></span> <span>ccc</span></div>
+<div class="row" id="j1" style="text-wrap: balance; width: 120px"><span>aaaa</span> <span style="display: inline-block; width: 45px; height: 10px"></span>\u2060<span>bbbbbb</span> <span>i</span></div>
+<div class="row fx" id="ba0" style="word-break: break-all"><span>nnnnnnnnnnnnnn</span></div>
+<div class="row fx" id="ba1" style="word-break: break-all; text-wrap: balance"><span>nnnnnnnnnnnnnn</span></div>
+<div class="row fx" id="ai0"><span>nnnnnnn</span><span class="ib"></span><span>nnnnn</span></div>
+<div class="row fx" id="ai1" style="text-wrap: balance"><span>nnnnnnn</span><span class="ib"></span><span>nnnnn</span></div>
+<div class="row fx" id="ai2" style="text-wrap: balance"><span>nnnnnnn</span><span style="hyphens:none">&shy;</span><span class="ib"></span><span>nnnnn</span></div>
+<div class="fx"><span id="qa" style="white-space: nowrap">nnnnnnn</span> <span id="qb" style="white-space: nowrap">nnnnn</span></div>
 <div class="big" id="h1" style="hyphens: manual">hy&#173;phen</div>
 <div class="big" id="h2" style="hyphens: none">hy&#173;phen</div>
 <div class="big" id="h3" style="hyphens: auto">hy&#173;phen</div>
@@ -115,6 +133,12 @@ body { margin: 0; font-size: 16px; font-family: Helvetica; line-height: 20px; co
 <div class="big" id="h5">hyphen</div>
 <div class="big" id="h6">hy-</div>
 <div class="big" id="h7">hy</div>
+<div class="row fx" id="shy0"><span>nnn&shy;nnnn&shy;nnn</span></div>
+<div class="row fx" id="shy1" style="text-wrap: balance"><span>nnn&shy;nnnn&shy;nnn</span></div>
+<div class="fx"><span id="r1" style="white-space: nowrap">nnn</span></div>
+<div class="fx"><span id="r2" style="white-space: nowrap">nnnn</span></div>
+<div class="fx"><span id="r3" style="white-space: nowrap">nnn</span></div>
+<div class="fx"><span id="rh" style="white-space: nowrap">-</span></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -155,10 +179,11 @@ console.log("hostile=" + (performance.now() - hostileStart));
 requestAnimationFrame(() => {
   requestAnimationFrame(() => {
     const out: string[] = [];
-    for (const id of ["w1", "b1", "w2", "b2", "w6", "b6", "w7", "b7", "wbr", "bbr", "wnl", "bnl",
-      "wcl", "bcl", "wcl1", "bcl1", "wcl7", "bcl7",
+    for (const id of ["w1", "b1", "w2", "b2", "w6", "b6", "w7", "b7",
+      "wbr", "bbr", "wnl", "bnl", "wcl", "bcl", "wcl1", "bcl1", "wcl7", "bcl7",
       "w3", "p3", "w4", "p4",
-      "n1", "n2", "n3", "n4", "h1", "h2", "h3", "h4", "h5", "h6", "h7"]) {
+      "n1", "n2", "n3", "n4", "m1", "m2", "m3", "j1", "h1", "h2", "h3", "h4", "h5", "h6", "h7",
+      "shy0", "shy1"]) {
       const st = stats(id);
       const parts: string[] = [];
       for (const s of st) parts.push(s.words + ":" + (s.right - s.left).toFixed(1));
@@ -170,6 +195,49 @@ requestAnimationFrame(() => {
     for (const id of ["w1", "b1", "n1", "n2", "n3", "n4", "h1", "h2", "h3", "h4"]) {
       const cs = getComputedStyle(box(id));
       out.push("t" + id + "=" + cs.textWrap + "|" + cs.hyphens + "|" + cs.whiteSpace);
+    }
+    // The measured rows group their children's rects by the 20px line box their middle falls in,
+    // since an inline-block and the text beside it don't share a top.
+    for (const id of ["ba0", "ba1", "ai0", "ai1", "ai2"]) {
+      const el = box(id);
+      const top = el.getBoundingClientRect().top;
+      const spans: number[][] = [];
+      for (let i = 0; i < el.children.length; i++) {
+        for (const r of el.children[i].getClientRects()) {
+          if (r.width < 0.01) continue;
+          const k = Math.floor((r.top + r.height / 2 - top) / 20);
+          while (spans.length <= k) spans.push([]);
+          spans[k].push(r.left, r.right);
+        }
+      }
+      const parts: string[] = [];
+      for (const sp of spans) {
+        if (sp.length === 0) continue;
+        let lo = sp[0];
+        let hi = sp[0];
+        for (const v of sp) {
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+        }
+        parts.push((sp.length / 2) + ":" + (hi - lo).toFixed(1));
+      }
+      out.push(id + "=" + parts.join(","));
+    }
+    for (const id of ["qa", "qb", "r1", "r2", "r3", "rh"]) out.push(id + "=" + box(id).getBoundingClientRect().width.toFixed(1));
+    // A word joiner adds no width, so a box and the text it joins sit side by side only when the
+    // line break was not taken there: one non-empty rect per child, as left/right/top.
+    for (const id of ["j1"]) {
+      const el = box(id);
+      const parts: string[] = [];
+      for (let i = 0; i < el.children.length; i++) {
+        const rects = el.children[i].getClientRects();
+        for (let j = 0; j < rects.length; j++) {
+          if (rects[j].width < 0.01) continue;
+          parts.push(rects[j].left.toFixed(1) + ":" + rects[j].right.toFixed(1) + ":" + rects[j].top.toFixed(1));
+          break;
+        }
+      }
+      out.push("x" + id + "=" + parts.join(","));
     }
     console.log(out.join("\\n"));
   });
@@ -185,6 +253,7 @@ function check(name: string, ok: boolean, detail = ""): void {
 const dir = mkdtempSync(join(tmpdir(), "native-wrap-"));
 writeFileSync(join(dir, "index.html"), PAGE);
 writeFileSync(join(dir, "app.ts"), SCRIPT);
+copyFileSync(join(FIXTURES, "inter-regular.ttf"), join(dir, "inter-regular.ttf"));
 const exe = join(dir, "app");
 const b = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
 if (b.status !== 0) throw new Error(`build failed\n${b.stderr}`);
@@ -218,6 +287,10 @@ function lineCount(id: string): number {
 }
 function computed(id: string): string[] {
   return (logged["t" + id] ?? "").split("|");
+}
+/** The rects of a row's children (left, right, top): one per child, empty fragments left out. */
+function childRects(id: string): number[][] {
+  return (logged["x" + id] ?? "").split(",").filter((p) => p !== "").map((p) => p.split(":").map(Number));
 }
 const spread = (ls: Line[]): number => {
   let lo = Number.POSITIVE_INFINITY;
@@ -268,8 +341,10 @@ check("balance evens out the lines",
 check("balance spreads the words over the lines",
   lines("b1")[0].words < lines("w1")[0].words && lines("b1")[1].words > lines("w1")[1].words,
   `${lines("b1").map((l) => l.words).join("/")} against ${lines("w1").map((l) => l.words).join("/")}`);
+// Words of one width can only be evened out so far: the evenest three lines hold 6, 5 and 5
+// of them, and the room the last line leaves is then exactly half the wrapped block's.
 check("balance evens out a block of three lines too",
-  spread(lines("b2")) < spread(lines("w2")) / 2 && lines("b2").length === 3,
+  spread(lines("b2")) <= spread(lines("w2")) / 2 && lines("b2").length === 3,
   `balanced ${lines("b2").map((l) => l.width.toFixed(0)).join("/")}, wrapped ${lines("w2").map((l) => l.width.toFixed(0)).join("/")}`);
 check("a block of six lines is balanced",
   spread(lines("b6")) < spread(lines("w6")) && lines("b6").length === 6,
@@ -334,6 +409,55 @@ check("white-space: nowrap shows in the computed text-wrap, and a later white-sp
 check("a balanced block that may not wrap says both",
   computed("n4")[0] === "nowrap balance" && lineCount("n4") === 1,
   `${computed("n4")[0]} over ${lineCount("n4")} lines`);
+// A balanced block may take only the breaks the line breaker offers: `white-space: nowrap` keeps
+// `aaaa bbbbbb` together, so the first line is as wide as that run and `ccc` wraps below it.
+check("balance does not break at a space inside a nowrap run",
+  lines("m1").length === 2 && lines("m1")[0].width > 90 && lines("m1")[1].width < 50,
+  `${lines("m1").map((l) => l.width.toFixed(0)).join("/")}`);
+// A space collapsed across an inline box edge is no break either: the nowrap run's first space
+// wins over the normal-style space that opens the inner span, so `aaaa bbbbbb` stays one line.
+// `text-wrap` inherits the same way, with the inner span's `wrap` resetting what the outer says.
+for (const id of ["m2", "m3"]) {
+  check(`${id}: balance does not break at a space collapsed across an inline box edge`,
+    lines(id).length === 2 && lines(id)[0].width > 80 && lines(id)[1].width < 50,
+    `${lines(id).map((l) => l.width.toFixed(0)).join("/")}`);
+}
+// A word joiner glues the atomic box to the word after it, and the balance search may take only
+// the breaks the line breaker offers beside an atomic inline. The short word after the joined one
+// gives the block a second natural line (`aaaa [box] bbbbbb`, then `i`), where the joiner holds the
+// box and `bbbbbb` together past the box's edge; balancing may not end the first line there
+// instead. The 45px box opens the second line, and the word it joins starts where the box ends,
+// since the joiner takes no width.
+const j1Rects = childRects("j1");
+check("balance does not break at a word joiner beside an atomic inline",
+  j1Rects.length === 4 && j1Rects[1][0] < 0.5 && Math.abs(j1Rects[2][0] - j1Rects[1][1]) < 0.5,
+  j1Rects.map((r) => r.map((v) => v.toFixed(0)).join(":")).join(" | "));
+
+// `word-break: break-all` lets a line start at any character, so a balanced block of one long
+// word is cut where the two lines come out even, not where the first line runs out.
+check("balance evens out a word broken by word-break: break-all",
+  lines("ba1").length === 2 && lines("ba0").length === 2 &&
+  spread(lines("ba1")) < spread(lines("ba0")) / 2 && spread(lines("ba1")) < 20,
+  `balanced ${lines("ba1").map((l) => l.width.toFixed(0)).join("/")}, wrapped ${lines("ba0").map((l) => l.width.toFixed(0)).join("/")}`);
+// A line may break before an atomic inline that directly follows text: the 20px box moves down
+// to the word after it when that evens the lines out, so a block that wraps as text + box / text
+// (80/50 or so in its 100px) balances to text / box + text (60/70 or so).
+const qa = Number(logged["qa"] ?? "0");
+const qb = Number(logged["qb"] ?? "0");
+check("a wrapped block keeps the box beside the text before it",
+  lines("ai0").length === 2 && Math.abs(lines("ai0")[0].width - (qa + 20)) < 1 &&
+  Math.abs(lines("ai0")[1].width - qb) < 1,
+  `${lines("ai0").map((l) => l.width.toFixed(1)).join("/")} for text ${qa}px, box 20px, text ${qb}px`);
+check("balance breaks before an atomic inline that directly follows text",
+  lines("ai1").length === 2 && Math.abs(lines("ai1")[0].width - qa) < 1 &&
+  Math.abs(lines("ai1")[1].width - (20 + qb)) < 1,
+  `${lines("ai1").map((l) => l.width.toFixed(1)).join("/")} for text ${qa}px, box 20px, text ${qb}px`);
+// A soft hyphen that `hyphens: none` takes out leaves no text behind, so the break before the box
+// stands as it does without it.
+check("balance breaks before an atomic inline after a soft hyphen hyphens: none takes out",
+  lines("ai2").length === 2 && Math.abs(lines("ai2")[0].width - qa) < 1 &&
+  Math.abs(lines("ai2")[1].width - (20 + qb)) < 1,
+  `${lines("ai2").map((l) => l.width.toFixed(1)).join("/")} for text ${qa}px, box 20px, text ${qb}px`);
 
 check("a soft hyphen breaks the word when the line runs out",
   secondLine("h1"), "no second line");
@@ -353,6 +477,20 @@ check("the mark drawn is a hyphen",
 check("a soft hyphen that isn't needed draws nothing",
   !secondLine("h4") && Math.abs(ink("h4", 0).right - ink("h5", 0).right) < 1.5,
   `the word ends at ${ink("h4", 0).right.toFixed(1)}px with the soft hyphen, ${ink("h5", 0).right.toFixed(1)}px without`);
+
+// A word whose only break opportunities are soft hyphens: the wrap fills the first line to the
+// second hyphen and leaves `nnn` alone on the last one, and balancing breaks at the first hyphen
+// instead so the two lines come out even. The line a taken break ends draws its mark, so each
+// line is as wide as the reference spans for its letters plus the hyphen when it ends on one.
+const [r1, r2, r3, rh] = ["r1", "r2", "r3", "rh"].map((id) => Number(logged[id] ?? "0"));
+check("the wrap of a soft-hyphenated word leaves a short last line",
+  lines("shy0").length === 2 && Math.abs(lines("shy0")[0].width - (r1 + rh + r2)) < 1 &&
+  Math.abs(lines("shy0")[1].width - r3) < 1,
+  `${lines("shy0").map((l) => l.width.toFixed(1)).join("/")} for ${r1.toFixed(1)}+${rh.toFixed(1)}+${r2.toFixed(1)} then ${r3.toFixed(1)}`);
+check("balance breaks a word at an earlier soft hyphen to even the lines",
+  lines("shy1").length === 2 && Math.abs(lines("shy1")[0].width - (r1 + rh)) < 1 &&
+  Math.abs(lines("shy1")[1].width - (r2 + r3)) < 1,
+  `balanced ${lines("shy1").map((l) => l.width.toFixed(1)).join("/")}, wrapped ${lines("shy0").map((l) => l.width.toFixed(1)).join("/")}`);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

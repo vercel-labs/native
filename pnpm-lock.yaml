@@ -772,6 +772,9 @@ importers:
         specifier: 0.5.2
         version: 0.5.2
     devDependencies:
+      '@native/features':
+        specifier: workspace:*
+        version: link:../features
       '@types/node':
         specifier: ^22.15.21
         version: 22.20.5
@@ -819,6 +822,8 @@ importers:
   packages/dev-host-linux-x64: {}
 
   packages/dev-host-win32-x64: {}
+
+  packages/features: {}
 
 packages:
 

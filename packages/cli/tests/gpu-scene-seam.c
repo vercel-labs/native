@@ -402,6 +402,36 @@ int main(void) {
       fprintf(stderr, "FAIL a layer without a backdrop was reported as holding one\n");
       failed++;
     }
+    // A damaged run cut from the same commands has to follow the reference too: rastered on its
+    // own, the run would draw the layer's retained pixels over a backdrop with nothing behind it.
+    g_seam_layer_cmds[0].kind = CMD_EFFECT_PUSH;
+    g_seam_layer_n = 3;
+    if (scene_run_has_backdrop(&chunk, 0, chunk.count) != 1) {
+      fprintf(stderr, "FAIL a damaged run's backdrop behind a recorded layer was not found\n");
+      failed++;
+    }
+    g_seam_layer_cmds[0].kind = CMD_FILL;
+    g_seam_layer_n = 1;
+    if (scene_run_has_backdrop(&chunk, 0, chunk.count) != 0) {
+      fprintf(stderr, "FAIL a damaged run without a backdrop was reported as holding one\n");
+      failed++;
+    }
+    // The same scan sees a backdrop the run's own commands open, with no layer in the way.
+    g_seam_lists = 0;
+    g_seam_cmd.kind = CMD_EFFECT_PUSH;
+    g_seam_cmd.text = backdrop_spec;
+    if (scene_run_has_backdrop(&chunk, 0, chunk.count) != 1) {
+      fprintf(stderr, "FAIL a damaged run's own backdrop was not found\n");
+      failed++;
+    }
+    g_seam_cmd.kind = CMD_LAYER_REF;
+    g_seam_cmd.layer = 0;
+    g_seam_cmd.text = NULL;
+    g_seam_lists = 1;
+    if (scene_run_has_backdrop(&chunk, 0, chunk.count) != 0) {
+      failed++;
+      fprintf(stderr, "FAIL a plain recorded layer was reported as holding a backdrop\n");
+    }
     g_hooks = saved;
     g_seam_lists = 0;
     g_seam_layer_n = 0;
@@ -415,6 +445,7 @@ int main(void) {
   printf("ok   the media-only helper declines a video it cannot draw\n");
   printf("ok   every walk callback saw the source context\n");
   printf("ok   a sliced canvas under a 180-degree turn keeps its slice and sets both mirrors\n");
+  printf("ok   a damaged run's backdrop is found through a recorded layer\n");
   printf("ok   gpu_device.h and gpu_scene.c cross-compile\n");
   return 0;
 }
