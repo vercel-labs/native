@@ -5,3 +5,4 @@
 
 export const FEATURE_FILE_INPUT = true;
 export const FEATURE_DROP_FILES = true;
+export const FEATURE_DOWNLOAD = true;

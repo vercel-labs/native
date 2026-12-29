@@ -3,9 +3,9 @@
 
 import { declNames, hoistableDecl, identifiersOf, importPath, inPlaceNames, isJs, scriptStatements, splitVar, topLevelDeclarations, windowAliases, setFeatureGlobalsFile, withDomImports, windowVarNames, implicitGlobals } from "./scripts.ts";
 import { withoutSdkWarnings } from "./build-output.ts";
-import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, existsSync, statSync, lstatSync, readdirSync, rmSync, unlinkSync, symlinkSync, readlinkSync, realpathSync, renameSync, linkSync } from "node:fs";
+import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, existsSync, statSync, lstatSync, readdirSync, rmSync, unlinkSync, symlinkSync, readlinkSync, realpathSync, renameSync, linkSync, type Stats } from "node:fs";
 import { dirname, join, relative, resolve, basename, extname, sep } from "node:path";
-import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { availableParallelism, tmpdir, totalmem } from "node:os";
 import { createRequire, registerHooks } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
@@ -22,7 +22,7 @@ import { elementSetFor, scanElementSet, writeElementSet, type ElementSet } from 
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
 import { BuildCache, cacheEnabled, fastKey, hashText, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
-import { FEATURES_FILE, FEATURES_SPECIFIER, below, featuresSource, scanFeatures, transparentRenderer, type FeatureScan, type Source as FeatureSource } from "./features.ts";
+import { FEATURES_FILE, FEATURES_SPECIFIER, below, featuresSource, scanFeatures, sourceUsesFileFeatures, transparentRenderer, type FeatureScan, type Source as FeatureSource } from "./features.ts";
 import { findScriptc } from "./scriptc.ts";
 export { findScriptc } from "./scriptc.ts";
 import { PAGE_TABLES_DIR, PAGE_TABLES_FILE } from "../shared/page-tables.ts";
@@ -31,8 +31,9 @@ import { BuildProgress, parseTimingLine, type TimingEvent } from "./progress.ts"
 import { appInfoOf, bundledInfo, type AppInfo } from "./app-info.ts";
 import { packageMacApp } from "./package-macos.ts";
 import { writeDevSources } from "./source-map.ts";
+import { resolveModule } from "./resolve.ts";
+import { ROOT } from "./root.ts";
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const RUNTIME = join(ROOT, "runtime");
 const HOST = join(ROOT, "host");
 export const color = process.stderr.isTTY ?? false;
@@ -129,47 +130,14 @@ function sourceFileFor(path: string): string | null {
   return null;
 }
 
-const PROBE = "native-probe:";
-/** The file a probe resolves from, set for the duration of one resolveSpecifier call. */
-let probeParent: string | null = null;
-const esmResolve = typeof registerHooks === "function";
-
-// A package's "import" condition names the ESM build, which is the one an app's `import` runs;
-// require() would find its CommonJS build instead, whose requires scriptc can't compile.
-// import.meta.resolve only ever resolves from native's own file, so a resolve hook hands the
-// loader the app file to resolve from.
-if (esmResolve) {
-  registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (probeParent !== null && specifier.startsWith(PROBE)) {
-        return nextResolve(specifier.slice(PROBE.length), { ...context, parentURL: probeParent });
-      }
-      return nextResolve(specifier, context);
-    },
-  });
-}
-
 /** The file a specifier names, resolved as Node's ESM loader would from the importing file, so
  *  the app's own node_modules is searched (where its dependencies are installed). */
 function resolveSpecifier(spec: string, fromFile: string, appDir: string): string | null {
+  // A package's "import" condition names the ESM build, which is the one an app's `import` runs;
+  // require() would find its CommonJS build instead, whose requires scriptc can't compile.
   const from = (parent: string): string | null => {
-    if (esmResolve) {
-      probeParent = pathToFileURL(resolve(parent)).href;
-      try {
-        return sourceFileFor(fileURLToPath(import.meta.resolve(PROBE + spec)));
-      } catch {
-        return null; // a Node builtin, or a package that isn't installed
-      } finally {
-        probeParent = null;
-      }
-    }
-    // Node before 22.15 has no synchronous resolve hook. A require made beside the file finds the
-    // same node_modules, though with require's conditions (a package's CommonJS build).
-    try {
-      return sourceFileFor(createRequire(join(dirname(parent), "_.js")).resolve(spec));
-    } catch {
-      return null; // a Node builtin, or a package that isn't installed
-    }
+    const found = resolveModule(spec, parent, "import");
+    return found === null ? null : sourceFileFor(found);
   };
   const hit = from(fromFile);
   if (hit !== null) return hit;
@@ -186,11 +154,9 @@ function resolveSpecifier(spec: string, fromFile: string, appDir: string): strin
 function resolveRequired(spec: string, fromFile: string, appDir: string): string | null {
   const from = (parent: string): string | null => {
     const dir = dirname(parent);
-    try {
-      return copyableFile(sourceFileFor(createRequire(join(dir, "_.js")).resolve(spec)) ?? "");
-    } catch {
-      // A Node builtin, an uninstalled package, or a resolution require's own rules won't take.
-    }
+    const found = resolveModule(spec, parent, "require");
+    // Null for a Node builtin, an uninstalled package, or a resolution require's own rules won't take.
+    if (found !== null) return copyableFile(sourceFileFor(found) ?? "");
     if (!spec.startsWith(".") && !spec.startsWith("/")) return null;
     return copyableFile(sourceFileFor(resolve(dir, spec)) ?? "");
   };
@@ -702,6 +668,56 @@ export function vendorSources(appDir: string, srcOut: string): Map<string, strin
   return copySources(appDir, srcOut).bySource;
 }
 
+/**
+ * Whether a source the build can run uses a file feature, which is what makes the build import
+ * the installer and link the picker host code. Walks the specifiers the copy step rewrites — an
+ * import, and a dependency's CommonJS require() — from the app's own files, so a file input a
+ * package hands on through a require reaches the page the same way an imported one does. A source
+ * that can't be read as text counts as using the features, and only copied sources are followed,
+ * so the walk fails closed and stays inside what the app can run.
+ */
+export function copiesUsePickers(appFiles: readonly string[], copies: Map<string, string>, appDir: string): boolean {
+  // A source's text, or null when it can't be read (the caller fails closed).
+  const readsText = (file: string): string | null => {
+    try {
+      const text = readFileSync(file, "utf8");
+      return text.indexOf("\u0000") >= 0 ? null : text;
+    } catch {
+      return null;
+    }
+  };
+  // A helper package that makes the file input is reachable from the app, while a dependency the
+  // app never reaches is not copied and so never visited. A package can hand the input on from
+  // another module (a re-export, an import it exports again, or a require), so a dependency's own
+  // specifiers are followed too.
+  const sources = new Set<string>(appFiles);
+  for (const [source] of copies) sources.add(source);
+  const seen = new Set<string>();
+  const pending = [...appFiles];
+  while (pending.length > 0) {
+    const file = pending.pop()!;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const text = readsText(file);
+    if (text === null) return true;
+    if (sourceUsesFileFeatures(text)) return true;
+    const reached: string[] = [];
+    for (const match of text.matchAll(SPECIFIER)) {
+      const target = resolveSpecifier(match[2], file, appDir);
+      if (target !== null) reached.push(target);
+    }
+    for (const match of text.matchAll(REQUIRED)) {
+      if (inComment(text, match.index ?? 0)) continue;
+      const target = resolveRequired(match[2], file, appDir);
+      if (target !== null) reached.push(target);
+    }
+    for (const target of reached) {
+      if (sources.has(target) && !seen.has(target)) pending.push(target);
+    }
+  }
+  return false;
+}
+
 /** The vendored project a build analyzes, without compiling it: the app's sources copied and
  *  the JSX runtime wired to the build's own module, exactly as a build writes them before it
  *  compiles. `native dev`'s coverage check reads this program, so its findings are the build's. */
@@ -798,8 +814,18 @@ export function jsxSettings(appDir: string, dev: boolean): JsxSettings {
  *  packages copied beside it are dependencies whose shipped JavaScript isn't the app's to check.
  *  `strictNullChecks` matches what the JSX config sets; scriptc's own defaults cover the rest. */
 export function writeProjectTsconfig(buildDir: string, entry: string = "./entry.ts"): void {
+  // A program that is not an app build (the dev host) still imports the runtime's feature
+  // constants: map them to the shipped all-on defaults, since no generated module exists.
+  const features = relative(buildDir, join(RUNTIME, "features-default.ts")).split("\\").join("/");
   writeBuildFile(buildDir, join(buildDir, "tsconfig.json"),
-    JSON.stringify({ files: [entry], compilerOptions: { strictNullChecks: true } }, null, 2) + "\n");
+    JSON.stringify({
+      files: [entry],
+      compilerOptions: {
+        strictNullChecks: true,
+        baseUrl: ".",
+        paths: { "@native/features": [features.startsWith(".") ? features : "./" + features] },
+      },
+    }, null, 2) + "\n");
 }
 
 /** Whether a declaration the build copies asks for the browser's DOM library with a
@@ -1001,13 +1027,9 @@ function extendsFile(spec: string, fromDir: string): string | null {
     }
     return null;
   }
-  const require = createRequire(join(fromDir, "_.js"));
   for (const candidate of [spec, spec + ".json", spec + "/tsconfig.json"]) {
-    try {
-      return require.resolve(candidate);
-    } catch {
-      // try the next spelling
-    }
+    const found = resolveModule(candidate, join(fromDir, "_.js"), "require");
+    if (found !== null && existsSync(found)) return found;
   }
   return null;
 }
@@ -2053,9 +2075,9 @@ const DSYM_OWNER = ".native-build-output";
 /** lstat that treats "a component is missing or is not a directory" as "nothing is there".
  *  Without this, a regular file above the output path makes lstat throw a raw ENOTDIR before the
  *  build's own "is a file, not a directory" diagnostic can report it. */
-function lstatIfPresent(path: string): ReturnType<typeof lstatSync> | undefined {
+function lstatIfPresent(path: string): Stats | undefined {
   try {
-    return lstatSync(path);
+    return lstatSync(path) as Stats;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return undefined;
@@ -3301,12 +3323,19 @@ export interface ScriptcResult {
 /** Runs `command` with its output collected, handing each scriptc timing line to `onTiming` as it
  *  is written instead of collecting it: that is what lets the build follow its phases while the
  *  compiler works. A timing line is only taken out of the output when a reader takes it. */
-function runStreaming(command: string, args: string[], options: SpawnOptions,
-  onTiming?: (event: TimingEvent) => void): Promise<ScriptcResult> {
+function runStreaming(command: string, args: string[], env: NodeJS.ProcessEnv | undefined,
+  onTiming?: (event: TimingEvent) => void, batch = false): Promise<ScriptcResult> {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(command, args, options);
+      // The options are a literal here: the CLI is compiled by scriptc, which reads the call's
+      // shape at compile time (SC2020). `batch` is set only for a Windows batch shim, whose
+      // command line cmd must see verbatim.
+      child = spawn(command, args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: env === undefined ? process.env : { ...process.env, ...env },
+        windowsVerbatimArguments: batch,
+      });
     } catch (error) {
       resolve({ status: null, stdout: "", stderr: "", error: error as Error });
       return;
@@ -3351,18 +3380,14 @@ export async function runScriptc(args: string[], env?: NodeJS.ProcessEnv,
   // The compiler's warnings for a large program (the whole SDK runtime) run past a megabyte. A
   // spawnSync had to be given a maxBuffer well above its 1 MB default to keep them; this reader
   // streams and keeps every line, so nothing is truncated at any size.
-  const options: SpawnOptions = env === undefined
-    ? { stdio: ["ignore", "pipe", "pipe"] }
-    : { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env } };
   if (isBatchShim(scriptcPath)) {
     // cmd strips the first and last quote of a /c line that starts with one, so the line carries a
     // wrapping pair of its own: without it the trailing arguments are cut off and the compiler
     // sees no command at all.
     const command = '"' + [batchQuote(scriptcPath), ...args.map(batchQuote)].join(" ") + '"';
-    return runStreaming(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", command],
-                        { ...options, windowsVerbatimArguments: true }, onTiming);
+    return runStreaming(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", command], env, onTiming, true);
   }
-  return runStreaming(scriptcPath, args, options, onTiming);
+  return runStreaming(scriptcPath, args, env, onTiming);
 }
 
 /** Links scriptc's contract types into a build directory, so generated code resolves them from
@@ -3502,7 +3527,7 @@ export function buildHostObjects(buildDir: string, extraLibrary: string | null =
   // A build that can't open a picker doesn't name the dialog functions in its manifest: their
   // host code isn't linked, and nothing in the program calls them.
   if (!withPickers) {
-    manifest.functions = manifest.functions.filter((f: { name: string }) => !/^hostPick(Open|Save|Dir)$/.test(f.name));
+    manifest.functions = manifest.functions.filter((f: { name: string }) => !/^hostPick(Open|Save|Dir)$/.test(f.name) && f.name !== "hostDirWalk");
   }
   manifest.libraries = objects;
   if (extraLibrary !== null) manifest.libraries.push(extraLibrary);
@@ -3529,13 +3554,15 @@ function scanBuildFeatures(built: AppBuild, srcOut: string, copied: Vendored): F
       return "";
     }
   };
+  // A declaration file is types only: it runs nothing, so it names no feature.
+  const declaration = /\.d\.[cm]?ts$/i;
   for (const original of copied.appFiles) {
-    if (below(original, runtimeDir)) continue;
+    if (below(original, runtimeDir) || declaration.test(original)) continue;
     const out = join(srcOut, relative(built.appDir, original));
     app.push({ path: out, text: read(out) });
   }
   for (const [original, out] of copied.bySource) {
-    if (below(original, runtimeDir) || transparentRenderer(original)) continue;
+    if (below(original, runtimeDir) || transparentRenderer(original) || declaration.test(original)) continue;
     deps.push({ path: out, text: read(out) });
   }
   let html = "";
@@ -3655,8 +3682,15 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   writeBuildFile(buildDir, join(buildDir, FEATURES_FILE), featuresSource(features));
   if (process.env["NATIVE_FEATURES"] === "1") {
     console.error(`native: features file input ${features.fileInput ? "on" : "off"}, ` +
-      `drop files ${features.dropFiles ? "on" : "off"} (${features.complete ? "complete" : "incomplete"} element set, ${features.tags.length} tags)`);
+      `drop files ${features.dropFiles ? "on" : "off"}, download ${features.download ? "on" : "off"} (${features.complete ? "complete" : "incomplete"} element set, ${features.tags.length} tags)`);
   }
+
+  // The picker scan in compileApp sees the page's own scripts; a file input, a download link or a
+  // picker can also live in a module the page imports or a dependency requires. Scan the whole
+  // module graph here, failing closed: a module that can't be read as text counts as using the
+  // features. The same decision imports the installer before the page mounts and links the picker
+  // host code.
+  const needsPickers = app.usesPickers || copiesUsePickers(copied.appFiles, copied.bySource, appDir);
 
   // A build that cannot reach a canvas compiles neither context
   // implementation: the generated feature surface installs only the ones the
@@ -3803,6 +3837,10 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     // operations as data properties and the attributes as accessors. Only such a program imports
     // this module; one that can't reflect links none of it.
     ...(reflectsGlobals ? [`import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "window-own.ts")))};`] : []),
+    // The file features install themselves before boot mounts the page: a statically compiled
+    // file field reads the hook seam while it is made, so the installer has to come first. An
+    // app that can't use them never links this module.
+    ...(needsPickers ? [`import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "install-file-input.ts")))};`] : []),
     `import "./boot.ts";`,
     ...entryImports,
     `import { document } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "dom.ts")))};`,
@@ -3811,29 +3849,6 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     "run();",
     "",
   ].join("\n"));
-
-  // The picker scan in compileApp sees the page's own scripts; a file input or picker can also
-  // live in a module the page imports. Scan the whole module graph here, failing closed: a module
-  // that can't be read as text counts as using the picker. Without this, an app whose helper
-  // module opens a picker misses the host object and the FFI declarations and fails to link.
-  const scanUsesPickers = (): boolean => {
-    const picker = /(\bfile\b|FileList|webkitdirectory|showPicker|pickFiles|pickSave|pickDirectory|showOpenFilePicker|showSaveFilePicker|showDirectoryPicker|FileSystem(File|Directory|WritableFile)?Handle|getAsFileSystemHandle|createWritable|\bdownload\b)/;
-    const reads = (file: string): boolean => {
-      try {
-        const text = readFileSync(file, "utf8");
-        // A module with a NUL isn't source this compiler could have read: treat it as a match
-        // rather than skipping it.
-        if (text.indexOf("\u0000") >= 0) return true;
-        return picker.test(text);
-      } catch {
-        return true;
-      }
-    };
-    for (const source of copied.bySource.keys()) if (reads(source)) return true;
-    for (const file of copied.appFiles) if (reads(file)) return true;
-    return false;
-  };
-  const needsPickers = app.usesPickers || scanUsesPickers();
 
   // Native host: the objects cached per build directory, and the ffi manifest beside them. A
   // Windows app's icon is a resource of the executable, so it is compiled into an object first
@@ -3850,7 +3865,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   const files = programManifest(buildDir);
   // The feature decisions are part of the program: a page edit that turns one on or off must
   // compile a new executable even when no copied module changed.
-  const featuresDigest = hashText(JSON.stringify({ fileInput: features.fileInput, dropFiles: features.dropFiles }));
+  const featuresDigest = hashText(JSON.stringify({ fileInput: features.fileInput, dropFiles: features.dropFiles, download: features.download }));
   // The element interfaces this program can construct: the page's tags plus every tag its
   // sources name, complete only when no source can name one at run time (element-set.ts).
   const elementSet = recordElementSet(buildDir, app.tables.tags);
