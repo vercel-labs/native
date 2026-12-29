@@ -145,17 +145,20 @@ export function exprHasCq(id: number): boolean {
 }
 
 /** Evaluates the expression with that id: px, or NaN when its base is indefinite. An em leaf
- *  resolves against `fontSize`, the element's computed font size in px; a cq leaf against `cqw`
- *  and `cqh`, the query container's content box, which default to the viewport (as CSS does
- *  when the element has no container). */
+ *  resolves against `fontSize`, the element's computed font size in px; a cq leaf against the
+ *  query container's content box, which defaults to the viewport (as CSS does when the element has
+ *  no container): cqw and cqh measure its width and height, cqi and cqb its inline and block
+ *  sizes. Those are the same pair in a horizontal writing mode and swap in a vertical one, so a
+ *  caller that knows the container's writing mode passes the inline and block sizes too. */
 export function evalExpr(id: number, base: number, vw: number, vh: number, fontSize: number,
-  cqw: number = vw, cqh: number = vh, rem: number = 16, lh: number = 0): number {
+  cqw: number = vw, cqh: number = vh, rem: number = 16, lh: number = 0, cqi: number = cqw,
+  cqb: number = cqh): number {
   const row = exprRows.row(id);
-  return row === null ? NaN : evalRow(row, base, vw, vh, fontSize, cqw, cqh, rem, lh);
+  return row === null ? NaN : evalRow(row, base, vw, vh, fontSize, cqw, cqh, rem, lh, cqi, cqb);
 }
 
 function evalRow(row: readonly number[], base: number, vw: number, vh: number, fontSize: number,
-  cqw: number, cqh: number, rem: number, lh: number): number {
+  cqw: number, cqh: number, rem: number, lh: number, cqi: number, cqb: number): number {
   const op = row[0];
   if (op === EXPR_LEAF) {
     const v = row[1];
@@ -166,8 +169,10 @@ function evalRow(row: readonly number[], base: number, vw: number, vh: number, f
     if (u === P.U_EM) return v * fontSize;
     if (u === P.U_REM) return v * rem;
     if (u === P.U_LH) return v * lh;
-    if (u === P.U_CQW || u === P.U_CQI) return (v / 100) * cqw;
-    if (u === P.U_CQH || u === P.U_CQB) return (v / 100) * cqh;
+    if (u === P.U_CQW) return (v / 100) * cqw;
+    if (u === P.U_CQH) return (v / 100) * cqh;
+    if (u === P.U_CQI) return (v / 100) * cqi;
+    if (u === P.U_CQB) return (v / 100) * cqb;
     if (u === P.U_CQMIN) return (v / 100) * Math.min(cqw, cqh);
     if (u === P.U_CQMAX) return (v / 100) * Math.max(cqw, cqh);
     if (u === P.U_AUTO) return NaN;
@@ -175,14 +180,14 @@ function evalRow(row: readonly number[], base: number, vw: number, vh: number, f
     return v;
   }
   if (op === EXPR_CLAMP) {
-    const lo = evalExpr(row[2], base, vw, vh, fontSize, cqw, cqh, rem, lh);
-    const val = evalExpr(row[3], base, vw, vh, fontSize, cqw, cqh, rem, lh);
-    const hi = evalExpr(row[4], base, vw, vh, fontSize, cqw, cqh, rem, lh);
+    const lo = evalExpr(row[2], base, vw, vh, fontSize, cqw, cqh, rem, lh, cqi, cqb);
+    const val = evalExpr(row[3], base, vw, vh, fontSize, cqw, cqh, rem, lh, cqi, cqb);
+    const hi = evalExpr(row[4], base, vw, vh, fontSize, cqw, cqh, rem, lh, cqi, cqb);
     return Math.max(lo, Math.min(val, hi));
   }
-  if (op === EXPR_SCALE) return evalExpr(row[1], base, vw, vh, fontSize, cqw, cqh, rem, lh) * row[2];
+  if (op === EXPR_SCALE) return evalExpr(row[1], base, vw, vh, fontSize, cqw, cqh, rem, lh, cqi, cqb) * row[2];
   if (op >= EXPR_ROUND) {
-    const a = (i: number): number => evalExpr(i, base, vw, vh, fontSize, cqw, cqh, rem, lh);
+    const a = (i: number): number => evalExpr(i, base, vw, vh, fontSize, cqw, cqh, rem, lh, cqi, cqb);
     if (op === EXPR_ROUND) {
       const step = a(row[3]);
       if (!(step > 0)) return NaN;
@@ -225,13 +230,13 @@ function evalRow(row: readonly number[], base: number, vw: number, vh: number, f
   }
   if (op === EXPR_SUM) {
     let sum = 0;
-    for (let k = 0; k < row[1]; k++) sum += evalExpr(row[2 + k], base, vw, vh, fontSize, cqw, cqh, rem, lh);
+    for (let k = 0; k < row[1]; k++) sum += evalExpr(row[2 + k], base, vw, vh, fontSize, cqw, cqh, rem, lh, cqi, cqb);
     return sum;
   }
   const n = row[1];
-  let best = evalExpr(row[2], base, vw, vh, fontSize, cqw, cqh, rem, lh);
+  let best = evalExpr(row[2], base, vw, vh, fontSize, cqw, cqh, rem, lh, cqi, cqb);
   for (let k = 1; k < n; k++) {
-    const v = evalExpr(row[2 + k], base, vw, vh, fontSize, cqw, cqh, rem, lh);
+    const v = evalExpr(row[2 + k], base, vw, vh, fontSize, cqw, cqh, rem, lh, cqi, cqb);
     best = op === EXPR_MIN ? Math.min(best, v) : Math.max(best, v);
   }
   return best;
