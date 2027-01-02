@@ -2193,6 +2193,12 @@ pub fn build(b: *std.Build) void {
         .{ .path = "build/app.zig", .pattern = "\"-DNATIVE_SDK_ALLOW_WEBKITGTK_STUB\"" },
         .{ .path = "src/tooling/templates.zig", .pattern = "\"-DNATIVE_SDK_ALLOW_WEBKITGTK_STUB\"" },
     });
+    addFileContainsCheckStep(b, file_contains_checker, test_step, "test-linux-secret-schema-layout", "Verify the Linux SecretSchema mirror keeps libsecret's full layout and static zero-reserved initialization", &.{
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "typedef struct native_sdk_secret_schema_attribute {\n    const char *name;\n    int type;\n} native_sdk_secret_schema_attribute_t;" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "typedef struct native_sdk_secret_schema {\n    const char *name;\n    int flags;\n    native_sdk_secret_schema_attribute_t attributes[32];\n    int reserved;\n    void *reserved_pointers[7];\n} native_sdk_secret_schema_t;" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "static const native_sdk_secret_schema_t native_sdk_credential_schema = {" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = ".reserved = 0,\n    .reserved_pointers = { NULL }," },
+    });
     addLayoutCheckStep(b, test_step, "test-windows-webview2-loader-layout", "Verify the vendored WebView2 loader binaries are present", &.{
         "third_party/webview2/x64/WebView2Loader.dll",
         "third_party/webview2/arm64/WebView2Loader.dll",

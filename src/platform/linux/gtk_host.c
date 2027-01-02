@@ -5163,10 +5163,17 @@ typedef struct native_sdk_secret_schema_attribute {
     int type;
 } native_sdk_secret_schema_attribute_t;
 
+/* Must match libsecret's SecretSchema in full, private members included:
+ * libsecret reads `reserved` as a refcount (0 marks a static schema that it
+ * never mutates, while a positive value triggers an atomic increment in
+ * place). Without the trailing fields, `reserved` read past the end of our
+ * static const schema into adjacent read-only memory. */
 typedef struct native_sdk_secret_schema {
     const char *name;
     int flags;
     native_sdk_secret_schema_attribute_t attributes[32];
+    int reserved;
+    void *reserved_pointers[7];
 } native_sdk_secret_schema_t;
 
 typedef gboolean (*native_sdk_secret_password_store_sync_fn)(const native_sdk_secret_schema_t *schema, const char *collection, const char *label, const char *password, GCancellable *cancellable, GError **error, ...);
@@ -5184,13 +5191,15 @@ typedef struct native_sdk_secret_api {
 static native_sdk_secret_api_t native_sdk_secret_api = {0};
 
 static const native_sdk_secret_schema_t native_sdk_credential_schema = {
-    "dev.native_sdk.Credential",
-    0,
-    {
+    .name = "dev.native_sdk.Credential",
+    .flags = 0,
+    .attributes = {
         { "service", 0 },
         { "account", 0 },
         { NULL, 0 },
     },
+    .reserved = 0,
+    .reserved_pointers = { NULL },
 };
 
 static void *native_sdk_dlsym(void *handle, const char *name) {
