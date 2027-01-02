@@ -7441,6 +7441,17 @@ size_t native_sdk_windows_show_save_dialog(Host *host, const WindowsSaveDialogOp
     return written;
 }
 
+static bool isAsciiCancel(const wchar_t *text) {
+    static constexpr wchar_t kCancel[] = L"cancel";
+    if (!text) return false;
+    for (size_t i = 0; i < 6; ++i) {
+        wchar_t ch = text[i];
+        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch + (L'a' - L'A'));
+        if (ch != kCancel[i]) return false;
+    }
+    return text[6] == L'\0';
+}
+
 int native_sdk_windows_show_message_dialog(Host *host, const WindowsMessageDialogOpts *opts) {
     if (!host || !opts) return 0;
     std::wstring title = widen(slice(opts->title, opts->title_len));
@@ -7456,6 +7467,13 @@ int native_sdk_windows_show_message_dialog(Host *host, const WindowsMessageDialo
     buttons[button_count++] = { 100, primary.c_str() };
     if (!secondary.empty()) buttons[button_count++] = { 101, secondary.c_str() };
     if (!tertiary.empty()) buttons[button_count++] = { 102, tertiary.c_str() };
+
+    /* The result a dismissal (Escape, close) reports: "Cancel", else the last
+     * button, so that it does not confirm the primary action. */
+    int dismiss = buttons[button_count - 1].nButtonID - 100;
+    for (int i = button_count - 1; i >= 0; --i) {
+        if (isAsciiCancel(buttons[i].pszButtonText)) dismiss = buttons[i].nButtonID - 100;
+    }
 
     TASKDIALOGCONFIG config = {};
     config.cbSize = sizeof(config);
@@ -7479,31 +7497,41 @@ int native_sdk_windows_show_message_dialog(Host *host, const WindowsMessageDialo
     static TaskDialogIndirectFn task_dialog = reinterpret_cast<TaskDialogIndirectFn>(
         reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"comctl32.dll"), "TaskDialogIndirect")));
     if (task_dialog) {
-        int pressed = 100;
+        int pressed = 0;
         HRESULT hr = task_dialog(&config, &pressed, nullptr, nullptr);
-        if (FAILED(hr)) return 0;
-        if (pressed == 101) return 1;
-        if (pressed == 102) return 2;
-        return 0;
+        if (SUCCEEDED(hr)) {
+            if (pressed == 100) return 0;
+            if (pressed == 101) return 1;
+            if (pressed == 102) return 2;
+        }
+        return dismiss;
     }
 
     UINT type = MB_OK;
     if (button_count == 2) type = MB_OKCANCEL;
     if (button_count == 3) type = MB_YESNOCANCEL;
     type |= opts->style == 2 ? MB_ICONERROR : (opts->style == 1 ? MB_ICONWARNING : MB_ICONINFORMATION);
+    /* A primary button labelled "Cancel" is reported by IDCANCEL, so the last
+     * caption has to be the default for Enter to keep reporting it. */
+    if (dismiss == 0 && button_count > 1) type |= button_count == 2 ? MB_DEFBUTTON2 : MB_DEFBUTTON3;
     std::wstring text = message;
     if (!informative.empty()) {
         if (!text.empty()) text += L"\n\n";
         text += informative;
     }
     const int result = MessageBoxW(parentWindow(host), text.c_str(), title.empty() ? L"native-sdk" : title.c_str(), type);
-    if (button_count == 3) {
-        if (result == IDNO) return 1;
-        if (result == IDCANCEL) return 2;
-        return 0;
+    if (result == 0 || result == IDCANCEL || button_count == 1) return dismiss;
+    /* The captions are fixed: IDCANCEL (the Cancel caption, Escape, close) is
+     * the dismiss button, and OK or Yes, then No, are the others in order. */
+    int others[3] = {};
+    int other_count = 0;
+    for (int i = 0; i < button_count; ++i) {
+        const int code = buttons[i].nButtonID - 100;
+        if (code != dismiss) others[other_count++] = code;
     }
-    if (result == IDCANCEL) return 1;
-    return 0;
+    if (result == IDNO) return other_count > 1 ? others[1] : dismiss;
+    if (result == IDOK || result == IDYES) return other_count > 0 ? others[0] : dismiss;
+    return dismiss;
 }
 
 int native_sdk_windows_show_notification(Host *host, const char *title, size_t title_len, const char *subtitle, size_t subtitle_len, const char *body, size_t body_len, const char *notification_id, size_t notification_id_len, const char *action_label, size_t action_label_len, const char *action_command, size_t action_command_len) {

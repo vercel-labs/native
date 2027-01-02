@@ -134,6 +134,17 @@ Returns an optional path string.
 
 **MessageDialogResult**: `primary`, `secondary`, `tertiary`
 
+### Dismissing a message dialog
+
+A dismissal has no result of its own. On Linux and Windows, Escape and the close button report:
+
+1. The button labelled `Cancel` (ASCII case-insensitive), if there is one.
+2. Otherwise the last button shown: `tertiary`, else `secondary`, else `primary`.
+
+A translated label does not match `Cancel`, so put the cancel button last, as in `Speichern` / `Nicht speichern` / `Abbrechen`. In a dialog whose translated cancel button is not last, such as `Abbrechen` / `Löschen`, a dismissal reports another button.
+
+macOS leaves dismissal to AppKit, where Escape activates a button titled `Cancel` and the alert has no close button.
+
 ## FileFilter
 
 ```zig

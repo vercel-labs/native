@@ -1928,6 +1928,19 @@ test "linux message dialogs construct alerts with a non-null format string" {
     ) == null);
 }
 
+test "linux message dialogs route dismissal and errors to the cancel button" {
+    const host_source = @embedFile("gtk_host.c");
+    const done_at = std.mem.indexOf(u8, host_source, "static void native_sdk_alert_done(") orelse return error.TestExpectedEqual;
+    const dialog_tail = host_source[done_at..];
+    try std.testing.expect(std.mem.indexOf(u8, dialog_tail, "else if (response >= 0)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog_tail, "state->response = 0;") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog_tail, "if (g_ascii_strcasecmp(buttons[i], \"cancel\") == 0) return i;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog_tail, "const int dismiss = native_sdk_alert_dismiss_button(buttons);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog_tail, "gtk_alert_dialog_set_cancel_button(dialog, dismiss);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog_tail, "results[count] = 2;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog_tail, "return results[(state.response >= 0 && state.response < count) ? state.response : dismiss];") != null);
+}
+
 test "linux notification actions use process-scoped opaque tokens" {
     const host_source = @embedFile("gtk_host.c");
     try std.testing.expect(std.mem.indexOf(

@@ -1879,6 +1879,9 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\        app_mod.linkSystemLibrary("c", .{});
         \\        if (web_engine == .chromium) app_mod.linkSystemLibrary("stdc++", .{});
         \\    } else if (platform == .windows) {
+        \\        // Common-controls v6 and per-monitor-v2 DPI awareness. Without v6,
+        \\        // message dialogs fall back to MessageBoxW and lose their labels.
+        \\        exe.win32_manifest = nativeSdkPath(b, native_sdk_path, "assets/native-sdk.manifest");
         \\        switch (web_engine) {
         \\            .system => if (web_layer) {
         \\                // The vendored WebView2 SDK header (third_party/webview2)
@@ -4282,6 +4285,9 @@ test "writeDefaultApp emits Vite project files" {
     try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "const package_exe = if (package_optimize == optimize) exe else pkg: {") != null);
     try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "if (target.result.os.tag == .windows and package_optimize != .Debug) {") != null);
     try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "built.subsystem = .windows;") != null);
+    // Without the application manifest a Windows exe binds comctl32 v5
+    // (message dialogs lose their button labels) and is not DPI aware.
+    try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "exe.win32_manifest = nativeSdkPath(b, native_sdk_path, \"assets/native-sdk.manifest\");") != null);
     try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "package.addFileArg(package_exe.getEmittedBin());") != null);
     try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "package.step.dependOn(&package_exe.step);") != null);
     try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "package_optimize_name,") != null);

@@ -2767,6 +2767,25 @@ fn flattenFilters(filters: []const platform_mod.FileFilter, buffer: []u8) []cons
     return buffer[0..offset];
 }
 
+test "windows message dialogs map dismissal and errors to the cancel button" {
+    const host_source = @embedFile("webview2_host.cpp");
+    const helper_at = std.mem.indexOf(u8, host_source, "static bool isAsciiCancel(") orelse return error.TestExpectedEqual;
+    const helper_tail = host_source[helper_at..];
+    const fn_end = std.mem.indexOf(u8, helper_tail, "int native_sdk_windows_show_notification(") orelse return error.TestExpectedEqual;
+    const dialog_block = helper_tail[0..fn_end];
+    try std.testing.expect(std.mem.indexOf(u8, dialog_block, "static constexpr wchar_t kCancel[] = L\"cancel\";") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog_block, "if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch + (L'a' - L'A'));") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog_block, "return text[6] == L'\\0';") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog_block, "_wcsicmp") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog_block, "if (isAsciiCancel(buttons[i].pszButtonText)) dismiss = buttons[i].nButtonID - 100;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog_block, "if (SUCCEEDED(hr))") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog_block, "if (pressed == 100) return 0;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog_block, "if (dismiss == 0 && button_count > 1) type |= button_count == 2 ? MB_DEFBUTTON2 : MB_DEFBUTTON3;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog_block, "if (result == 0 || result == IDCANCEL || button_count == 1) return dismiss;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog_block, "if (result == IDNO) return other_count > 1 ? others[1] : dismiss;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog_block, "if (result == IDOK || result == IDYES) return other_count > 0 ? others[0] : dismiss;") != null);
+}
+
 test "windows platform module exports type" {
     _ = WindowsPlatform;
     _ = global_shortcuts;

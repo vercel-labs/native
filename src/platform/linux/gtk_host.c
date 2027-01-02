@@ -6619,12 +6619,24 @@ typedef struct native_sdk_alert_state {
 static void native_sdk_alert_done(GObject *source, GAsyncResult *result, gpointer data) {
     native_sdk_alert_state_t *state = data;
     GError *error = NULL;
-    state->response = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source), result, &error);
+    const int response = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source), result, &error);
     if (error) {
         g_error_free(error);
-        state->response = 0;
+    } else if (response >= 0) {
+        state->response = response;
     }
     g_main_loop_quit(state->loop);
+}
+
+/* The button a dismissal (Escape, close) selects: "Cancel", else the last
+ * one, so that it does not confirm the primary action. */
+static int native_sdk_alert_dismiss_button(const char *const *buttons) {
+    int last = 0;
+    for (int i = 0; buttons[i]; i++) {
+        if (g_ascii_strcasecmp(buttons[i], "cancel") == 0) return i;
+        last = i;
+    }
+    return last;
 }
 
 int native_sdk_gtk_show_message_dialog(native_sdk_gtk_host_t *host, const native_sdk_gtk_message_dialog_opts_t *opts) {
@@ -6638,11 +6650,23 @@ int native_sdk_gtk_show_message_dialog(native_sdk_gtk_host_t *host, const native
     char *tertiary = native_sdk_bytes_to_string(opts->tertiary_button, opts->tertiary_button_len);
     gtk_alert_dialog_set_message(dialog, title ? title : (message ? message : ""));
     if (informative || (title && message)) gtk_alert_dialog_set_detail(dialog, informative ? informative : message);
+    /* Packed, because the first NULL ends the array: a tertiary button without
+     * a secondary one still has to be shown. */
     const char *buttons[4] = { primary ? primary : "OK", NULL, NULL, NULL };
-    if (secondary) buttons[1] = secondary;
-    if (tertiary) buttons[2] = tertiary;
+    int results[3] = { 0 };
+    int count = 1;
+    if (secondary) {
+        results[count] = 1;
+        buttons[count++] = secondary;
+    }
+    if (tertiary) {
+        results[count] = 2;
+        buttons[count++] = tertiary;
+    }
     gtk_alert_dialog_set_buttons(dialog, buttons);
-    native_sdk_alert_state_t state = { .loop = g_main_loop_new(NULL, FALSE), .response = 0 };
+    const int dismiss = native_sdk_alert_dismiss_button(buttons);
+    gtk_alert_dialog_set_cancel_button(dialog, dismiss);
+    native_sdk_alert_state_t state = { .loop = g_main_loop_new(NULL, FALSE), .response = dismiss };
     if (state.loop) {
         gtk_alert_dialog_choose(dialog, native_sdk_parent_window(host), NULL, native_sdk_alert_done, &state);
         g_main_loop_run(state.loop);
@@ -6655,7 +6679,5 @@ int native_sdk_gtk_show_message_dialog(native_sdk_gtk_host_t *host, const native
     if (secondary) free(secondary);
     if (tertiary) free(tertiary);
     g_object_unref(dialog);
-    if (state.response <= 0) return 0;
-    if (state.response == 1) return 1;
-    return 2;
+    return results[(state.response >= 0 && state.response < count) ? state.response : dismiss];
 }
