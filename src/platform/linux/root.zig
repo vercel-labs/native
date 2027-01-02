@@ -1934,6 +1934,7 @@ test "linux message dialogs route dismissal and errors to the cancel button" {
     const dialog_tail = host_source[done_at..];
     try std.testing.expect(std.mem.indexOf(u8, dialog_tail, "else if (response >= 0)") != null);
     try std.testing.expect(std.mem.indexOf(u8, dialog_tail, "state->response = 0;") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dialog_tail, "if (g_ascii_strcasecmp(buttons[i], \"cancel\") == 0) return i;") != null);
     try std.testing.expect(std.mem.indexOf(u8, dialog_tail, "const int dismiss = native_sdk_alert_dismiss_button(buttons);") != null);
     try std.testing.expect(std.mem.indexOf(u8, dialog_tail, "gtk_alert_dialog_set_cancel_button(dialog, dismiss);") != null);
     try std.testing.expect(std.mem.indexOf(u8, dialog_tail, "results[count] = 2;") != null);
