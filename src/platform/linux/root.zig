@@ -1594,18 +1594,34 @@ fn updateTrayShell(context: ?*anyopaque, status_item_id: platform_mod.StatusItem
 const tray_detail_separator = " — ";
 const tray_label_pool_bytes = platform_mod.max_tray_items * (platform_mod.max_tray_item_label_bytes + platform_mod.max_tray_item_detail_bytes + tray_detail_separator.len) * 2;
 
+fn appendEscapedTrayBytes(part: []const u8, pool: []u8, used: *usize) error{InvalidTrayOptions}!void {
+    for (part) |byte| {
+        const needed: usize = if (byte == '_') 2 else 1;
+        if (pool.len - used.* < needed) return error.InvalidTrayOptions;
+        pool[used.*] = byte;
+        used.* += 1;
+        if (byte == '_') {
+            pool[used.*] = '_';
+            used.* += 1;
+        }
+    }
+}
+
 /// Translate status-item rows to plain dbusmenu rows: rich readouts
 /// degrade to text, a segmented row becomes one radio row per option
 /// (validation counts options against the row limit), and only command
 /// and agent rows can be clicked. Pure (no host calls), so the mapping is
-/// unit-testable on every build host.
-fn trayRowsToGtk(items: []const platform_mod.TrayMenuItem, buffer: *[platform_mod.max_tray_items]GtkTrayRow, label_pool: *[tray_label_pool_bytes]u8) []const GtkTrayRow {
+/// unit-testable on every build host. Bounds-checks row and pool capacity
+/// so unvalidated direct-SDK calls fail with `error.InvalidTrayOptions`
+/// instead of panicking.
+fn trayRowsToGtk(items: []const platform_mod.TrayMenuItem, buffer: *[platform_mod.max_tray_items]GtkTrayRow, label_pool: *[tray_label_pool_bytes]u8) error{InvalidTrayOptions}![]const GtkTrayRow {
     var count: usize = 0;
     var pool_used: usize = 0;
     for (items) |item| {
         if (item.segmented) |segmented| {
             for (segmented.options) |option| {
-                const label = escapeMenuLabelUnderscores(option.label, label_pool, &pool_used);
+                if (count >= buffer.len) return error.InvalidTrayOptions;
+                const label = try trayRowLabel(.{ .label = option.label, .detail = "" }, label_pool, &pool_used);
                 buffer[count] = .{
                     .item_id = option.id,
                     .label = label.ptr,
@@ -1622,9 +1638,10 @@ fn trayRowsToGtk(items: []const platform_mod.TrayMenuItem, buffer: *[platform_mo
             }
             continue;
         }
+        if (count >= buffer.len) return error.InvalidTrayOptions;
         const text = platform_mod.trayFallbackText(item);
         const actionable = item.role == .command or item.role == .agent;
-        const label = trayRowLabel(text, label_pool, &pool_used);
+        const label = try trayRowLabel(text, label_pool, &pool_used);
         buffer[count] = .{
             .item_id = if (actionable) item.id else 0,
             .label = label.ptr,
@@ -1642,19 +1659,16 @@ fn trayRowsToGtk(items: []const platform_mod.TrayMenuItem, buffer: *[platform_mo
     return buffer[0..count];
 }
 
-fn trayRowLabel(text: platform_mod.TrayFallbackText, pool: []u8, used: *usize) []const u8 {
-    if (text.detail.len == 0) return escapeMenuLabelUnderscores(text.label, pool, used);
-    const start = used.*;
-    for ([_][]const u8{ text.label, tray_detail_separator, text.detail }) |part| {
-        for (part) |byte| {
-            pool[used.*] = byte;
-            used.* += 1;
-            if (byte == '_') {
-                pool[used.*] = '_';
-                used.* += 1;
-            }
-        }
+fn trayRowLabel(text: platform_mod.TrayFallbackText, pool: []u8, used: *usize) error{InvalidTrayOptions}![]const u8 {
+    if (text.detail.len == 0) {
+        const start = used.*;
+        try appendEscapedTrayBytes(text.label, pool, used);
+        return pool[start..used.*];
     }
+    const start = used.*;
+    try appendEscapedTrayBytes(text.label, pool, used);
+    try appendEscapedTrayBytes(tray_detail_separator, pool, used);
+    try appendEscapedTrayBytes(text.detail, pool, used);
     return pool[start..used.*];
 }
 
@@ -1663,7 +1677,7 @@ fn updateTrayMenu(context: ?*anyopaque, status_item_id: platform_mod.StatusItemI
     if (self.web_engine != .system) return error.UnsupportedService;
     var buffer: [platform_mod.max_tray_items]GtkTrayRow = undefined;
     var label_pool: [tray_label_pool_bytes]u8 = undefined;
-    const rows = trayRowsToGtk(items, &buffer, &label_pool);
+    const rows = try trayRowsToGtk(items, &buffer, &label_pool);
     if (native_sdk_gtk_update_tray_menu(self.host, status_item_id, rows.ptr, rows.len) == 0) return error.InvalidTrayOptions;
 }
 
@@ -2334,7 +2348,7 @@ test "linux status item rows degrade rich content to plain dbusmenu rows" {
     };
     var buffer: [platform_mod.max_tray_items]GtkTrayRow = undefined;
     var label_pool: [tray_label_pool_bytes]u8 = undefined;
-    const rows = trayRowsToGtk(&items, &buffer, &label_pool);
+    const rows = try trayRowsToGtk(&items, &buffer, &label_pool);
     try std.testing.expectEqual(@as(usize, 6), rows.len);
 
     try std.testing.expectEqual(@as(u32, 1), rows[0].item_id);
@@ -2367,9 +2381,29 @@ test "linux status item label pool holds a full menu of worst-case rows" {
     const items = [_]platform_mod.TrayMenuItem{.{ .id = 1, .label = label, .detail = detail, .command = "x" }} ** platform_mod.max_tray_items;
     var buffer: [platform_mod.max_tray_items]GtkTrayRow = undefined;
     var label_pool: [tray_label_pool_bytes]u8 = undefined;
-    const rows = trayRowsToGtk(&items, &buffer, &label_pool);
+    const rows = try trayRowsToGtk(&items, &buffer, &label_pool);
     try std.testing.expectEqual(items.len, rows.len);
     try std.testing.expectEqual((label.len + detail.len) * 2 + tray_detail_separator.len, rows[rows.len - 1].label_len);
+}
+
+test "linux status item row conversion rejects unvalidated row or label overflow" {
+    var buffer: [platform_mod.max_tray_items]GtkTrayRow = undefined;
+    var label_pool: [tray_label_pool_bytes]u8 = undefined;
+
+    const too_many = [_]platform_mod.TrayMenuItem{.{ .id = 1, .label = "A", .command = "x" }} ** (platform_mod.max_tray_items + 1);
+    try std.testing.expectError(error.InvalidTrayOptions, trayRowsToGtk(&too_many, &buffer, &label_pool));
+
+    const seg_options = [_]platform_mod.TraySegmentOption{.{ .id = 1, .label = "O", .command = "x" }} ** 2;
+    var expanded: [platform_mod.max_tray_items]platform_mod.TrayMenuItem = [_]platform_mod.TrayMenuItem{.{ .id = 1, .label = "A", .command = "x" }} ** platform_mod.max_tray_items;
+    expanded[platform_mod.max_tray_items - 1] = .{ .role = .segmented, .segmented = .{ .options = &seg_options } };
+    try std.testing.expectError(error.InvalidTrayOptions, trayRowsToGtk(&expanded, &buffer, &label_pool));
+
+    const huge = "_" ** (tray_label_pool_bytes / 2 + 1);
+    const overflow_label = [_]platform_mod.TrayMenuItem{.{ .id = 1, .label = huge, .command = "x" }};
+    try std.testing.expectError(error.InvalidTrayOptions, trayRowsToGtk(&overflow_label, &buffer, &label_pool));
+
+    const overflow_detail = [_]platform_mod.TrayMenuItem{.{ .id = 1, .label = "A", .detail = huge, .role = .info }};
+    try std.testing.expectError(error.InvalidTrayOptions, trayRowsToGtk(&overflow_detail, &buffer, &label_pool));
 }
 
 test "linux close-request hides only while the app stays reachable and never traps an app close" {

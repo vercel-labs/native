@@ -209,6 +209,10 @@ static GVariant *native_sdk_status_item_pixmaps(const char *path) {
         const int width = gdk_pixbuf_get_width(pixbuf);
         const int height = gdk_pixbuf_get_height(pixbuf);
         const int channels = gdk_pixbuf_get_n_channels(pixbuf);
+        if (channels < 3) {
+            g_object_unref(pixbuf);
+            break;
+        }
         const size_t stride = (size_t)gdk_pixbuf_get_rowstride(pixbuf);
         const guchar *pixels = gdk_pixbuf_read_pixels(pixbuf);
         const size_t size = (size_t)width * (size_t)height * 4;
@@ -478,7 +482,7 @@ static GVariant *native_sdk_status_item_row_properties(const native_sdk_status_i
         g_variant_builder_add(&properties, "{sv}", "type", g_variant_new_string("separator"));
         return g_variant_ref_sink(g_variant_builder_end(&properties));
     }
-    g_variant_builder_add(&properties, "{sv}", "label", g_variant_new_take_string(g_utf8_make_valid(row->label, (gssize)row->label_len)));
+    g_variant_builder_add(&properties, "{sv}", "label", g_variant_new_take_string(row->label && row->label_len > 0 ? g_utf8_make_valid(row->label, (gssize)row->label_len) : g_strdup("")));
     g_variant_builder_add(&properties, "{sv}", "enabled", g_variant_new_boolean(row->enabled));
     if (row->radio) {
         g_variant_builder_add(&properties, "{sv}", "toggle-type", g_variant_new_string("radio"));

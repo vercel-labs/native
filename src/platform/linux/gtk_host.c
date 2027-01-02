@@ -5015,7 +5015,7 @@ static void native_sdk_tray_activated(void *context) {
 static void native_sdk_tray_activation_token(void *context, const char *token) {
     native_sdk_gtk_host_t *host = context;
     g_free(host->activation_token);
-    host->activation_token = g_strdup(token);
+    host->activation_token = token && token[0] ? g_strdup(token) : NULL;
 }
 
 static gboolean native_sdk_tray_lost_timeout(gpointer data);
@@ -5064,6 +5064,7 @@ static gboolean native_sdk_tray_lost_timeout(gpointer data) {
     host->tray_lost_source = 0;
     GDBusConnection *bus = g_application_get_dbus_connection(G_APPLICATION(host->app));
     if (!bus) {
+        host->tray_lost_while_locked = 0;
         native_sdk_show_close_hidden_windows(host);
         return G_SOURCE_REMOVE;
     }

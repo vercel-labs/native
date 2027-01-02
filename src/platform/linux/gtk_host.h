@@ -270,7 +270,8 @@ int native_sdk_gtk_set_webview_layer(native_sdk_gtk_host_t *host, uint64_t windo
 int native_sdk_gtk_close_webview(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len);
 /* Status items (org.kde.StatusNotifierItem; see gtk_status_item.h).
  * create_tray on a live id updates it in place. Every call returns 0 when
- * the item is unknown; create_tray also when there is no session bus. */
+ * the item is unknown; create_tray also when host is NULL, all 8 slots
+ * are full, or there is no session bus. */
 int native_sdk_gtk_create_tray(native_sdk_gtk_host_t *host, uint32_t status_item_id, const char *icon_path, size_t icon_path_len, const char *title, size_t title_len, const char *tooltip, size_t tooltip_len, int visible, const char *activation_command, size_t activation_command_len, const char *alternate_activation_command, size_t alternate_activation_command_len, const char *open_command, size_t open_command_len);
 int native_sdk_gtk_update_tray_shell(native_sdk_gtk_host_t *host, uint32_t status_item_id, const char *icon_path, size_t icon_path_len, const char *tooltip, size_t tooltip_len, int visible, const char *activation_command, size_t activation_command_len, const char *alternate_activation_command, size_t alternate_activation_command_len, const char *open_command, size_t open_command_len);
 int native_sdk_gtk_update_tray_menu(native_sdk_gtk_host_t *host, uint32_t status_item_id, const native_sdk_gtk_tray_row_t *rows, size_t count);
