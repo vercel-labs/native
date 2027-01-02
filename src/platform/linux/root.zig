@@ -1928,6 +1928,59 @@ test "linux message dialogs construct alerts with a non-null format string" {
     ) == null);
 }
 
+test "linux file dialogs apply the caller's folder, filters and selection mode" {
+    const host_source = @embedFile("gtk_host.c");
+    const open_start = std.mem.indexOf(
+        u8,
+        host_source,
+        "native_sdk_gtk_open_dialog_result_t native_sdk_gtk_show_open_dialog(",
+    ) orelse return error.TestUnexpectedResult;
+    const save_start = std.mem.indexOf(
+        u8,
+        host_source,
+        "size_t native_sdk_gtk_show_save_dialog(",
+    ) orelse return error.TestUnexpectedResult;
+    const alert_start = std.mem.indexOf(
+        u8,
+        host_source,
+        "typedef struct native_sdk_alert_state",
+    ) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(open_start < save_start and save_start < alert_start);
+
+    const open_fn = host_source[open_start..save_start];
+    const save_fn = host_source[save_start..alert_start];
+
+    for ([_][]const u8{
+        "gtk_file_dialog_set_initial_folder(",
+        "gtk_file_dialog_set_filters(",
+        "native_sdk_file_filter_add_suffix_pattern(",
+        "native_sdk_file_filter_add_ci_pattern(",
+        "strcmp(raw, \"*\") == 0 || strcmp(raw, \"*.*\") == 0",
+        "strcmp(raw, \".*\") == 0",
+    }) |snippet| {
+        try std.testing.expect(std.mem.indexOf(u8, host_source, snippet) != null);
+    }
+
+    for ([_][]const u8{
+        "native_sdk_file_dialog_set_folder(dialog, opts->default_path, opts->default_path_len);",
+        "if (!opts->allow_directories) native_sdk_file_dialog_set_extensions(dialog, opts->extensions, opts->extensions_len);",
+        "if (opts->allow_multiple)",
+        "gtk_file_dialog_select_multiple_folders(",
+        "gtk_file_dialog_select_folder(",
+        "gtk_file_dialog_open_multiple(",
+        "gtk_file_dialog_open(",
+    }) |snippet| {
+        try std.testing.expect(std.mem.indexOf(u8, open_fn, snippet) != null);
+    }
+
+    for ([_][]const u8{
+        "native_sdk_file_dialog_set_folder(dialog, opts->default_path, opts->default_path_len);",
+        "native_sdk_file_dialog_set_extensions(dialog, opts->extensions, opts->extensions_len);",
+    }) |snippet| {
+        try std.testing.expect(std.mem.indexOf(u8, save_fn, snippet) != null);
+    }
+}
+
 test "linux notification actions use process-scoped opaque tokens" {
     const host_source = @embedFile("gtk_host.c");
     try std.testing.expect(std.mem.indexOf(

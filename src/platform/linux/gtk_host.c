@@ -6515,6 +6515,34 @@ static void native_sdk_folder_dialog_done(GObject *source, GAsyncResult *result,
     g_main_loop_quit(state->loop);
 }
 
+/* A single selection is handed on as a one-item list so the open dialog
+ * has one path-writing loop. */
+static void native_sdk_single_dialog_done(native_sdk_file_dialog_state_t *state, GFile *file) {
+    if (file) {
+        GListStore *files = g_list_store_new(G_TYPE_FILE);
+        g_list_store_append(files, file);
+        g_object_unref(file);
+        state->files = G_LIST_MODEL(files);
+    }
+    g_main_loop_quit(state->loop);
+}
+
+static void native_sdk_open_single_dialog_done(GObject *source, GAsyncResult *result, gpointer data) {
+    GError *error = NULL;
+    GFile *file = NULL;
+    file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result, &error);
+    if (error) g_error_free(error);
+    native_sdk_single_dialog_done(data, file);
+}
+
+static void native_sdk_folder_single_dialog_done(GObject *source, GAsyncResult *result, gpointer data) {
+    GError *error = NULL;
+    GFile *file = NULL;
+    file = gtk_file_dialog_select_folder_finish(GTK_FILE_DIALOG(source), result, &error);
+    if (error) g_error_free(error);
+    native_sdk_single_dialog_done(data, file);
+}
+
 static void native_sdk_save_dialog_done(GObject *source, GAsyncResult *result, gpointer data) {
     native_sdk_file_dialog_state_t *state = data;
     GError *error = NULL;
@@ -6523,11 +6551,139 @@ static void native_sdk_save_dialog_done(GObject *source, GAsyncResult *result, g
     g_main_loop_quit(state->loop);
 }
 
+/* default_path names the folder to start in, as on the other hosts; a path
+ * that is not an existing folder leaves GTK's own starting place.
+ * The dialog stays void * so the signature parses on GTK older than 4.10. */
+static void native_sdk_file_dialog_set_folder(void *dialog, const char *path, size_t path_len) {
+    char *folder_path = native_sdk_bytes_to_string(path, path_len);
+    if (!folder_path) return;
+    if (g_file_test(folder_path, G_FILE_TEST_IS_DIR)) {
+        GFile *folder = g_file_new_for_path(folder_path);
+        gtk_file_dialog_set_initial_folder(dialog, folder);
+        g_object_unref(folder);
+    }
+    free(folder_path);
+}
+
+static void native_sdk_append_ci_char(GString *pattern, unsigned char ch) {
+    if (g_ascii_isalpha(ch)) {
+        g_string_append_c(pattern, '[');
+        g_string_append_c(pattern, g_ascii_tolower((gchar)ch));
+        g_string_append_c(pattern, g_ascii_toupper((gchar)ch));
+        g_string_append_c(pattern, ']');
+    } else {
+        g_string_append_c(pattern, (char)ch);
+    }
+}
+
+/* gtk_file_filter_add_suffix does not escape '?', '[', ']', or '\\', so
+ * build the literal case-insensitive suffix glob directly. */
+static void native_sdk_file_filter_add_suffix_pattern(GtkFileFilter *filter, const char *suffix) {
+    GString *pattern = g_string_new("*.");
+    for (const char *p = suffix; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        switch (ch) {
+            case '[': g_string_append(pattern, "[[]"); break;
+            case ']': g_string_append(pattern, "[]]"); break;
+            case '?': g_string_append(pattern, "[?]"); break;
+            case '\\': g_string_append(pattern, "\\\\"); break;
+            default: native_sdk_append_ci_char(pattern, ch); break;
+        }
+    }
+    gtk_file_filter_add_pattern(filter, pattern->str);
+    g_string_free(pattern, TRUE);
+}
+
+/* Match ASCII letters case-insensitively while preserving glob syntax
+ * (wildcards, escapes, and valid bracket expressions). */
+static void native_sdk_file_filter_add_ci_pattern(GtkFileFilter *filter, const char *raw, gboolean prefix_ext) {
+    GString *pattern = g_string_new(prefix_ext ? "*." : "");
+    for (const char *p = raw; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch == '\\') {
+            if (p[1] != '\0') {
+                g_string_append_c(pattern, '\\');
+                g_string_append_c(pattern, p[1]);
+                p++;
+            } else {
+                g_string_append(pattern, "\\\\");
+            }
+            continue;
+        }
+        if (ch == '[') {
+            const char *scan = p + 1;
+            if (*scan == '!' || *scan == '^') scan++;
+            if (*scan == ']') scan++;
+            const char *close = strchr(scan, ']');
+            if (close) {
+                g_string_append_len(pattern, p, (gssize)(close - p + 1));
+                p = close;
+                continue;
+            }
+            g_string_append(pattern, "[[]");
+            continue;
+        }
+        native_sdk_append_ci_char(pattern, ch);
+    }
+    gtk_file_filter_add_pattern(filter, pattern->str);
+    g_string_free(pattern, TRUE);
+}
+
+/* `extensions` is every filter's extensions joined with ';'. Filter names
+ * do not cross the ABI, so they form one combined filter. */
+static void native_sdk_file_dialog_set_extensions(void *dialog, const char *extensions, size_t extensions_len) {
+    char *list = native_sdk_bytes_to_string(extensions, extensions_len);
+    if (!list) return;
+    GtkFileFilter *filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(filter, "Matching files");
+    gboolean has_rule = FALSE;
+    char **entries = g_strsplit(list, ";", -1);
+    for (char **entry = entries; *entry; entry++) {
+        const char *raw = g_strstrip(*entry);
+        if (!raw[0]) continue;
+        if (strcmp(raw, "*") == 0 || strcmp(raw, "*.*") == 0) {
+            gtk_file_filter_add_pattern(filter, "*");
+            has_rule = TRUE;
+            continue;
+        }
+        const char *extension = raw;
+        if (g_str_has_prefix(extension, "*.")) extension += 2;
+        else if (extension[0] == '.') extension += 1;
+        if (!extension[0]) continue;
+        if (!strchr(extension, '*')) {
+            native_sdk_file_filter_add_suffix_pattern(filter, extension);
+        } else if (g_str_has_prefix(raw, "*.") || raw[0] == '*' || strcmp(raw, ".*") == 0) {
+            /* Already prefixed with "*." or "*", or explicitly dotfiles (".*"). */
+            native_sdk_file_filter_add_ci_pattern(filter, raw, FALSE);
+        } else if (raw[0] == '.') {
+            /* "*.tar.*" matches both ".tar.gz" and "archive.tar.gz". */
+            native_sdk_file_filter_add_ci_pattern(filter, extension, TRUE);
+        } else {
+            /* Patterns match the whole name, so read bare wildcard entries
+             * both as written ("report*.csv") and as an extension ("tar.*"). */
+            native_sdk_file_filter_add_ci_pattern(filter, raw, FALSE);
+            native_sdk_file_filter_add_ci_pattern(filter, raw, TRUE);
+        }
+        has_rule = TRUE;
+    }
+    g_strfreev(entries);
+    if (has_rule) {
+        GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+        g_list_store_append(filters, filter);
+        gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
+        g_object_unref(filters);
+    }
+    g_object_unref(filter);
+    free(list);
+}
+
 native_sdk_gtk_open_dialog_result_t native_sdk_gtk_show_open_dialog(native_sdk_gtk_host_t *host, const native_sdk_gtk_open_dialog_opts_t *opts, char *buffer, size_t buffer_len) {
     native_sdk_gtk_open_dialog_result_t result = {0};
     GtkFileDialog *dialog = gtk_file_dialog_new();
     char *title = native_sdk_bytes_to_string(opts->title, opts->title_len);
     if (title) gtk_file_dialog_set_title(dialog, title);
+    native_sdk_file_dialog_set_folder(dialog, opts->default_path, opts->default_path_len);
+    if (!opts->allow_directories) native_sdk_file_dialog_set_extensions(dialog, opts->extensions, opts->extensions_len);
     GtkWindow *parent = native_sdk_parent_window(host);
     native_sdk_file_dialog_state_t state = { .loop = g_main_loop_new(NULL, FALSE) };
     if (!state.loop) {
@@ -6536,9 +6692,15 @@ native_sdk_gtk_open_dialog_result_t native_sdk_gtk_show_open_dialog(native_sdk_g
         return result;
     }
     if (opts->allow_directories) {
-        gtk_file_dialog_select_multiple_folders(dialog, parent, NULL, native_sdk_folder_dialog_done, &state);
-    } else {
+        if (opts->allow_multiple) {
+            gtk_file_dialog_select_multiple_folders(dialog, parent, NULL, native_sdk_folder_dialog_done, &state);
+        } else {
+            gtk_file_dialog_select_folder(dialog, parent, NULL, native_sdk_folder_single_dialog_done, &state);
+        }
+    } else if (opts->allow_multiple) {
         gtk_file_dialog_open_multiple(dialog, parent, NULL, native_sdk_open_dialog_done, &state);
+    } else {
+        gtk_file_dialog_open(dialog, parent, NULL, native_sdk_open_single_dialog_done, &state);
     }
     g_main_loop_run(state.loop);
     g_main_loop_unref(state.loop);
@@ -6579,6 +6741,8 @@ size_t native_sdk_gtk_show_save_dialog(native_sdk_gtk_host_t *host, const native
     char *default_name = native_sdk_bytes_to_string(opts->default_name, opts->default_name_len);
     if (title) gtk_file_dialog_set_title(dialog, title);
     if (default_name) gtk_file_dialog_set_initial_name(dialog, default_name);
+    native_sdk_file_dialog_set_folder(dialog, opts->default_path, opts->default_path_len);
+    native_sdk_file_dialog_set_extensions(dialog, opts->extensions, opts->extensions_len);
     GtkWindow *parent = native_sdk_parent_window(host);
     native_sdk_file_dialog_state_t state = { .loop = g_main_loop_new(NULL, FALSE) };
     if (!state.loop) {
