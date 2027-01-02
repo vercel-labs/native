@@ -4,7 +4,7 @@ title: "System Tray"
 
 The Native SDK supports system tray icons with menus. Tray menu items can dispatch explicit command names with `source = .tray`; items without a command dispatch the compatibility command name `"tray.action"`.
 
-Tray support is currently implemented on macOS and Windows system WebView hosts. Linux returns `UnsupportedService` until a portable status notifier implementation is selected.
+Tray support is implemented on the macOS, Windows, and Linux system WebView hosts. Linux shows the item where the desktop provides a status-notifier host; see [Linux](#linux).
 
 On macOS, `title` renders the tray as a menu-bar extra: a titled `NSStatusItem` with variable width. When both `icon_path` and `title` are empty, the button falls back to the app name's first letter.
 
@@ -196,7 +196,7 @@ Rows use the exact `StatusItemMenuItem` record. `role` is `command`, `info`, `he
 
 ### Typed rich rows
 
-A segmented row carries its choices as data rather than encoding them into `label` or `detail`. Each option has its own stable `id`, label, command, selected state, and enabled state. macOS renders the row as `NSSegmentedControl`; selecting a segment emits its option id through the same tray-action → command → `commandMsg` route as an ordinary command row. Other hosts may expose the options as separate command items.
+A segmented row carries its choices as data rather than encoding them into `label` or `detail`. Each option has its own stable `id`, label, command, selected state, and enabled state. macOS renders the row as `NSSegmentedControl`; selecting a segment emits its option id through the same tray-action → command → `commandMsg` route as an ordinary command row. Linux exposes the options as radio items, and other hosts as separate command items.
 
 ```ts
 {
@@ -322,7 +322,7 @@ app.* = PreviewApp.init(allocator, .{}, .{
 });
 ```
 
-macOS implements this through `NSStatusItem`; platforms without a status-bar service log a warning and continue. See `examples/canvas-preview` for the live composition.
+macOS implements this through `NSStatusItem`, Windows through the notification area, and Linux through a status-notifier item; platforms without a status-bar service log a warning and continue. See `examples/canvas-preview` for the live composition.
 
 ## Model-driven title and menu in Zig-core apps
 
@@ -392,6 +392,20 @@ export function update(model: Model, msg: Msg): Model | [Model, Cmd<Msg>] {
 
 `Cmd.setDockPresence(true)` can later promote the same running Accessory app to Regular; passing `false` demotes it again. `examples/menu-bar` is the complete zero-Zig loop with `statusItem(model)` supplying the live title and rows.
 
-Linux has no status-item implementation: the toolkit has no status item there yet, so nothing could bring a hidden window back — `close_policy = "hide"` is refused at build/create time with a diagnostic, and the platform-support matrix states it plainly.
+On Windows and Linux, `close_policy = "hide"` needs the `"tray"` capability: a declaration without it is refused at build and create time with a diagnostic. When no tray icon is on display at the moment of a close, the window really closes instead of becoming unreachable. Linux still hides it while the app has another open window; until a tray appears, only the app can show it again. A window hidden behind a tray icon comes back if the icon later disappears, after the GNOME screen unlocks if it is locked. See [Windows](/docs/windows#close-policy).
 
 A future `.event` close-policy tier (the model receives the close request and decides — unsaved-changes prompts) is deliberately left room for but is not implemented yet; model-declared secondary windows already have that shape today through `WindowDescriptor.on_close`.
+
+## Linux
+
+Each status item is an `org.kde.StatusNotifierItem` with a `com.canonical.dbusmenu` menu, served over the session bus. There is no extra library to install. KDE Plasma displays these items, as do most panels for other desktops; Ubuntu ships the GNOME AppIndicator extension, and stock GNOME needs that extension. Without a status-notifier host the calls still succeed and the item appears as soon as a host starts. Without a session bus `createTray` returns `UnsupportedService`. A window with `initially_hidden = true` stays out of reach without a host until the user launches the app again, which re-shows it.
+
+The desktop draws the icon and the menu, so some options behave differently:
+
+- `activation_command` runs on a primary click, which then does not open the menu; the menu stays on the secondary click. Without an activation command the primary click opens the menu. Some desktops (the GNOME extension) always open the menu on a single click and activate on a double click. Activating an item that has no `activation_command` re-shows the windows hidden by their close button; on GNOME that is the double click.
+- `alternate_activation_command` runs on a middle click.
+- `icon_path` accepts any image GdkPixbuf can load and is drawn in its own colors, not as a template image. Choose one that reads on light and dark panels. Without it the item uses the app icon.
+- `title` appears next to the icon only on hosts with label support, such as the GNOME extension, and in the tooltip elsewhere. `width`, `tone`, `icon_opacity`, and the typography fields have no equivalent and are ignored.
+- `visible = false` reports the `Passive` status. Hosts hide such an item or move it to their overflow area.
+- Key equivalents are displayed where the host supports it, but do not trigger the row. Declare an app shortcut for that.
+- Rich rows degrade to text rows, and segmented options become radio items.

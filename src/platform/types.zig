@@ -177,11 +177,11 @@ pub const PlatformFeature = enum {
     /// The `close_policy = .hide` window shape: the host can intercept
     /// the user's close affordance, keep the window alive off the
     /// glass, and re-show it later (`show_window_fn`, tray actions, the
-    /// macOS Dock reopen). macOS and Windows implement it; GTK reports
-    /// false — Linux has no status-item affordance in this toolkit, so
-    /// a hidden window would be unreachable, and window create refuses
-    /// the policy with a teaching error instead. The null platform
-    /// models full support.
+    /// macOS Dock reopen). macOS always implements it. Windows and Linux
+    /// have no affordance but the status item, so their hosts report it
+    /// only for an app that declares the "tray" capability, and window
+    /// create refuses the policy with a teaching error otherwise. The
+    /// null platform models full support.
     window_hide_on_close,
     /// Single-player video playback into a media-surface texture channel
     /// (macOS: AVFoundation — one AVPlayer whose AVPlayerItemVideoOutput
@@ -270,8 +270,8 @@ pub const max_update_feed_url_bytes: usize = 4096;
 pub const max_update_public_key_bytes: usize = 128;
 pub const update_check_command = "app.check-for-updates";
 /// A desktop app may own a small bounded set of independent status items.
-/// macOS implements the whole set; hosts whose tray API is singular accept
-/// only `primary_status_item_id` and reject additional identifiers.
+/// macOS and Linux implement the whole set; hosts whose tray API is
+/// singular accept only `primary_status_item_id` and reject additional identifiers.
 pub const max_status_items: usize = 8;
 pub const max_tray_items: usize = 32;
 pub const max_tray_icon_path_bytes: usize = 4096;
@@ -687,9 +687,9 @@ pub const WindowShowMode = enum {
 /// the window instead — it stays alive in the host's records (no
 /// shutdown), `WindowState.hidden` flips true on the frame channel,
 /// and `Effects.showWindow` / the macOS Dock reopen bring it back.
-/// Hosts that cannot re-show a hidden window (GTK has no status item
-/// to click) refuse `.hide` at create time with a teaching error —
-/// never a silent no-op that strands the window.
+/// Hosts that cannot re-show a hidden window (Windows and Linux without
+/// a declared status item) refuse `.hide` at create time with a teaching
+/// error — never a silent no-op that strands the window.
 /// Deliberate enum room for a future `.event` tier (model-decides
 /// close, for unsaved-changes flows) — not implemented yet.
 pub const WindowClosePolicy = enum {
@@ -1360,8 +1360,9 @@ pub const AppInfo = struct {
     /// item). Close policy `.hide` leans on it where the OS has no
     /// built-in re-show affordance: hiding a window on windows removes
     /// its taskbar entry and windows has no dock-reopen path, so only a
-    /// tray icon can bring the hidden window back. The Windows host
-    /// folds this into its `window_hide_on_close` answer. On macOS the
+    /// tray icon can bring the hidden window back; Linux desktops are the
+    /// same. Both hosts fold this into their `window_hide_on_close`
+    /// answer. On macOS the
     /// Dock is a reopen path only while `dock_visible` is true; manifest
     /// validation therefore requires a tray for accessory startup.
     declares_tray: bool = false,
@@ -1672,6 +1673,34 @@ pub const TrayMenuItem = struct {
     metric: ?TrayMetricRow = null,
     chart: ?TrayChartRow = null,
 };
+
+pub const TrayFallbackText = struct {
+    label: []const u8,
+    detail: []const u8,
+};
+
+/// Project a rich row onto a host menu that only has plain label/detail
+/// text. Chart captions are optional, but the accessibility label is
+/// required, so a captionless chart must still remain visible instead of
+/// becoming a blank disabled row.
+pub fn trayFallbackText(item: TrayMenuItem) TrayFallbackText {
+    if (item.metric) |metric| return .{
+        .label = metric.primary_text,
+        .detail = metric.secondary_text,
+    };
+    if (item.chart) |chart| {
+        if (chart.leading_caption.len > 0) return .{
+            .label = chart.leading_caption,
+            .detail = chart.trailing_summary,
+        };
+        if (chart.trailing_summary.len > 0) return .{
+            .label = chart.trailing_summary,
+            .detail = "",
+        };
+        return .{ .label = chart.accessibility_label, .detail = "" };
+    }
+    return .{ .label = item.label, .detail = item.detail };
+}
 
 pub const NativeCommandEvent = struct {
     name: []const u8,

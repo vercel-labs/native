@@ -333,9 +333,9 @@ pub const WindowTitlebarStyle = enum {
 /// flips true) and the app keeps running behind its status item — a
 /// tray action's `Effects.showWindow`, or the macOS Dock reopen,
 /// brings it back. Supported where the host can re-show a hidden
-/// window (macOS, Windows); platforms without that affordance refuse
-/// the declaration loudly at create time rather than stranding a
-/// hidden window.
+/// window (macOS, and Windows and Linux with the "tray" capability);
+/// platforms without that affordance refuse the declaration loudly at
+/// create time rather than stranding a hidden window.
 ///
 /// Room is deliberately left for a future `.event` tier — the model
 /// receives the close request as a Msg and owns the consequence

@@ -716,8 +716,8 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                     // re-show a closed window. `.hide` needs a host that
                     // can keep a closed-by-the-user window alive and
                     // re-show it; refusing here is the loud teaching
-                    // (GTK: no status item exists to bring the window
-                    // back, declare .quit — the default — instead).
+                    // (Windows, GTK: without a declared tray nothing
+                    // brings the window back; declare it, or .quit).
                     // NEVER a silent no-op that strands a hidden window.
                     // The main window (index 0) is created by the host
                     // itself, which refuses the declaration at its own

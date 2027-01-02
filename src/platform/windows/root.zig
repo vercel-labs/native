@@ -1530,33 +1530,7 @@ fn showNotification(context: ?*anyopaque, options: platform_mod.NotificationOpti
 
 const max_tray_items: usize = 32;
 
-const TrayFallbackText = struct {
-    label: []const u8,
-    detail: []const u8,
-};
-
-/// Project a rich row onto Win32's plain label/detail menu surface. Chart
-/// captions are optional, but the accessibility label is required, so a
-/// captionless chart must still remain visible instead of becoming a blank
-/// disabled row.
-fn trayFallbackText(item: platform_mod.TrayMenuItem) TrayFallbackText {
-    if (item.metric) |metric| return .{
-        .label = metric.primary_text,
-        .detail = metric.secondary_text,
-    };
-    if (item.chart) |chart| {
-        if (chart.leading_caption.len > 0) return .{
-            .label = chart.leading_caption,
-            .detail = chart.trailing_summary,
-        };
-        if (chart.trailing_summary.len > 0) return .{
-            .label = chart.trailing_summary,
-            .detail = "",
-        };
-        return .{ .label = chart.accessibility_label, .detail = "" };
-    }
-    return .{ .label = item.label, .detail = item.detail };
-}
+const trayFallbackText = platform_mod.trayFallbackText;
 
 fn createTray(context: ?*anyopaque, status_item_id: platform_mod.StatusItemId, options: platform_mod.TrayOptions) anyerror!void {
     const self: *WindowsPlatform = @ptrCast(@alignCast(context.?));

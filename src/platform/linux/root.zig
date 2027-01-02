@@ -36,6 +36,8 @@ const GtkEventKind = enum(c_int) {
     context_menu_action = 18,
     view_focused = 19,
     notification_command = 20,
+    tray_action = 21,
+    tray_command = 22,
 };
 
 const GtkEvent = extern struct {
@@ -102,6 +104,8 @@ const GtkEvent = extern struct {
     /// without a selection).
     widget_id: u64,
     menu_item_id: u32,
+    status_item_id: u32,
+    tray_item_id: u32,
 };
 
 const GtkCallback = *const fn (context: ?*anyopaque, event: *const GtkEvent) callconv(.c) void;
@@ -155,6 +159,11 @@ extern fn native_sdk_gtk_navigate_webview(host: *GtkHost, window_id: u64, label:
 extern fn native_sdk_gtk_set_webview_zoom(host: *GtkHost, window_id: u64, label: [*]const u8, label_len: usize, zoom: f64) c_int;
 extern fn native_sdk_gtk_set_webview_layer(host: *GtkHost, window_id: u64, label: [*]const u8, label_len: usize, layer: c_int) c_int;
 extern fn native_sdk_gtk_close_webview(host: *GtkHost, window_id: u64, label: [*]const u8, label_len: usize) c_int;
+extern fn native_sdk_gtk_create_tray(host: *GtkHost, status_item_id: u32, icon_path: [*]const u8, icon_path_len: usize, title: [*]const u8, title_len: usize, tooltip: [*]const u8, tooltip_len: usize, visible: c_int, activation_command: [*]const u8, activation_command_len: usize, alternate_activation_command: [*]const u8, alternate_activation_command_len: usize, open_command: [*]const u8, open_command_len: usize) c_int;
+extern fn native_sdk_gtk_update_tray_shell(host: *GtkHost, status_item_id: u32, icon_path: [*]const u8, icon_path_len: usize, tooltip: [*]const u8, tooltip_len: usize, visible: c_int, activation_command: [*]const u8, activation_command_len: usize, alternate_activation_command: [*]const u8, alternate_activation_command_len: usize, open_command: [*]const u8, open_command_len: usize) c_int;
+extern fn native_sdk_gtk_update_tray_menu(host: *GtkHost, status_item_id: u32, rows: [*]const GtkTrayRow, count: usize) c_int;
+extern fn native_sdk_gtk_update_tray_title(host: *GtkHost, status_item_id: u32, title: [*]const u8, title_len: usize) c_int;
+extern fn native_sdk_gtk_remove_tray(host: *GtkHost, status_item_id: u32) c_int;
 extern fn native_sdk_gtk_open_external_url(host: *GtkHost, url: [*]const u8, url_len: usize) c_int;
 extern fn native_sdk_gtk_reveal_path(host: *GtkHost, path: [*]const u8, path_len: usize) c_int;
 extern fn native_sdk_gtk_show_notification(host: *GtkHost, title: [*]const u8, title_len: usize, subtitle: [*]const u8, subtitle_len: usize, body: [*]const u8, body_len: usize, notification_id: [*]const u8, notification_id_len: usize, action_label: [*]const u8, action_label_len: usize, action_command: [*]const u8, action_command_len: usize) c_int;
@@ -189,6 +198,19 @@ const GtkContextMenuItem = extern struct {
     label_len: usize,
     enabled: c_int,
     separator: c_int,
+};
+
+const GtkTrayRow = extern struct {
+    item_id: u32,
+    label: [*]const u8,
+    label_len: usize,
+    key: [*]const u8,
+    key_len: usize,
+    modifiers: u32,
+    separator: c_int,
+    enabled: c_int,
+    radio: c_int,
+    selected: c_int,
 };
 
 const GtkOpenDialogOpts = extern struct {
@@ -239,16 +261,18 @@ extern fn native_sdk_gtk_show_save_dialog(host: *GtkHost, opts: *const GtkSaveDi
 extern fn native_sdk_gtk_show_message_dialog(host: *GtkHost, opts: *const GtkMessageDialogOpts) c_int;
 
 /// The startup-window twin of the runtime's create-time `.hide` gate:
-/// GTK reports `window_hide_on_close` false (no status item exists to
-/// bring a hidden window back), and every seam that could accept the
+/// GTK reports `window_hide_on_close` only for an app that declares the
+/// "tray" capability (a status item is the one affordance that can bring
+/// a hidden window back), and every seam that could accept a tray-less
 /// declaration must refuse it loudly with the same teaching — the
 /// generated runner refuses at comptime, the runtime refuses secondary
 /// windows at create, and this refuses the platform-created main
 /// window at init. Pure (no GTK externs), so the refusal is
 /// unit-testable on every host.
-fn refuseUnsupportedMainWindowClosePolicy(window_options: platform_mod.WindowOptions) Error!void {
-    if (window_options.close_policy != .hide) return;
-    std.debug.print("window close_policy \"hide\" is not supported on linux: the GTK host has no status item (tray), so nothing could bring the hidden window back - declare \"quit\" (the default), or scope the .hide declaration to macos/windows builds\n", .{});
+fn refuseUnsupportedMainWindowClosePolicy(app_info: platform_mod.AppInfo) Error!void {
+    if (app_info.resolvedMainWindow().close_policy != .hide) return;
+    if (app_info.declares_tray) return;
+    std.debug.print("window close_policy \"hide\" on linux requires the \"tray\" capability: only a status item (tray) could bring the hidden window back - add \"tray\" to .capabilities and install a status item, or declare \"quit\" (the default)\n", .{});
     return error.UnsupportedWindowClosePolicy;
 }
 
@@ -287,7 +311,7 @@ pub const LinuxPlatform = struct {
         // custom-runner user declaring `.hide` silently got
         // quit-on-close. Same loud line as the generated runner's
         // comptime check, at the last seam that can hold it.
-        try refuseUnsupportedMainWindowClosePolicy(window_options);
+        try refuseUnsupportedMainWindowClosePolicy(app_info);
         const window_title = window_options.resolvedTitle(app_info.app_name);
         const frame = window_options.default_frame;
         const host = native_sdk_gtk_create(app_info.app_name.ptr, app_info.app_name.len, window_title.ptr, window_title.len, app_info.bundle_id.ptr, app_info.bundle_id.len, app_info.icon_path.ptr, app_info.icon_path.len, window_options.label.ptr, window_options.label.len, frame.x, frame.y, frame.width, frame.height, if (window_options.restore_state) 1 else 0, initialPlacementInt(window_options.initial_placement), restorePolicyInt(window_options.restore_policy), if (window_options.resizable) 1 else 0, titlebarStyleInt(window_options.titlebar), minSizeFloor(window_options.min_width), minSizeFloor(window_options.min_height), showModeInt(window_options.show), windowFlags(window_options)) orelse return error.CreateFailed;
@@ -413,7 +437,9 @@ pub const LinuxPlatform = struct {
                 .video_load_fn = videoLoad,
                 .video_load_url_fn = videoLoadUrl,
                 .create_tray_fn = createTray,
+                .update_tray_shell_fn = updateTrayShell,
                 .update_tray_menu_fn = updateTrayMenu,
+                .update_tray_title_fn = updateTrayTitle,
                 .remove_tray_fn = removeTray,
                 .configure_security_policy_fn = configureSecurityPolicy,
                 .configure_menus_fn = configureMenus,
@@ -449,6 +475,7 @@ pub const LinuxPlatform = struct {
             .file_drops,
             .app_activation_events,
             .gpu_surfaces,
+            .tray,
             => self.web_engine == .system,
             .credentials => credentialsAvailable(self.host),
             // Audio rides GStreamer (playbin), runtime-loaded like
@@ -463,11 +490,12 @@ pub const LinuxPlatform = struct {
             // deck's glass rests honestly instead of dancing on fakes.
             .audio_spectrum => self.web_engine == .system and audioSpectrumAvailable(self.host),
             .microphone_capture, .system_audio_capture => false,
-            .tray => false,
-            // No tray means no affordance to bring a policy-hidden
-            // window back — reporting support would strand windows, so
-            // GTK refuses `close_policy = .hide` at create instead.
-            .window_hide_on_close => false,
+            // The status item is the only re-show affordance, so an app
+            // that declares no tray gets an honest false and the
+            // create-time gates refuse its `.hide`. Whether the desktop
+            // displays status items at all is a runtime fact the host
+            // consults on each close.
+            .window_hide_on_close => self.web_engine == .system and self.app_info.declares_tray,
             // Native context menus present through GtkPopoverMenu (a
             // GMenu pointed at the click, dispatching through a
             // per-invocation action group), riding the same
@@ -605,6 +633,15 @@ fn gtkCallback(context: ?*anyopaque, event: *const GtkEvent) callconv(.c) void {
         .notification_command => state.emit(.{ .notification_command = .{
             .name = event.command_name[0..event.command_name_len],
             .window_id = event.window_id,
+        } }),
+        .tray_action => state.emit(.{ .tray_action = .{
+            .status_item_id = event.status_item_id,
+            .item_id = event.tray_item_id,
+        } }),
+        .tray_command => state.emit(.{ .tray_command = .{
+            .name = event.command_name[0..event.command_name_len],
+            .window_id = event.window_id,
+            .status_item_id = event.status_item_id,
         } }),
         .files_dropped => {
             var paths_buffer: [platform_mod.max_drop_paths][]const u8 = undefined;
@@ -895,6 +932,7 @@ fn windowFlags(options: platform_mod.WindowOptions) u32 {
     if (options.click_through) flags |= 1 << 2;
     if (!options.activate_on_show) flags |= 1 << 3;
     if (!options.allows_fullscreen) flags |= 1 << 4;
+    if (options.close_policy == .hide) flags |= 1 << 5;
     return flags;
 }
 
@@ -941,8 +979,7 @@ fn hideWindow(context: ?*anyopaque, window_id: platform_mod.WindowId) anyerror!v
     if (native_sdk_gtk_hide_window(self.host, window_id) == 0) return error.WindowNotFound;
 }
 
-/// GTK has no hide-on-close, but show is still distinct from explicit
-/// focus for passive overlay windows.
+/// Show is distinct from explicit focus for passive overlay windows.
 fn showWindow(context: ?*anyopaque, window_id: platform_mod.WindowId) anyerror!void {
     const self: *LinuxPlatform = @ptrCast(@alignCast(context.?));
     if (native_sdk_gtk_show_window(self.host, window_id) == 0) return error.WindowNotFound;
@@ -1511,23 +1548,149 @@ fn videoLoadUrl(context: ?*anyopaque, url: []const u8, token: u64, sink: platfor
 }
 
 fn createTray(context: ?*anyopaque, status_item_id: platform_mod.StatusItemId, options: platform_mod.TrayOptions) anyerror!void {
-    _ = context;
-    _ = status_item_id;
-    _ = options;
-    return error.UnsupportedService;
+    const self: *LinuxPlatform = @ptrCast(@alignCast(context.?));
+    if (self.web_engine != .system) return error.UnsupportedService;
+    const title = if (options.presentation.title.len > 0) options.presentation.title else options.title;
+    if (native_sdk_gtk_create_tray(
+        self.host,
+        status_item_id,
+        options.icon_path.ptr,
+        options.icon_path.len,
+        title.ptr,
+        title.len,
+        options.tooltip.ptr,
+        options.tooltip.len,
+        if (options.visible) 1 else 0,
+        options.activation_command.ptr,
+        options.activation_command.len,
+        options.alternate_activation_command.ptr,
+        options.alternate_activation_command.len,
+        options.open_command.ptr,
+        options.open_command.len,
+    ) == 0) return error.UnsupportedService;
+    try updateTrayMenu(context, status_item_id, options.items);
+}
+
+fn updateTrayShell(context: ?*anyopaque, status_item_id: platform_mod.StatusItemId, shell: platform_mod.TrayShell) anyerror!void {
+    const self: *LinuxPlatform = @ptrCast(@alignCast(context.?));
+    if (self.web_engine != .system) return error.UnsupportedService;
+    if (native_sdk_gtk_update_tray_shell(
+        self.host,
+        status_item_id,
+        shell.icon_path.ptr,
+        shell.icon_path.len,
+        shell.tooltip.ptr,
+        shell.tooltip.len,
+        if (shell.visible) 1 else 0,
+        shell.activation_command.ptr,
+        shell.activation_command.len,
+        shell.alternate_activation_command.ptr,
+        shell.alternate_activation_command.len,
+        shell.open_command.ptr,
+        shell.open_command.len,
+    ) == 0) return error.InvalidTrayOptions;
+}
+
+const tray_detail_separator = " — ";
+const tray_label_pool_bytes = platform_mod.max_tray_items * (platform_mod.max_tray_item_label_bytes + platform_mod.max_tray_item_detail_bytes + tray_detail_separator.len) * 2;
+
+fn appendEscapedTrayBytes(part: []const u8, pool: []u8, used: *usize) error{InvalidTrayOptions}!void {
+    for (part) |byte| {
+        const needed: usize = if (byte == '_') 2 else 1;
+        if (pool.len - used.* < needed) return error.InvalidTrayOptions;
+        pool[used.*] = byte;
+        used.* += 1;
+        if (byte == '_') {
+            pool[used.*] = '_';
+            used.* += 1;
+        }
+    }
+}
+
+/// Translate status-item rows to plain dbusmenu rows: rich readouts
+/// degrade to text, a segmented row becomes one radio row per option
+/// (validation counts options against the row limit), and only command
+/// and agent rows can be clicked. Pure (no host calls), so the mapping is
+/// unit-testable on every build host. Bounds-checks row and pool capacity
+/// so unvalidated direct-SDK calls fail with `error.InvalidTrayOptions`
+/// instead of panicking.
+fn trayRowsToGtk(items: []const platform_mod.TrayMenuItem, buffer: *[platform_mod.max_tray_items]GtkTrayRow, label_pool: *[tray_label_pool_bytes]u8) error{InvalidTrayOptions}![]const GtkTrayRow {
+    var count: usize = 0;
+    var pool_used: usize = 0;
+    for (items) |item| {
+        if (item.segmented) |segmented| {
+            for (segmented.options) |option| {
+                if (count >= buffer.len) return error.InvalidTrayOptions;
+                const label = try trayRowLabel(.{ .label = option.label, .detail = "" }, label_pool, &pool_used);
+                buffer[count] = .{
+                    .item_id = option.id,
+                    .label = label.ptr,
+                    .label_len = label.len,
+                    .key = "",
+                    .key_len = 0,
+                    .modifiers = 0,
+                    .separator = 0,
+                    .enabled = if (option.enabled) 1 else 0,
+                    .radio = 1,
+                    .selected = if (option.selected) 1 else 0,
+                };
+                count += 1;
+            }
+            continue;
+        }
+        if (count >= buffer.len) return error.InvalidTrayOptions;
+        const text = platform_mod.trayFallbackText(item);
+        const actionable = item.role == .command or item.role == .agent;
+        const label = try trayRowLabel(text, label_pool, &pool_used);
+        buffer[count] = .{
+            .item_id = if (actionable) item.id else 0,
+            .label = label.ptr,
+            .label_len = label.len,
+            .key = item.key.ptr,
+            .key_len = item.key.len,
+            .modifiers = shortcutModifierFlags(item.modifiers),
+            .separator = if (item.separator) 1 else 0,
+            .enabled = if (item.enabled and actionable) 1 else 0,
+            .radio = 0,
+            .selected = 0,
+        };
+        count += 1;
+    }
+    return buffer[0..count];
+}
+
+fn trayRowLabel(text: platform_mod.TrayFallbackText, pool: []u8, used: *usize) error{InvalidTrayOptions}![]const u8 {
+    if (text.detail.len == 0) {
+        const start = used.*;
+        try appendEscapedTrayBytes(text.label, pool, used);
+        return pool[start..used.*];
+    }
+    const start = used.*;
+    try appendEscapedTrayBytes(text.label, pool, used);
+    try appendEscapedTrayBytes(tray_detail_separator, pool, used);
+    try appendEscapedTrayBytes(text.detail, pool, used);
+    return pool[start..used.*];
 }
 
 fn updateTrayMenu(context: ?*anyopaque, status_item_id: platform_mod.StatusItemId, items: []const platform_mod.TrayMenuItem) anyerror!void {
-    _ = context;
-    _ = status_item_id;
-    _ = items;
-    return error.UnsupportedService;
+    const self: *LinuxPlatform = @ptrCast(@alignCast(context.?));
+    if (self.web_engine != .system) return error.UnsupportedService;
+    var buffer: [platform_mod.max_tray_items]GtkTrayRow = undefined;
+    var label_pool: [tray_label_pool_bytes]u8 = undefined;
+    const rows = try trayRowsToGtk(items, &buffer, &label_pool);
+    if (native_sdk_gtk_update_tray_menu(self.host, status_item_id, rows.ptr, rows.len) == 0) return error.InvalidTrayOptions;
+}
+
+fn updateTrayTitle(context: ?*anyopaque, status_item_id: platform_mod.StatusItemId, title: []const u8) anyerror!void {
+    const self: *LinuxPlatform = @ptrCast(@alignCast(context.?));
+    if (self.web_engine != .system) return error.UnsupportedService;
+    if (native_sdk_gtk_update_tray_title(self.host, status_item_id, title.ptr, title.len) == 0) return error.InvalidTrayOptions;
 }
 
 fn removeTray(context: ?*anyopaque, status_item_id: platform_mod.StatusItemId) anyerror!void {
-    _ = context;
-    _ = status_item_id;
-    return error.UnsupportedService;
+    const self: *LinuxPlatform = @ptrCast(@alignCast(context.?));
+    if (self.web_engine != .system) return error.UnsupportedService;
+    if (native_sdk_gtk_remove_tray(self.host, status_item_id) == 0) return error.InvalidTrayOptions;
 }
 
 fn flattenFilters(filters: []const platform_mod.FileFilter, buffer: []u8) []const u8 {
@@ -2145,15 +2308,158 @@ test "linux first-present windows stay unmapped until present with a cancellable
     try std.testing.expect(show_at < queue_draw_at);
 }
 
-test "linux refuses a .hide main window at platform init instead of a silent quit-on-close" {
+test "linux refuses a tray-less .hide main window at platform init instead of a silent quit-on-close" {
     // The pre-created MAIN window never passes through the runtime's
-    // create gate, so the platform's init gate must hold the same
-    // line. The gate sees exactly the options `initWithOptions`
-    // resolves from the caller's AppInfo.
-    const hide_app: platform_mod.AppInfo = .{ .app_name = "player", .main_window = .{ .close_policy = .hide } };
-    try std.testing.expectError(error.UnsupportedWindowClosePolicy, refuseUnsupportedMainWindowClosePolicy(hide_app.resolvedMainWindow()));
-    // The default (.quit) and every other declaration pass untouched —
-    // the refusal is the .hide declaration's, not the init path's.
+    // create gate, so the platform's init gate must hold the same line.
+    const hide_no_tray: platform_mod.AppInfo = .{ .app_name = "player", .main_window = .{ .close_policy = .hide } };
+    try std.testing.expectError(error.UnsupportedWindowClosePolicy, refuseUnsupportedMainWindowClosePolicy(hide_no_tray));
+    const hide_with_tray: platform_mod.AppInfo = .{ .app_name = "player", .declares_tray = true, .main_window = .{ .close_policy = .hide } };
+    try refuseUnsupportedMainWindowClosePolicy(hide_with_tray);
     const quit_app: platform_mod.AppInfo = .{ .app_name = "player" };
-    try refuseUnsupportedMainWindowClosePolicy(quit_app.resolvedMainWindow());
+    try refuseUnsupportedMainWindowClosePolicy(quit_app);
+}
+
+test "linux status items ride the system engine and hide-on-close also needs the declared tray" {
+    var system = testPlatformWithEngine(.system);
+    try std.testing.expect(LinuxPlatform.supportsFeature(&system, .tray));
+    try std.testing.expect(!LinuxPlatform.supportsFeature(&system, .window_hide_on_close));
+    system.app_info.declares_tray = true;
+    try std.testing.expect(LinuxPlatform.supportsFeature(&system, .window_hide_on_close));
+    var chromium = testPlatformWithEngine(.chromium);
+    chromium.app_info.declares_tray = true;
+    try std.testing.expect(!LinuxPlatform.supportsFeature(&chromium, .tray));
+    try std.testing.expect(!LinuxPlatform.supportsFeature(&chromium, .window_hide_on_close));
+    try std.testing.expectEqual(@as(u32, 0), windowFlags(.{}) & (1 << 5));
+    try std.testing.expectEqual(@as(u32, 1 << 5), windowFlags(.{ .close_policy = .hide }) & (1 << 5));
+}
+
+test "linux status item rows degrade rich content to plain dbusmenu rows" {
+    const options = [_]platform_mod.TraySegmentOption{
+        .{ .id = 20, .label = "Day", .command = "range.day", .selected = true },
+        .{ .id = 21, .label = "Last_Week", .command = "range.week", .enabled = false },
+    };
+    const values = [_]f32{0.5};
+    const items = [_]platform_mod.TrayMenuItem{
+        .{ .id = 1, .label = "Save_As", .command = "app.save", .key = "s", .modifiers = .{ .primary = true } },
+        .{ .separator = true },
+        .{ .id = 9, .label = "Quota", .detail = "50_000", .role = .info },
+        .{ .role = .segmented, .segmented = .{ .options = &options } },
+        .{ .role = .chart, .chart = .{ .values = &values, .accessibility_label = "CPU history" } },
+    };
+    var buffer: [platform_mod.max_tray_items]GtkTrayRow = undefined;
+    var label_pool: [tray_label_pool_bytes]u8 = undefined;
+    const rows = try trayRowsToGtk(&items, &buffer, &label_pool);
+    try std.testing.expectEqual(@as(usize, 6), rows.len);
+
+    try std.testing.expectEqual(@as(u32, 1), rows[0].item_id);
+    try std.testing.expectEqualStrings("Save__As", rows[0].label[0..rows[0].label_len]);
+    try std.testing.expectEqualStrings("s", rows[0].key[0..rows[0].key_len]);
+    try std.testing.expectEqual(shortcut_modifier_primary, rows[0].modifiers);
+    try std.testing.expectEqual(@as(c_int, 1), rows[0].enabled);
+
+    try std.testing.expectEqual(@as(c_int, 1), rows[1].separator);
+
+    // A readout is visible text, never a clickable row, whatever id it has.
+    try std.testing.expectEqual(@as(u32, 0), rows[2].item_id);
+    try std.testing.expectEqualStrings("Quota — 50__000", rows[2].label[0..rows[2].label_len]);
+    try std.testing.expectEqual(@as(c_int, 0), rows[2].enabled);
+
+    try std.testing.expectEqual(@as(u32, 20), rows[3].item_id);
+    try std.testing.expectEqual(@as(c_int, 1), rows[3].radio);
+    try std.testing.expectEqual(@as(c_int, 1), rows[3].selected);
+    try std.testing.expectEqual(@as(u32, 21), rows[4].item_id);
+    try std.testing.expectEqualStrings("Last__Week", rows[4].label[0..rows[4].label_len]);
+    try std.testing.expectEqual(@as(c_int, 0), rows[4].selected);
+    try std.testing.expectEqual(@as(c_int, 0), rows[4].enabled);
+
+    try std.testing.expectEqualStrings("CPU history", rows[5].label[0..rows[5].label_len]);
+}
+
+test "linux status item label pool holds a full menu of worst-case rows" {
+    const label = "_" ** platform_mod.max_tray_item_label_bytes;
+    const detail = "_" ** platform_mod.max_tray_item_detail_bytes;
+    const items = [_]platform_mod.TrayMenuItem{.{ .id = 1, .label = label, .detail = detail, .command = "x" }} ** platform_mod.max_tray_items;
+    var buffer: [platform_mod.max_tray_items]GtkTrayRow = undefined;
+    var label_pool: [tray_label_pool_bytes]u8 = undefined;
+    const rows = try trayRowsToGtk(&items, &buffer, &label_pool);
+    try std.testing.expectEqual(items.len, rows.len);
+    try std.testing.expectEqual((label.len + detail.len) * 2 + tray_detail_separator.len, rows[rows.len - 1].label_len);
+}
+
+test "linux status item row conversion rejects unvalidated row or label overflow" {
+    var buffer: [platform_mod.max_tray_items]GtkTrayRow = undefined;
+    var label_pool: [tray_label_pool_bytes]u8 = undefined;
+
+    const too_many = [_]platform_mod.TrayMenuItem{.{ .id = 1, .label = "A", .command = "x" }} ** (platform_mod.max_tray_items + 1);
+    try std.testing.expectError(error.InvalidTrayOptions, trayRowsToGtk(&too_many, &buffer, &label_pool));
+
+    const seg_options = [_]platform_mod.TraySegmentOption{.{ .id = 1, .label = "O", .command = "x" }} ** 2;
+    var expanded: [platform_mod.max_tray_items]platform_mod.TrayMenuItem = [_]platform_mod.TrayMenuItem{.{ .id = 1, .label = "A", .command = "x" }} ** platform_mod.max_tray_items;
+    expanded[platform_mod.max_tray_items - 1] = .{ .role = .segmented, .segmented = .{ .options = &seg_options } };
+    try std.testing.expectError(error.InvalidTrayOptions, trayRowsToGtk(&expanded, &buffer, &label_pool));
+
+    const huge = "_" ** (tray_label_pool_bytes / 2 + 1);
+    const overflow_label = [_]platform_mod.TrayMenuItem{.{ .id = 1, .label = huge, .command = "x" }};
+    try std.testing.expectError(error.InvalidTrayOptions, trayRowsToGtk(&overflow_label, &buffer, &label_pool));
+
+    const overflow_detail = [_]platform_mod.TrayMenuItem{.{ .id = 1, .label = "A", .detail = huge, .role = .info }};
+    try std.testing.expectError(error.InvalidTrayOptions, trayRowsToGtk(&overflow_detail, &buffer, &label_pool));
+}
+
+test "linux close-request hides only while the app stays reachable and never traps an app close" {
+    // The hook is C this suite cannot execute; its live behavior needs a
+    // display and a status-notifier host. Pin the order of its decisions.
+    const host_source = @embedFile("gtk_host.c");
+    const hook_at = std.mem.indexOf(u8, host_source, "static gboolean on_close_request(") orelse return error.TestExpectedEqual;
+    const hook = host_source[hook_at..];
+    const user_close_at = std.mem.indexOf(u8, hook, "if (win->close_hides && !win->closing) {") orelse return error.TestExpectedEqual;
+    const consult_at = std.mem.indexOf(u8, hook, "if (native_sdk_tray_available(host) || native_sdk_has_other_open_window(host, win)) {") orelse return error.TestExpectedEqual;
+    const hide_at = std.mem.indexOf(u8, hook, "native_sdk_gtk_hide_window(host, win->id);") orelse return error.TestExpectedEqual;
+    // A close the app asks for from inside the hide notification lands here:
+    // GTK ignores gtk_window_close while the close-request runs.
+    const app_close_at = std.mem.indexOf(u8, hook, "if (!win->closing) return TRUE;") orelse return error.TestExpectedEqual;
+    const downgrade_at = std.mem.indexOf(u8, hook, "downgraded to a real close") orelse return error.TestExpectedEqual;
+    const close_at = std.mem.indexOf(u8, hook, "native_sdk_emit_window_frame(host, win, 0);") orelse return error.TestExpectedEqual;
+    try std.testing.expect(user_close_at < consult_at);
+    try std.testing.expect(consult_at < hide_at);
+    try std.testing.expect(hide_at < app_close_at);
+    try std.testing.expect(app_close_at < downgrade_at);
+    try std.testing.expect(downgrade_at < close_at);
+    // A window the user's close hid keeps the process alive only while a
+    // status item may still bring it back.
+    try std.testing.expect(std.mem.indexOf(u8, host_source, "if (host->windows[i].gtk_window && (tray_may_return || !host->windows[i].close_hidden)) return 1;") != null);
+    // An app close counts again later, so a window the app creates next
+    // keeps it running; the recount must not outlive the host.
+    try std.testing.expect(std.mem.indexOf(u8, hook, "if (app_close && (host->quit_idle_source || native_sdk_has_close_hidden_window(host))) {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, host_source, "if (host->quit_idle_source) g_source_remove(host->quit_idle_source);") != null);
+    // A hide the app closed from inside does not report the window open.
+    try std.testing.expect(std.mem.indexOf(u8, host_source, "if (!win->closing) native_sdk_emit_window_frame(host, win, 1);") != null);
+    // Losing the tray host re-shows what the close policy hid.
+    try std.testing.expect(std.mem.indexOf(u8, host_source, "g_timeout_add_seconds(NATIVE_SDK_GTK_TRAY_LOST_GRACE_SECONDS, native_sdk_tray_lost_timeout, host)") != null);
+}
+
+test "linux tray loss asks for the screen lock before it re-shows close-hidden windows" {
+    // GNOME turns its tray extension off behind the lock screen. Live
+    // behavior needs a session bus; pin the order of the reply's decisions.
+    const host_source = @embedFile("gtk_host.c");
+    const reply_at = std.mem.indexOf(u8, host_source, "static void native_sdk_screen_lock_reply(") orelse return error.TestExpectedEqual;
+    const reply = host_source[reply_at..];
+    // A cancelled query may outlive the host, so that check comes first.
+    const cancelled_at = std.mem.indexOf(u8, reply, "if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {") orelse return error.TestExpectedEqual;
+    const host_at = std.mem.indexOf(u8, reply, "native_sdk_gtk_host_t *host = data;") orelse return error.TestExpectedEqual;
+    // A query that times out keeps the last answer: GNOME Shell can stall
+    // while it locks or unlocks.
+    try std.testing.expect(std.mem.indexOf(u8, reply, "gboolean locked = g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) && host->tray_lost_while_locked;") != null);
+    const wait_at = std.mem.indexOf(u8, reply, "if (locked || unlocked_since) {") orelse return error.TestExpectedEqual;
+    const arm_at = std.mem.indexOf(u8, reply, "native_sdk_arm_tray_lost(host);") orelse return error.TestExpectedEqual;
+    const show_at = std.mem.indexOf(u8, reply, "native_sdk_show_close_hidden_windows(host);") orelse return error.TestExpectedEqual;
+    try std.testing.expect(cancelled_at < host_at);
+    try std.testing.expect(host_at < wait_at);
+    try std.testing.expect(wait_at < arm_at);
+    try std.testing.expect(arm_at < show_at);
+    try std.testing.expect(std.mem.indexOf(u8, host_source, "NULL, G_VARIANT_TYPE(\"(b)\"), G_DBUS_CALL_FLAGS_NO_AUTO_START, NATIVE_SDK_GTK_SCREEN_LOCK_TIMEOUT_MS,") != null);
+    const destroy_at = std.mem.indexOf(u8, host_source, "void native_sdk_gtk_destroy(") orelse return error.TestExpectedEqual;
+    const cancel_at = std.mem.indexOf(u8, host_source[destroy_at..], "native_sdk_cancel_tray_lost(host);") orelse return error.TestExpectedEqual;
+    const free_at = std.mem.indexOf(u8, host_source[destroy_at..], "free(host);") orelse return error.TestExpectedEqual;
+    try std.testing.expect(cancel_at < free_at);
 }

@@ -578,18 +578,20 @@ fn manifestShellStartupInitialPlacement(fallback: native_sdk.WindowInitialPlacem
 }
 
 /// What the window's close affordance does, from app.zon. `.hide` is
-/// validated against the TARGET platform at comptime: a host with no
-/// affordance to bring a hidden window back (GTK has no status item;
-/// windows without a declared tray, since hiding removes the taskbar
-/// entry and windows has no dock) refuses the declaration here, at
-/// build time, instead of stranding a hidden window at runtime.
+/// validated against the TARGET platform at comptime: windows and linux
+/// have no affordance but the tray to bring a hidden window back (hiding
+/// removes the taskbar entry and neither has a dock), so a declaration
+/// without the tray is refused here, at build time, instead of stranding
+/// a hidden window at runtime.
 fn windowClosePolicy(comptime window: anytype) native_sdk.WindowClosePolicy {
     if (comptime !@hasField(@TypeOf(window), "close_policy")) return .quit;
     const value = window.close_policy;
     if (comptime std.mem.eql(u8, value, "quit")) return .quit;
     if (comptime std.mem.eql(u8, value, "hide")) {
         if (comptime std.mem.eql(u8, build_options.platform, "linux")) {
-            @compileError("app.zon window close_policy \"hide\" is not supported on linux: the GTK host has no status item (tray), so nothing could bring the hidden window back - declare \"quit\" (the default), or scope the .hide declaration to macos/windows builds");
+            if (comptime !manifestDeclaresTrayCapability()) {
+                @compileError("app.zon window close_policy \"hide\" on linux requires the \"tray\" capability: only a status item (tray) could bring the hidden window back - add \"tray\" to .capabilities and install a status item, or declare \"quit\" (the default)");
+            }
         }
         if (comptime std.mem.eql(u8, build_options.platform, "windows")) {
             if (comptime !manifestDeclaresTrayCapability()) {
