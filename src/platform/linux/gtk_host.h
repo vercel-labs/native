@@ -191,9 +191,10 @@ void native_sdk_gtk_set_security_policy(native_sdk_gtk_host_t *host, const char 
 void native_sdk_gtk_set_menus(native_sdk_gtk_host_t *host, const char *const *menu_titles, const size_t *menu_title_lens, size_t menu_count, const uint32_t *item_menu_indices, const char *const *item_labels, const size_t *item_label_lens, const char *const *item_commands, const size_t *item_command_lens, const char *const *item_keys, const size_t *item_key_lens, const uint32_t *item_modifiers, const int *item_separators, const int *item_enabled, const int *item_checked, size_t item_count);
 void native_sdk_gtk_set_shortcuts(native_sdk_gtk_host_t *host, const char *const *ids, const size_t *id_lens, const char *const *keys, const size_t *key_lens, const uint32_t *modifiers, size_t count);
 int native_sdk_gtk_create_window(native_sdk_gtk_host_t *host, uint64_t window_id, const char *window_title, size_t window_title_len, const char *window_label, size_t window_label_len, double x, double y, double width, double height, int restore_frame, int initial_placement, int restore_policy, int resizable, int titlebar_style, double min_width, double min_height, int show_policy, uint32_t window_flags);
-/* Ask the windowing system to start an interactive move from the last
- * pointer press (the widget `window_drag` channel). Returns 0 when the
- * window is unknown or no press has been recorded yet. */
+/* Ask the windowing system to start an interactive move from the pointer
+ * press currently held on the window, on any child (the widget
+ * `window_drag` channel). A no-op when no press is held. Returns 0 only
+ * when the window is unknown. */
 int native_sdk_gtk_start_window_drag(native_sdk_gtk_host_t *host, uint64_t window_id);
 /* Replace a gpu_surface view's window-drag region mirror (the runtime
  * pushes it after every layout install whose regions changed). Rects

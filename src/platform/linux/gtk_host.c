@@ -82,6 +82,11 @@ typedef struct native_sdk_absent_content_manager WebKitUserContentManager;
  * height; nothing is ever clipped. */
 #define NATIVE_SDK_GTK_TALL_TITLEBAR_PX 52
 
+/* Resize borders of a chromeless window, in logical pixels: the strip
+ * along each edge and the square at each corner. */
+#define NATIVE_SDK_GTK_RESIZE_EDGE_PX 5
+#define NATIVE_SDK_GTK_RESIZE_CORNER_PX 12
+
 #define NATIVE_SDK_SHORTCUT_MODIFIER_PRIMARY (1u << 0)
 #define NATIVE_SDK_SHORTCUT_MODIFIER_COMMAND (1u << 1)
 #define NATIVE_SDK_SHORTCUT_MODIFIER_CONTROL (1u << 2)
@@ -372,10 +377,10 @@ typedef struct native_sdk_gtk_window {
      * UNDER the WebView (or the WebView over a canvas) set it through
      * the same layer channel the child views use. */
     int main_webview_layer;
-    /* Last pointer press on a gpu_surface view, in window coordinates —
-     * what an interactive window move begins from. The device/time pair
-     * comes from the originating event; a zero time means no press has
-     * been recorded yet. */
+    /* The pointer press still held on this window, whichever child took
+     * it, in surface coordinates — what an interactive window move begins
+     * from. The device/time pair comes from the originating event; a zero
+     * time means no press is held. */
     GdkDevice *last_press_device;
     guint32 last_press_time;
     int last_press_button;
@@ -1308,8 +1313,41 @@ static void native_sdk_gpu_surface_draw(GtkDrawingArea *area, cairo_t *cr, int w
     cairo_surface_destroy(surface);
 }
 
-/* Begin the windowing system's interactive move from the window's last
- * recorded pointer press. Shared by the runtime `window_drag` channel
+static void native_sdk_window_forget_press(native_sdk_gtk_window_t *win) {
+    win->last_press_device = NULL;
+    win->last_press_time = 0;
+}
+
+/* Capture-phase watcher on the whole window: it sees a press before the
+ * child that takes it, including a WebView, whose pointer stream never
+ * reaches the gpu_surface input seam. It never consumes the event. */
+static gboolean native_sdk_window_track_press(GtkEventControllerLegacy *controller, GdkEvent *event, gpointer data) {
+    (void)controller;
+    native_sdk_gtk_window_t *win = data;
+    if (!win || !win->gtk_window) return GDK_EVENT_PROPAGATE;
+    const GdkEventType type = gdk_event_get_event_type(event);
+    if (type == GDK_BUTTON_PRESS || type == GDK_TOUCH_BEGIN) {
+        /* A popover is a surface of its own: its coordinates say nothing
+         * about this toplevel. */
+        double x = 0;
+        double y = 0;
+        if (gdk_event_get_surface(event) == gtk_native_get_surface(GTK_NATIVE(win->gtk_window)) &&
+            gdk_event_get_position(event, &x, &y)) {
+            win->last_press_device = gdk_event_get_device(event);
+            win->last_press_time = gdk_event_get_time(event);
+            win->last_press_button = type == GDK_BUTTON_PRESS ? (int)gdk_button_event_get_button(event) : 0;
+            win->last_press_x = x;
+            win->last_press_y = y;
+        }
+    } else if (type == GDK_TOUCH_END || type == GDK_TOUCH_CANCEL || type == GDK_GRAB_BROKEN ||
+               (type == GDK_BUTTON_RELEASE && (int)gdk_button_event_get_button(event) == win->last_press_button)) {
+        native_sdk_window_forget_press(win);
+    }
+    return GDK_EVENT_PROPAGATE;
+}
+
+/* Begin the windowing system's interactive move from the window's held
+ * pointer press. Shared by the runtime `window_drag` channel
  * (native_sdk_gtk_start_window_drag) and the press-time drag-mirror
  * claim below. */
 static void native_sdk_window_begin_interactive_move(native_sdk_gtk_window_t *win) {
@@ -1320,6 +1358,90 @@ static void native_sdk_window_begin_interactive_move(native_sdk_gtk_window_t *wi
     gdk_toplevel_begin_move(GDK_TOPLEVEL(surface), win->last_press_device,
                             win->last_press_button > 0 ? win->last_press_button : 1,
                             win->last_press_x, win->last_press_y, win->last_press_time);
+    /* The window system takes the pointer over, so the release that would
+     * retire this press may never arrive. */
+    native_sdk_window_forget_press(win);
+}
+
+static void native_sdk_resize_edge_pressed(GtkGestureClick *gesture, int n_press, double x, double y, gpointer data) {
+    (void)n_press;
+    (void)x;
+    (void)y;
+    native_sdk_gtk_window_t *win = data;
+    GtkEventController *controller = GTK_EVENT_CONTROLLER(gesture);
+    GdkEvent *event = gtk_event_controller_get_current_event(controller);
+    if (!win || !event) return;
+    GdkSurface *surface = gdk_event_get_surface(event);
+    double surface_x = 0;
+    double surface_y = 0;
+    if (!surface || !GDK_IS_TOPLEVEL(surface) || !gdk_event_get_position(event, &surface_x, &surface_y)) return;
+    const GdkSurfaceEdge edge = (GdkSurfaceEdge)GPOINTER_TO_INT(g_object_get_data(G_OBJECT(gesture), "native-sdk-resize-edge"));
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    gdk_toplevel_begin_resize(GDK_TOPLEVEL(surface), edge, gdk_event_get_device(event), GDK_BUTTON_PRIMARY,
+                              surface_x, surface_y, gdk_event_get_time(event));
+    native_sdk_window_forget_press(win);
+    gtk_event_controller_reset(controller);
+}
+
+static void native_sdk_update_resize_edges(GtkWindow *window, GParamSpec *pspec, gpointer data) {
+    (void)pspec;
+    GtkOverlay *frame = data;
+    const gboolean visible = gtk_window_get_resizable(window) &&
+                             !gtk_window_is_maximized(window) &&
+                             !gtk_window_is_fullscreen(window);
+    GtkWidget *content = gtk_overlay_get_child(frame);
+    for (GtkWidget *child = gtk_widget_get_first_child(GTK_WIDGET(frame)); child; child = gtk_widget_get_next_sibling(child)) {
+        if (child != content) gtk_widget_set_visible(child, visible);
+    }
+}
+
+/* GTK draws resize borders only as part of client-side decorations, so
+ * an undecorated window has none. These are invisible strips above all
+ * window content, each with its own cursor. They live in a wrapper
+ * overlay, outside the one whose children the layer reordering owns. */
+static GtkWidget *native_sdk_wrap_with_resize_edges(native_sdk_gtk_window_t *win, GtkWidget *content) {
+    static const struct {
+        GdkSurfaceEdge edge;
+        const char *cursor;
+        GtkAlign horizontal;
+        GtkAlign vertical;
+    } edges[] = {
+        { GDK_SURFACE_EDGE_NORTH, "n-resize", GTK_ALIGN_FILL, GTK_ALIGN_START },
+        { GDK_SURFACE_EDGE_SOUTH, "s-resize", GTK_ALIGN_FILL, GTK_ALIGN_END },
+        { GDK_SURFACE_EDGE_WEST, "w-resize", GTK_ALIGN_START, GTK_ALIGN_FILL },
+        { GDK_SURFACE_EDGE_EAST, "e-resize", GTK_ALIGN_END, GTK_ALIGN_FILL },
+        /* Corners last: later overlays are on top where they meet. */
+        { GDK_SURFACE_EDGE_NORTH_WEST, "nw-resize", GTK_ALIGN_START, GTK_ALIGN_START },
+        { GDK_SURFACE_EDGE_NORTH_EAST, "ne-resize", GTK_ALIGN_END, GTK_ALIGN_START },
+        { GDK_SURFACE_EDGE_SOUTH_WEST, "sw-resize", GTK_ALIGN_START, GTK_ALIGN_END },
+        { GDK_SURFACE_EDGE_SOUTH_EAST, "se-resize", GTK_ALIGN_END, GTK_ALIGN_END },
+    };
+    GtkWidget *frame = gtk_overlay_new();
+    gtk_overlay_set_child(GTK_OVERLAY(frame), content);
+    for (size_t i = 0; i < G_N_ELEMENTS(edges); i++) {
+        const int corner = edges[i].horizontal != GTK_ALIGN_FILL && edges[i].vertical != GTK_ALIGN_FILL;
+        const int size = corner ? NATIVE_SDK_GTK_RESIZE_CORNER_PX : NATIVE_SDK_GTK_RESIZE_EDGE_PX;
+        GtkWidget *handle = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        /* The surface edges are physical: keep a right-to-left locale
+         * from mirroring the START and END alignments. */
+        gtk_widget_set_direction(handle, GTK_TEXT_DIR_LTR);
+        gtk_widget_set_halign(handle, edges[i].horizontal);
+        gtk_widget_set_valign(handle, edges[i].vertical);
+        gtk_widget_set_size_request(handle,
+                                    edges[i].horizontal == GTK_ALIGN_FILL ? -1 : size,
+                                    edges[i].vertical == GTK_ALIGN_FILL ? -1 : size);
+        gtk_widget_set_cursor_from_name(handle, edges[i].cursor);
+        GtkGesture *press = gtk_gesture_click_new();
+        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(press), GDK_BUTTON_PRIMARY);
+        g_object_set_data(G_OBJECT(press), "native-sdk-resize-edge", GINT_TO_POINTER(edges[i].edge));
+        g_signal_connect(press, "pressed", G_CALLBACK(native_sdk_resize_edge_pressed), win);
+        gtk_widget_add_controller(handle, GTK_EVENT_CONTROLLER(press));
+        gtk_overlay_add_overlay(GTK_OVERLAY(frame), handle);
+    }
+    g_signal_connect_object(win->gtk_window, "notify::maximized", G_CALLBACK(native_sdk_update_resize_edges), frame, 0);
+    g_signal_connect_object(win->gtk_window, "notify::fullscreened", G_CALLBACK(native_sdk_update_resize_edges), frame, 0);
+    native_sdk_update_resize_edges(win->gtk_window, NULL, frame);
+    return frame;
 }
 
 /* A double press in a drag region follows the user's titlebar
@@ -1390,25 +1512,6 @@ static void native_sdk_gpu_pointer_pressed(GtkGestureClick *gesture, int n_press
     const unsigned int gdk_button = gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture));
     const int button = native_sdk_gpu_runtime_button(gdk_button);
     const uint32_t modifiers = native_sdk_gpu_modifier_flags(gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(gesture)));
-    /* Stash the press for the widget `window_drag` channel: an
-     * interactive window move must begin from the originating device,
-     * button, position, and event time. */
-    if (view->window) {
-        GdkEvent *event = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(gesture));
-        graphene_point_t window_point = { (float)x, (float)y };
-        graphene_point_t translated;
-        if (view->window->gtk_window &&
-            gtk_widget_compute_point(view->widget, GTK_WIDGET(view->window->gtk_window), &window_point, &translated)) {
-            window_point = translated;
-        }
-        view->window->last_press_device = event ? gdk_event_get_device(event) : NULL;
-        view->window->last_press_time = event ? gdk_event_get_time(event) : GDK_CURRENT_TIME;
-        /* gdk_toplevel_begin_move takes the GDK button number, so the
-         * stash keeps GDK numbering — no runtime mapping here. */
-        view->window->last_press_button = (int)gdk_button;
-        view->window->last_press_x = window_point.x;
-        view->window->last_press_y = window_point.y;
-    }
     /* The drag-region mirror is consumed HERE, at the press — the GTK
      * reading of the Win32 host answering WM_NCHITTEST with HTCAPTION:
      * a primary press inside a markup `window-drag` region (and outside
@@ -2342,7 +2445,9 @@ static void native_sdk_install_file_drop_target(native_sdk_gtk_window_t *win) {
     gtk_drop_target_set_gtypes(target, drop_types, G_N_ELEMENTS(drop_types));
 #endif
     g_signal_connect(target, "drop", G_CALLBACK(native_sdk_on_file_drop), win);
-    gtk_widget_add_controller(win->root_box, GTK_EVENT_CONTROLLER(target));
+    /* On the window's child, so a drop on a chromeless window's resize
+     * edges lands too. */
+    gtk_widget_add_controller(gtk_window_get_child(win->gtk_window), GTK_EVENT_CONTROLLER(target));
 }
 
 static uint64_t native_sdk_active_window_id(native_sdk_gtk_host_t *host) {
@@ -3237,7 +3342,9 @@ static native_sdk_gtk_window_t *native_sdk_create_window_internal(native_sdk_gtk
     gtk_widget_set_hexpand(win->stack_root, TRUE);
     gtk_widget_set_vexpand(win->stack_root, TRUE);
     gtk_box_append(GTK_BOX(win->root_box), win->stack_root);
-    gtk_window_set_child(win->gtk_window, win->root_box);
+    gtk_window_set_child(win->gtk_window, titlebar_style == 3
+        ? native_sdk_wrap_with_resize_edges(win, win->root_box)
+        : win->root_box);
     native_sdk_install_file_drop_target(win);
 
     g_signal_connect(win->gtk_window, "notify::default-width", G_CALLBACK(on_resize), win);
@@ -3248,6 +3355,10 @@ static native_sdk_gtk_window_t *native_sdk_create_window_internal(native_sdk_gtk
     gtk_event_controller_set_propagation_phase(shortcut_controller, GTK_PHASE_CAPTURE);
     g_signal_connect(shortcut_controller, "key-pressed", G_CALLBACK(on_shortcut_key_pressed), win);
     gtk_widget_add_controller(GTK_WIDGET(win->gtk_window), shortcut_controller);
+    GtkEventController *press_controller = gtk_event_controller_legacy_new();
+    gtk_event_controller_set_propagation_phase(press_controller, GTK_PHASE_CAPTURE);
+    g_signal_connect(press_controller, "event", G_CALLBACK(native_sdk_window_track_press), win);
+    gtk_widget_add_controller(GTK_WIDGET(win->gtk_window), press_controller);
 
     native_sdk_apply_overlay_surface_options(win);
     if (win->show_on_first_present) {
