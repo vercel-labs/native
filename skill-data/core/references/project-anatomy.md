@@ -73,7 +73,7 @@ Important manifest fields:
 - `permissions`: runtime grants checked by bridge and builtin commands.
 - `capabilities`: broad feature declarations.
 - `bridge.commands`: app-defined command allowlist.
-- `security.navigation.allowed_origins`: main-frame navigation allowlist.
+- `security.navigation.allowed_origins`: main-frame navigation allowlist. On Linux, `blob:` download links created by an allowed origin open a Save dialog.
 - `security.navigation.external_links`: external link policy.
 - `frontend`: production asset and dev server config.
 - `web_engine`: `system` or `chromium`.

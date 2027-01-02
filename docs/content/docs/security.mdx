@@ -318,6 +318,8 @@ Main-frame navigation is allowlisted. Packaged assets normally use `zero://app`,
 
 Unknown main-frame navigations are blocked unless the external-link policy explicitly handles them.
 
+On Linux (system WebView), clicking a download link for a `blob:` URL created by an allowed origin, such as one for content the page generated, opens a Save dialog with the suggested file name, or `download` if the link suggests none. A `blob:` URL carries only its origin, so an entry limited to a path (`https://example.com/app/*`) does not cover it. WebKitGTK does not report a link's `download` attribute to the navigation policy, so a clicked `blob:` link without it opens the dialog too, unless the policy already allows the `blob:` URL itself (`*`), in which case it displays. A link without `download` that would open a new window, such as one with `target="_blank"`, is not covered. `window.location` and frame navigations to `blob:` URLs are unchanged.
+
 ## External links
 
 External links are denied by default. To open links in the system browser, opt in and list allowed URLs:
