@@ -328,6 +328,8 @@ typedef struct native_sdk_gtk_audio {
     GCancellable *download_cancel;
 } native_sdk_gtk_audio_t;
 
+#define NATIVE_SDK_NEW_WINDOW_HELD_MAX 16
+
 typedef struct native_sdk_gtk_window {
     uint64_t id;
     GtkWindow *gtk_window;
@@ -385,6 +387,14 @@ typedef struct native_sdk_gtk_window {
     int webview_count;
     native_sdk_gtk_native_view_t native_views[NATIVE_SDK_MAX_NATIVE_VIEWS];
     int native_view_count;
+    int new_window_credit;
+    gint64 new_window_opened_us;
+    guint new_window_held_keycodes[NATIVE_SDK_NEW_WINDOW_HELD_MAX];
+    int new_window_held_count;
+    guint new_window_press_keycodes[NATIVE_SDK_NEW_WINDOW_HELD_MAX];
+    int new_window_press_keycode_count;
+    guint32 new_window_press_time;
+    int new_window_has_press_time;
 } native_sdk_gtk_window_t;
 
 typedef struct native_sdk_gtk_notification_action {
@@ -2765,8 +2775,9 @@ static void on_resize(GtkWidget *widget, GParamSpec *pspec, gpointer data) {
 
 static void on_focus(GtkWindow *window, GParamSpec *pspec, gpointer data) {
     (void)pspec;
-    (void)window;
     native_sdk_gtk_window_t *win = data;
+    /* Held keys are released elsewhere once the window loses focus. */
+    if (!gtk_window_is_active(window)) win->new_window_held_count = 0;
     native_sdk_emit_window_frame(win->host, win, 1);
     native_sdk_emit_app_active_if_changed(win->host);
 }
@@ -2808,7 +2819,7 @@ static gboolean on_close_request(GtkWindow *window, gpointer data) {
 
 #if NATIVE_SDK_HAS_WEBKITGTK
 static const char *native_sdk_decision_uri(WebKitPolicyDecision *decision, WebKitPolicyDecisionType type) {
-    if (type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) return NULL;
+    if (type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION && type != WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) return NULL;
     WebKitNavigationPolicyDecision *navigation = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
     WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(navigation);
     WebKitURIRequest *request = action ? webkit_navigation_action_get_request(action) : NULL;
@@ -2841,11 +2852,141 @@ static void native_sdk_open_external_uri(GtkWindow *parent, const char *uri) {
 }
 
 #if NATIVE_SDK_HAS_WEBKITGTK
+#define NATIVE_SDK_NEW_WINDOW_COOLDOWN_US (10 * G_USEC_PER_SEC)
+#define NATIVE_SDK_NEW_WINDOW_CREDIT_MAX 3
+#define NATIVE_SDK_NEW_WINDOW_REDELIVERY_MS (60 * 1000)
+#define NATIVE_SDK_MAX_EXTERNAL_URL_BYTES 4096
+
+static int native_sdk_keycode_in_list(const guint *list, int count, guint keycode) {
+    for (int i = 0; i < count; i++) {
+        if (list[i] == keycode) return 1;
+    }
+    return 0;
+}
+
+static int native_sdk_is_http_url_prefix(const char *value) {
+    return strncmp(value, "http://", 7) == 0 || strncmp(value, "https://", 8) == 0;
+}
+
+/* Matches src/security/root.zig (allowsExternalUrl) and
+ * src/runtime/authorization_policy.zig (validateExternalUrl): unlike
+ * allowed_origins, a bare origin entry is an exact URL, not a prefix for
+ * every path on that origin. */
+static int native_sdk_external_url_matches(char **values, int count, const char *uri) {
+    if (!values || count <= 0 || !uri || !uri[0] || !native_sdk_is_http_url_prefix(uri)) return 0;
+    size_t uri_len = 0;
+    for (const unsigned char *p = (const unsigned char *)uri; *p; p++) {
+        if (*p <= 0x20 || *p == 0x7f) return 0;
+        if (++uri_len > NATIVE_SDK_MAX_EXTERNAL_URL_BYTES) return 0;
+    }
+    for (int i = 0; i < count; i++) {
+        const char *value = values[i];
+        if (!value) continue;
+        size_t len = strlen(value);
+        if (strcmp(value, "*") == 0 || strcmp(value, uri) == 0) {
+            return 1;
+        }
+        if (len > 0 && value[len - 1] == '*') {
+            size_t prefix_len = len - 1;
+            if (native_sdk_is_http_url_prefix(value) &&
+                native_sdk_policy_wildcard_prefix_has_path(value, prefix_len) &&
+                strncmp(uri, value, prefix_len) == 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Counts the presses that can each still open one URL. A held key repeats its
+ * press, which is not a new one, and bare modifier keys do not grant credit
+ * (so Ctrl+Click or Ctrl+H counts once). */
+static gboolean native_sdk_count_new_window_input(GtkEventControllerLegacy *controller, GdkEvent *event, gpointer data) {
+    (void)controller;
+    native_sdk_gtk_window_t *win = data;
+    if (!win || !event) return FALSE;
+    const GdkEventType type = gdk_event_get_event_type(event);
+    if (type == GDK_KEY_PRESS || type == GDK_KEY_RELEASE) {
+        if (gdk_key_event_is_modifier(event)) return FALSE;
+        const guint keycode = gdk_key_event_get_keycode(event);
+        const guint32 time = gdk_event_get_time(event);
+        /* WebKit sends a key the page left unhandled through GTK again, possibly
+         * after later keys: an event older than the last press is such a copy.
+         * At the same timestamp, only a keycode not already seen counts.
+         * The unsigned difference survives the timestamp wrapping. */
+        if (win->new_window_has_press_time) {
+            const guint32 age = win->new_window_press_time - time;
+            if (age > 0 && age < NATIVE_SDK_NEW_WINDOW_REDELIVERY_MS) return FALSE;
+            if (age == 0 && type == GDK_KEY_PRESS &&
+                native_sdk_keycode_in_list(win->new_window_press_keycodes, win->new_window_press_keycode_count, keycode)) {
+                return FALSE;
+            }
+        }
+        if (type == GDK_KEY_RELEASE) {
+            for (int i = 0; i < win->new_window_held_count; i++) {
+                if (win->new_window_held_keycodes[i] == keycode) {
+                    win->new_window_held_keycodes[i] = win->new_window_held_keycodes[--win->new_window_held_count];
+                    break;
+                }
+            }
+            return FALSE;
+        }
+        if (!win->new_window_has_press_time || time != win->new_window_press_time) {
+            win->new_window_has_press_time = 1;
+            win->new_window_press_time = time;
+            win->new_window_press_keycode_count = 0;
+        }
+        if (win->new_window_press_keycode_count >= NATIVE_SDK_NEW_WINDOW_HELD_MAX) return FALSE;
+        win->new_window_press_keycodes[win->new_window_press_keycode_count++] = keycode;
+        if (native_sdk_keycode_in_list(win->new_window_held_keycodes, win->new_window_held_count, keycode)) return FALSE;
+        if (win->new_window_held_count >= NATIVE_SDK_NEW_WINDOW_HELD_MAX) return FALSE;
+        win->new_window_held_keycodes[win->new_window_held_count++] = keycode;
+    } else if (type != GDK_BUTTON_PRESS && type != GDK_TOUCH_BEGIN) {
+        return FALSE;
+    }
+    if (win->new_window_credit < NATIVE_SDK_NEW_WINDOW_CREDIT_MAX) win->new_window_credit++;
+    return FALSE;
+}
+
+/* A new-window request never gets a view of its own: the system browser is
+ * its only destination. The scheme check keeps a "*" allowlist entry to the
+ * HTTP(S) URLs it stands for. WebKit lets one click or key press drive any
+ * number of window.open() calls, also from later timers and fetches, so each
+ * open spends a counted press. Activations that arrive with no input event,
+ * as from assistive technology, get one per cooldown. */
+static void native_sdk_open_new_window_uri(native_sdk_gtk_window_t *win, const char *uri) {
+    if (!win || !win->host || !win->gtk_window) return;
+    native_sdk_gtk_host_t *host = win->host;
+    if (host->external_link_action != 1 || !native_sdk_external_url_matches(host->allowed_external_urls, host->allowed_external_urls_count, uri)) return;
+    const gint64 now = g_get_monotonic_time();
+    if (win->new_window_credit > 0) {
+        win->new_window_credit--;
+    } else if (win->new_window_opened_us && now - win->new_window_opened_us < NATIVE_SDK_NEW_WINDOW_COOLDOWN_US) {
+        return;
+    }
+    win->new_window_opened_us = now;
+    native_sdk_open_external_uri(win->gtk_window, uri);
+}
+
+/* window.open() skips decide-policy and only asks for a view here. Links and
+ * forms ignored there never reach this, so no URL opens twice. */
+static GtkWidget *on_create_web_view(WebKitWebView *web_view, WebKitNavigationAction *action, gpointer data) {
+    (void)web_view;
+    WebKitURIRequest *request = action ? webkit_navigation_action_get_request(action) : NULL;
+    native_sdk_open_new_window_uri(data, request ? webkit_uri_request_get_uri(request) : NULL);
+    return NULL;
+}
+
 static gboolean on_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, gpointer data) {
     (void)web_view;
     native_sdk_gtk_window_t *win = data;
     native_sdk_gtk_host_t *host = win->host;
     const char *uri = native_sdk_decision_uri(decision, type);
+    if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+        native_sdk_open_new_window_uri(win, uri);
+        webkit_policy_decision_ignore(decision);
+        return TRUE;
+    }
     if (!uri || !uri[0] || strncmp(uri, "about:", 6) == 0) {
         webkit_policy_decision_use(decision);
         return TRUE;
@@ -2874,6 +3015,11 @@ static gboolean on_webview_decide_policy(WebKitWebView *web_view, WebKitPolicyDe
     native_sdk_gtk_window_t *win = data;
     native_sdk_gtk_host_t *host = win->host;
     const char *uri = native_sdk_decision_uri(decision, type);
+    if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+        native_sdk_open_new_window_uri(win, uri);
+        webkit_policy_decision_ignore(decision);
+        return TRUE;
+    }
     if (!uri || !uri[0] || strncmp(uri, "about:", 6) == 0) {
         webkit_policy_decision_use(decision);
         return TRUE;
@@ -3013,6 +3159,7 @@ static WebKitWebView *native_sdk_ensure_main_webview(native_sdk_gtk_window_t *wi
     native_sdk_register_zero_scheme(win->host, wv);
     native_sdk_setup_bridge(win);
     g_signal_connect(wv, "decide-policy", G_CALLBACK(on_decide_policy), win);
+    g_signal_connect(wv, "create", G_CALLBACK(on_create_web_view), win);
     native_sdk_watch_webview_pointer_focus(win, wv);
 
     /* The overlay's main-child slot, where the eager create used to put
@@ -3248,6 +3395,12 @@ static native_sdk_gtk_window_t *native_sdk_create_window_internal(native_sdk_gtk
     gtk_event_controller_set_propagation_phase(shortcut_controller, GTK_PHASE_CAPTURE);
     g_signal_connect(shortcut_controller, "key-pressed", G_CALLBACK(on_shortcut_key_pressed), win);
     gtk_widget_add_controller(GTK_WIDGET(win->gtk_window), shortcut_controller);
+#if NATIVE_SDK_HAS_WEBKITGTK
+    GtkEventController *input_counter = gtk_event_controller_legacy_new();
+    gtk_event_controller_set_propagation_phase(input_counter, GTK_PHASE_CAPTURE);
+    g_signal_connect(input_counter, "event", G_CALLBACK(native_sdk_count_new_window_input), win);
+    gtk_widget_add_controller(GTK_WIDGET(win->gtk_window), input_counter);
+#endif
 
     native_sdk_apply_overlay_surface_options(win);
     if (win->show_on_first_present) {
@@ -4701,6 +4854,7 @@ int native_sdk_gtk_create_webview(native_sdk_gtk_host_t *host, uint64_t window_i
     }
     native_sdk_reorder_overlays(win);
     g_signal_connect(web_view, "decide-policy", G_CALLBACK(on_webview_decide_policy), win);
+    g_signal_connect(web_view, "create", G_CALLBACK(on_create_web_view), win);
     webkit_web_view_load_uri(web_view, url_copy);
     free(url_copy);
     return 1;

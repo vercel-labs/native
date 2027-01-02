@@ -2341,6 +2341,19 @@ pub fn build(b: *std.Build) void {
         .{ .path = "src/platform/macos/root.zig", .pattern = "native_sdk_appkit_request_stop(self.host);" },
         .{ .path = "src/platform/macos/root.zig", .pattern = "if (self.self) |mac| native_sdk_appkit_stop(mac.host);" },
     });
+    addFileContainsCheckStep(b, file_contains_checker, test_step, "test-gtk-new-window-policy", "Verify the GTK host routes target=_blank and window.open() requests through the external link policy on main and child WebViews", &.{
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "static gboolean on_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, gpointer data) {\n    (void)web_view;\n    native_sdk_gtk_window_t *win = data;\n    native_sdk_gtk_host_t *host = win->host;\n    const char *uri = native_sdk_decision_uri(decision, type);\n    if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {\n        native_sdk_open_new_window_uri(win, uri);\n        webkit_policy_decision_ignore(decision);" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "static gboolean on_webview_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, gpointer data) {\n    (void)web_view;\n    native_sdk_gtk_window_t *win = data;\n    native_sdk_gtk_host_t *host = win->host;\n    const char *uri = native_sdk_decision_uri(decision, type);\n    if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {\n        native_sdk_open_new_window_uri(win, uri);\n        webkit_policy_decision_ignore(decision);" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "g_signal_connect(wv, \"create\", G_CALLBACK(on_create_web_view), win);" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "g_signal_connect(web_view, \"create\", G_CALLBACK(on_create_web_view), win);" },
+        // Each open spends a counted press; held keys, modifiers, and redeliveries do not add credit.
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "    if (!win || !win->host || !win->gtk_window) return;\n    native_sdk_gtk_host_t *host = win->host;\n    if (host->external_link_action != 1 || !native_sdk_external_url_matches(host->allowed_external_urls, host->allowed_external_urls_count, uri)) return;" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "    if (win->new_window_credit > 0) {\n        win->new_window_credit--;\n    } else if (win->new_window_opened_us && now - win->new_window_opened_us < NATIVE_SDK_NEW_WINDOW_COOLDOWN_US) {\n        return;\n    }" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "        if (gdk_key_event_is_modifier(event)) return FALSE;" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "        if (win->new_window_has_press_time) {\n            const guint32 age = win->new_window_press_time - time;\n            if (age > 0 && age < NATIVE_SDK_NEW_WINDOW_REDELIVERY_MS) return FALSE;" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "        if (native_sdk_keycode_in_list(win->new_window_held_keycodes, win->new_window_held_count, keycode)) return FALSE;" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "g_signal_connect(input_counter, \"event\", G_CALLBACK(native_sdk_count_new_window_input), win);" },
+    });
     addFileContainsCheckStep(b, file_contains_checker, test_step, "test-gtk-stop-idle-tracked", "Verify the GTK quit-stop idle source is tracked on the host, coalesced while pending, skipped after shutdown, and removed at destroy (an untracked second g_idle_add leaves a source holding a freed host after the loop quits)", &.{
         .{ .path = "src/platform/linux/gtk_host.c", .pattern = "guint stop_idle_source;" },
         // The idle retires its own tracking before it emits.
