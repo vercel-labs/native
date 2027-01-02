@@ -2350,13 +2350,18 @@ pub fn build(b: *std.Build) void {
         // Destroy removes a still-pending stop turn.
         .{ .path = "src/platform/linux/gtk_host.c", .pattern = "if (host->stop_idle_source) {\n        g_source_remove(host->stop_idle_source);\n        host->stop_idle_source = 0;\n    }" },
     });
-    addFileContainsCheckStep(b, file_contains_checker, test_step, "test-gtk-blob-downloads", "Verify the GTK host saves clicked blob: links from allowed origins through a save dialog, leaves allowed navigations alone, and cancels a dismissed one", &.{
-        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "== WEBKIT_NAVIGATION_TYPE_LINK_CLICKED\n        && native_sdk_navigation_allowed(win, uri + 5);" },
+    addFileContainsCheckStep(b, file_contains_checker, test_step, "test-gtk-blob-downloads", "Verify the GTK host saves clicked blob: links from allowed origins through a save dialog, leaves allowed navigations alone, keeps opaque blob:null/ out of zero://inline, checks only the creator origin, and cancels a dismissed dialog", &.{
+        // Opaque or malformed blob: URLs never fall back to zero://inline.
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "if (!creator) return g_strdup(\"blob:null\");" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "char *origin_root = g_strdup_printf(\"%s/\", origin);\n    int allowed = native_sdk_policy_list_matches(win->host->allowed_origins, win->host->allowed_origins_count, origin_root);" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "if (!action || webkit_navigation_action_get_navigation_type(action) != WEBKIT_NAVIGATION_TYPE_LINK_CLICKED) return 0;\n    char *origin = native_sdk_blob_creator_origin(uri);" },
         .{ .path = "src/platform/linux/gtk_host.c", .pattern = "webkit_policy_decision_download(decision);" },
         // Both handlers let an allowed URL navigate before asking.
         .{ .path = "src/platform/linux/gtk_host.c", .pattern = "if (native_sdk_navigation_allowed(win, uri)) {\n        webkit_policy_decision_use(decision);\n        return TRUE;\n    }\n\n    if (native_sdk_is_blob_download(win, decision, uri)) {" },
         .{ .path = "src/platform/linux/gtk_host.c", .pattern = "if (native_sdk_navigation_allowed(win, uri)) {\n        webkit_policy_decision_use(decision);\n        return TRUE;\n    }\n    if (native_sdk_is_blob_download(win, decision, uri)) {" },
         .{ .path = "src/platform/linux/gtk_host.c", .pattern = "suggested_filename && suggested_filename[0] ? suggested_filename : \"download\"" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "GTK_DIALOG_ERROR_DISMISSED" },
+        .{ .path = "src/platform/linux/gtk_host.c", .pattern = "GTK_IS_WINDOW(root) ? GTK_WINDOW(root) : NULL" },
         .{ .path = "src/platform/linux/gtk_host.c", .pattern = "if (g_signal_handler_find(session, G_SIGNAL_MATCH_FUNC, 0, 0, NULL, (gpointer)native_sdk_download_started, NULL)) return;" },
         .{ .path = "src/platform/linux/gtk_host.c", .pattern = "webkit_download_cancel(download);" },
     });

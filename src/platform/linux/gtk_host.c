@@ -1950,7 +1950,7 @@ static void native_sdk_clear_window(native_sdk_gtk_window_t *win) {
     memset(win, 0, sizeof(*win));
 }
 
-static char *native_sdk_origin_for_uri(const char *uri) {
+static char *native_sdk_base_origin_for_uri(const char *uri) {
     if (!uri || !uri[0]) return g_strdup("zero://inline");
     const char *scheme_end = strstr(uri, "://");
     if (!scheme_end) return g_strdup("zero://inline");
@@ -1968,6 +1968,39 @@ static char *native_sdk_origin_for_uri(const char *uri) {
         return g_strdup_printf("%.*s://local", (int)scheme_len, uri);
     }
     return g_strndup(uri, (gsize)(host_end - uri));
+}
+
+/* Extract the creator origin from blob:<scheme>://<authority>[...].
+ * Returns NULL for blob:null/... and malformed or opaque inner URLs so they
+ * never fall back to zero://inline or match an unrelated scheme. */
+static char *native_sdk_blob_creator_origin(const char *uri) {
+    if (!uri || g_ascii_strncasecmp(uri, "blob:", 5) != 0) return NULL;
+    const char *inner = uri + 5;
+    const char *scheme_end = strstr(inner, "://");
+    if (!scheme_end || scheme_end == inner || !g_ascii_isalpha(inner[0])) return NULL;
+    for (const char *p = inner + 1; p < scheme_end; p++) {
+        if (!g_ascii_isalnum(*p) && *p != '+' && *p != '-' && *p != '.') return NULL;
+    }
+    size_t scheme_len = (size_t)(scheme_end - inner);
+    if ((scheme_len == 5 && g_ascii_strncasecmp(inner, "about", 5) == 0) ||
+        (scheme_len == 4 && g_ascii_strncasecmp(inner, "blob", 4) == 0) ||
+        (scheme_len == 4 && g_ascii_strncasecmp(inner, "file", 4) == 0)) {
+        return NULL;
+    }
+    const char *host_start = scheme_end + 3;
+    if (!*host_start || *host_start == '/' || *host_start == '?' || *host_start == '#') return NULL;
+    return native_sdk_base_origin_for_uri(inner);
+}
+
+static char *native_sdk_origin_for_uri(const char *uri) {
+    if (uri && g_ascii_strncasecmp(uri, "blob:", 5) == 0) {
+        char *creator = native_sdk_blob_creator_origin(uri);
+        if (!creator) return g_strdup("blob:null");
+        char *origin = g_strdup_printf("blob:%s", creator);
+        g_free(creator);
+        return origin;
+    }
+    return native_sdk_base_origin_for_uri(uri);
 }
 
 static int native_sdk_policy_wildcard_prefix_has_path(const char *prefix, size_t prefix_len) {
@@ -2822,6 +2855,17 @@ static int native_sdk_navigation_allowed(native_sdk_gtk_window_t *win, const cha
     return internal_asset || native_sdk_policy_list_matches(win->host->allowed_origins, win->host->allowed_origins_count, uri);
 }
 
+static int native_sdk_blob_origin_allowed(native_sdk_gtk_window_t *win, const char *origin) {
+    if (native_sdk_window_allows_asset_origin(win, origin)) return 1;
+    /* Check only the origin root so path-limited entries (such as /app/
+     * prefixes) never match a crafted blob URL path, while whole-origin
+     * wildcards still do. */
+    char *origin_root = g_strdup_printf("%s/", origin);
+    int allowed = native_sdk_policy_list_matches(win->host->allowed_origins, win->host->allowed_origins_count, origin_root);
+    g_free(origin_root);
+    return allowed;
+}
+
 /* A clicked link to a blob: URL created by an allowed origin. Ask only
  * after the navigation policy declined the URL itself: where it allows it
  * ("*"), WebKit already tells a download link from one to display. The
@@ -2829,24 +2873,35 @@ static int native_sdk_navigation_allowed(native_sdk_gtk_window_t *win, const cha
  * click that reaches here saves. The creator is the origin inside
  * blob:<origin>/<id>; blob:null/ names none, so it does not qualify. */
 static int native_sdk_is_blob_download(native_sdk_gtk_window_t *win, WebKitPolicyDecision *decision, const char *uri) {
-    if (strncmp(uri, "blob:", 5) != 0 || !strstr(uri + 5, "://")) return 0;
+    if (!win || !decision || !uri) return 0;
     WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(WEBKIT_NAVIGATION_POLICY_DECISION(decision));
-    return webkit_navigation_action_get_navigation_type(action) == WEBKIT_NAVIGATION_TYPE_LINK_CLICKED
-        && native_sdk_navigation_allowed(win, uri + 5);
+    if (!action || webkit_navigation_action_get_navigation_type(action) != WEBKIT_NAVIGATION_TYPE_LINK_CLICKED) return 0;
+    char *origin = native_sdk_blob_creator_origin(uri);
+    if (!origin) return 0;
+    int allowed = native_sdk_blob_origin_allowed(win, origin);
+    g_free(origin);
+    return allowed;
 }
 
 static void native_sdk_download_destination_chosen(GObject *source, GAsyncResult *result, gpointer data) {
     WebKitDownload *download = data;
-    GFile *file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), result, NULL);
+    GError *error = NULL;
+    GFile *file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), result, &error);
     char *path = file ? g_file_get_path(file) : NULL;
     if (path) {
         /* The save dialog already confirmed replacing an existing file. */
         webkit_download_set_allow_overwrite(download, TRUE);
         webkit_download_set_destination(download, path);
     } else {
-        if (file) g_warning("download cancelled: the chosen location has no local path");
+        if (file) {
+            g_warning("download cancelled: the chosen location has no local path");
+        } else if (error && !g_error_matches(error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_DISMISSED)
+            && !g_error_matches(error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_CANCELLED)) {
+            g_warning("download save dialog failed: %s", error->message);
+        }
         webkit_download_cancel(download);
     }
+    g_clear_error(&error);
     g_free(path);
     g_clear_object(&file);
     g_object_unref(download);
@@ -2864,7 +2919,7 @@ static gboolean native_sdk_download_decide_destination(WebKitDownload *download,
     }
     WebKitWebView *web_view = webkit_download_get_web_view(download);
     GtkRoot *root = web_view ? gtk_widget_get_root(GTK_WIDGET(web_view)) : NULL;
-    gtk_file_dialog_save(dialog, root ? GTK_WINDOW(root) : NULL, NULL, native_sdk_download_destination_chosen, g_object_ref(download));
+    gtk_file_dialog_save(dialog, GTK_IS_WINDOW(root) ? GTK_WINDOW(root) : NULL, NULL, native_sdk_download_destination_chosen, g_object_ref(download));
     g_object_unref(dialog);
     /* The download now waits for a destination or a cancel. */
     return TRUE;
@@ -2873,7 +2928,7 @@ static gboolean native_sdk_download_decide_destination(WebKitDownload *download,
 static void native_sdk_download_failed(WebKitDownload *download, GError *error, gpointer data) {
     (void)download;
     (void)data;
-    if (!g_error_matches(error, WEBKIT_DOWNLOAD_ERROR, WEBKIT_DOWNLOAD_ERROR_CANCELLED_BY_USER)) {
+    if (error && !g_error_matches(error, WEBKIT_DOWNLOAD_ERROR, WEBKIT_DOWNLOAD_ERROR_CANCELLED_BY_USER)) {
         g_warning("download failed: %s", error->message);
     }
 }
@@ -2881,9 +2936,10 @@ static void native_sdk_download_failed(WebKitDownload *download, GError *error, 
 static void native_sdk_download_started(WebKitNetworkSession *session, WebKitDownload *download, gpointer data) {
     (void)session;
     (void)data;
-    const char *uri = webkit_uri_request_get_uri(webkit_download_get_request(download));
-    /* Other downloads (the context menu's, say) keep WebKit's default. */
-    if (!uri || strncmp(uri, "blob:", 5) != 0) return;
+    WebKitURIRequest *request = webkit_download_get_request(download);
+    const char *uri = request ? webkit_uri_request_get_uri(request) : NULL;
+    /* Non-blob downloads keep WebKit's default. */
+    if (!uri || g_ascii_strncasecmp(uri, "blob:", 5) != 0) return;
     g_signal_connect(download, "decide-destination", G_CALLBACK(native_sdk_download_decide_destination), NULL);
     g_signal_connect(download, "failed", G_CALLBACK(native_sdk_download_failed), NULL);
 }
@@ -2891,6 +2947,7 @@ static void native_sdk_download_started(WebKitNetworkSession *session, WebKitDow
 /* WebViews share a network session, so connect once per session. */
 static void native_sdk_watch_downloads(WebKitWebView *web_view) {
     WebKitNetworkSession *session = webkit_web_view_get_network_session(web_view);
+    if (!session) return;
     if (g_signal_handler_find(session, G_SIGNAL_MATCH_FUNC, 0, 0, NULL, (gpointer)native_sdk_download_started, NULL)) return;
     g_signal_connect(session, "download-started", G_CALLBACK(native_sdk_download_started), NULL);
 }
