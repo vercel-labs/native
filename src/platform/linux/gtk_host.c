@@ -5163,10 +5163,15 @@ typedef struct native_sdk_secret_schema_attribute {
     int type;
 } native_sdk_secret_schema_attribute_t;
 
+/* Must match libsecret's SecretSchema in full, private members included:
+ * libsecret reads and writes `reserved`, which would otherwise fall past
+ * the end of our static const schema. */
 typedef struct native_sdk_secret_schema {
     const char *name;
     int flags;
     native_sdk_secret_schema_attribute_t attributes[32];
+    int reserved;
+    void *reserved_pointers[7];
 } native_sdk_secret_schema_t;
 
 typedef gboolean (*native_sdk_secret_password_store_sync_fn)(const native_sdk_secret_schema_t *schema, const char *collection, const char *label, const char *password, GCancellable *cancellable, GError **error, ...);
