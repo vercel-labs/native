@@ -575,7 +575,9 @@ pub const WindowInitialPlacement = enum {
 /// (`close_window_fn` / `minimize_window_fn`); ordinary apps should use
 /// the hidden styles above, which keep the real OS controls — a window
 /// with no chrome and no replacement controls is an affordance lie.
-/// Drag still rides the widget `window_drag` channel.
+/// Drag still rides the widget `window_drag` channel. On Linux, GTK has
+/// resize borders only as part of client-side decorations, so the host
+/// adds its own edges to a resizable chromeless window.
 pub const WindowTitlebarStyle = enum {
     standard,
     hidden_inset,

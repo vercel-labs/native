@@ -709,7 +709,7 @@ Set `titlebar` to `"hidden_inset"` to extend content under the titlebar while re
 
 Windows implements hidden titlebars with DWM non-client handling, and Linux uses GTK client-side decorations. Both report control insets and support drag regions. Mobile hosts use the same chrome channel for safe-area insets; subscribing transfers responsibility for that padding to the app. See [Platform Support](/docs/platform-support) and `examples/markdown-viewer`.
 
-`titlebar = "chromeless"` removes ALL OS chrome — the titleband AND the system buttons, on every desktop (macOS borderless, Windows caption-less popup, Linux undecorated). It is an EXPLICIT opt-in for fully-skinned apps whose chassis draws its own working close/minimize controls wired to the real window-action effects (`fx.closeWindow(label)` / `fx.minimizeWindow(label)`); ordinary apps should keep the hidden styles above, which keep the real OS buttons. Drag regions keep working; chrome insets are zero. See `examples/deck` for the full shape.
+`titlebar = "chromeless"` removes ALL OS chrome — the titleband AND the system buttons, on every desktop (macOS borderless, Windows caption-less popup, Linux undecorated). It is an EXPLICIT opt-in for fully-skinned apps whose chassis draws its own working close/minimize controls wired to the real window-action effects (`fx.closeWindow(label)` / `fx.minimizeWindow(label)`); ordinary apps should keep the hidden styles above, which keep the real OS buttons. Drag regions keep working; chrome insets are zero. On Linux, a resizable chromeless window has resize edges (5px along each side, 12px corners) that receive the pointer in place of the content under them; they are off while maximized or fullscreen. See `examples/deck` for the full shape.
 
 ## Images
 
