@@ -339,6 +339,8 @@ Each entry is an exact HTTP(S) URL, `*` to allow every HTTP(S) URL, or an HTTP(S
 
 The same policy gates `Cmd.openExternalUrl(...)`, `runtime.openExternalUrl(...)`, and `window.zero.os.openUrl(...)`. A bridge grant for `native-sdk.os.openUrl` is not enough by itself; the URL must also match `external_links.allowed_urls`. A denied `Cmd.openExternalUrl(...)` emits a warning in the app's stderr output; `window.zero.os.openUrl(...)` returns an error to the caller.
 
+With the Linux system WebView, `target="_blank"` links, forms that target a new window, and `window.open()` never create a view. An HTTP(S) URL that the external link policy allows opens in the system browser, even if its origin is also in `allowed_origins`; everything else is blocked. `window.open()` returns `null`, so a page cannot open an empty window and set its location later. As in a browser, `window.open()` works only in response to a user gesture. Only the URL reaches the browser, so a `method="post"` form arrives without its body.
+
 ## CSP guidance
 
 For packaged assets, start with a strict Content Security Policy:

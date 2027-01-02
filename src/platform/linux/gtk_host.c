@@ -2808,7 +2808,7 @@ static gboolean on_close_request(GtkWindow *window, gpointer data) {
 
 #if NATIVE_SDK_HAS_WEBKITGTK
 static const char *native_sdk_decision_uri(WebKitPolicyDecision *decision, WebKitPolicyDecisionType type) {
-    if (type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) return NULL;
+    if (type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION && type != WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) return NULL;
     WebKitNavigationPolicyDecision *navigation = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
     WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(navigation);
     WebKitURIRequest *request = action ? webkit_navigation_action_get_request(action) : NULL;
@@ -2841,11 +2841,36 @@ static void native_sdk_open_external_uri(GtkWindow *parent, const char *uri) {
 }
 
 #if NATIVE_SDK_HAS_WEBKITGTK
+/* A new-window request never gets a view of its own: the system browser is
+ * its only destination. The scheme check keeps a "*" allowlist entry to the
+ * HTTP(S) URLs it stands for. */
+static void native_sdk_open_new_window_uri(native_sdk_gtk_window_t *win, const char *uri) {
+    native_sdk_gtk_host_t *host = win->host;
+    if (!uri || (strncmp(uri, "http://", 7) != 0 && strncmp(uri, "https://", 8) != 0)) return;
+    if (host->external_link_action == 1 && native_sdk_policy_list_matches(host->allowed_external_urls, host->allowed_external_urls_count, uri)) {
+        native_sdk_open_external_uri(win->gtk_window, uri);
+    }
+}
+
+/* window.open() skips decide-policy and only asks for a view here. Links and
+ * forms ignored there never reach this, so no URL opens twice. */
+static GtkWidget *on_create_web_view(WebKitWebView *web_view, WebKitNavigationAction *action, gpointer data) {
+    (void)web_view;
+    WebKitURIRequest *request = webkit_navigation_action_get_request(action);
+    native_sdk_open_new_window_uri(data, request ? webkit_uri_request_get_uri(request) : NULL);
+    return NULL;
+}
+
 static gboolean on_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, gpointer data) {
     (void)web_view;
     native_sdk_gtk_window_t *win = data;
     native_sdk_gtk_host_t *host = win->host;
     const char *uri = native_sdk_decision_uri(decision, type);
+    if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+        native_sdk_open_new_window_uri(win, uri);
+        webkit_policy_decision_ignore(decision);
+        return TRUE;
+    }
     if (!uri || !uri[0] || strncmp(uri, "about:", 6) == 0) {
         webkit_policy_decision_use(decision);
         return TRUE;
@@ -2874,6 +2899,11 @@ static gboolean on_webview_decide_policy(WebKitWebView *web_view, WebKitPolicyDe
     native_sdk_gtk_window_t *win = data;
     native_sdk_gtk_host_t *host = win->host;
     const char *uri = native_sdk_decision_uri(decision, type);
+    if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+        native_sdk_open_new_window_uri(win, uri);
+        webkit_policy_decision_ignore(decision);
+        return TRUE;
+    }
     if (!uri || !uri[0] || strncmp(uri, "about:", 6) == 0) {
         webkit_policy_decision_use(decision);
         return TRUE;
@@ -3013,6 +3043,7 @@ static WebKitWebView *native_sdk_ensure_main_webview(native_sdk_gtk_window_t *wi
     native_sdk_register_zero_scheme(win->host, wv);
     native_sdk_setup_bridge(win);
     g_signal_connect(wv, "decide-policy", G_CALLBACK(on_decide_policy), win);
+    g_signal_connect(wv, "create", G_CALLBACK(on_create_web_view), win);
     native_sdk_watch_webview_pointer_focus(win, wv);
 
     /* The overlay's main-child slot, where the eager create used to put
@@ -4701,6 +4732,7 @@ int native_sdk_gtk_create_webview(native_sdk_gtk_host_t *host, uint64_t window_i
     }
     native_sdk_reorder_overlays(win);
     g_signal_connect(web_view, "decide-policy", G_CALLBACK(on_webview_decide_policy), win);
+    g_signal_connect(web_view, "create", G_CALLBACK(on_create_web_view), win);
     webkit_web_view_load_uri(web_view, url_copy);
     free(url_copy);
     return 1;
