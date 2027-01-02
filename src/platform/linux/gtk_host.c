@@ -377,11 +377,15 @@ typedef struct native_sdk_gtk_window {
      * UNDER the WebView (or the WebView over a canvas) set it through
      * the same layer channel the child views use. */
     int main_webview_layer;
-    /* The pointer press still held on this window, whichever child took
-     * it, in surface coordinates — what an interactive window move begins
-     * from. The device/time pair comes from the originating event; a zero
-     * time means no press is held. */
+    /* The primary pointer or touch press still held on this window,
+     * whichever child took it, in surface coordinates — what an
+     * interactive window move begins from. The device/time pair comes
+     * from the originating event; a zero time means no press is held.
+     * last_press_device holds a reference until forgotten;
+     * last_press_sequence identifies the active touch sequence (NULL
+     * for mouse button presses). */
     GdkDevice *last_press_device;
+    GdkEventSequence *last_press_sequence;
     guint32 last_press_time;
     int last_press_button;
     double last_press_x;
@@ -1314,8 +1318,10 @@ static void native_sdk_gpu_surface_draw(GtkDrawingArea *area, cairo_t *cr, int w
 }
 
 static void native_sdk_window_forget_press(native_sdk_gtk_window_t *win) {
-    win->last_press_device = NULL;
+    g_clear_object(&win->last_press_device);
+    win->last_press_sequence = NULL;
     win->last_press_time = 0;
+    win->last_press_button = 0;
 }
 
 /* Capture-phase watcher on the whole window: it sees a press before the
@@ -1327,21 +1333,41 @@ static gboolean native_sdk_window_track_press(GtkEventControllerLegacy *controll
     if (!win || !win->gtk_window) return GDK_EVENT_PROPAGATE;
     const GdkEventType type = gdk_event_get_event_type(event);
     if (type == GDK_BUTTON_PRESS || type == GDK_TOUCH_BEGIN) {
+        /* Only primary button presses (matching gpu_surface drag regions
+         * and the macOS/Windows hosts) and touch presses can start a
+         * window move, so a secondary click neither initiates a drag nor
+         * clobbers a held primary press. */
+        const int button = type == GDK_BUTTON_PRESS ? (int)gdk_button_event_get_button(event) : 0;
+        if (type == GDK_BUTTON_PRESS && button != GDK_BUTTON_PRIMARY) return GDK_EVENT_PROPAGATE;
         /* A popover is a surface of its own: its coordinates say nothing
          * about this toplevel. */
+        GdkDevice *device = gdk_event_get_device(event);
         double x = 0;
         double y = 0;
-        if (gdk_event_get_surface(event) == gtk_native_get_surface(GTK_NATIVE(win->gtk_window)) &&
+        if (device &&
+            gdk_event_get_surface(event) == gtk_native_get_surface(GTK_NATIVE(win->gtk_window)) &&
             gdk_event_get_position(event, &x, &y)) {
-            win->last_press_device = gdk_event_get_device(event);
+            g_set_object(&win->last_press_device, device);
+            win->last_press_sequence = type == GDK_TOUCH_BEGIN ? gdk_event_get_event_sequence(event) : NULL;
             win->last_press_time = gdk_event_get_time(event);
-            win->last_press_button = type == GDK_BUTTON_PRESS ? (int)gdk_button_event_get_button(event) : 0;
+            win->last_press_button = button;
             win->last_press_x = x;
             win->last_press_y = y;
         }
-    } else if (type == GDK_TOUCH_END || type == GDK_TOUCH_CANCEL || type == GDK_GRAB_BROKEN ||
-               (type == GDK_BUTTON_RELEASE && (int)gdk_button_event_get_button(event) == win->last_press_button)) {
-        native_sdk_window_forget_press(win);
+    } else if (type == GDK_BUTTON_RELEASE) {
+        if (win->last_press_button == GDK_BUTTON_PRIMARY &&
+            (int)gdk_button_event_get_button(event) == GDK_BUTTON_PRIMARY) {
+            native_sdk_window_forget_press(win);
+        }
+    } else if (type == GDK_TOUCH_END || type == GDK_TOUCH_CANCEL) {
+        if (win->last_press_button == 0 && win->last_press_sequence &&
+            gdk_event_get_event_sequence(event) == win->last_press_sequence) {
+            native_sdk_window_forget_press(win);
+        }
+    } else if (type == GDK_GRAB_BROKEN) {
+        if (win->last_press_device && gdk_event_get_device(event) == win->last_press_device) {
+            native_sdk_window_forget_press(win);
+        }
     }
     return GDK_EVENT_PROPAGATE;
 }
@@ -1355,8 +1381,11 @@ static void native_sdk_window_begin_interactive_move(native_sdk_gtk_window_t *wi
     if (!win->last_press_device || win->last_press_time == 0) return;
     GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(win->gtk_window));
     if (!surface || !GDK_IS_TOPLEVEL(surface)) return;
+    /* Pass GDK_BUTTON_PRIMARY (1) for touch (button 0) as well: on X11,
+     * button 0 emits _NET_WM_MOVERESIZE_MOVE_KEYBOARD (dir 10) instead
+     * of a pointer move (dir 8). */
     gdk_toplevel_begin_move(GDK_TOPLEVEL(surface), win->last_press_device,
-                            win->last_press_button > 0 ? win->last_press_button : 1,
+                            win->last_press_button > 0 ? win->last_press_button : GDK_BUTTON_PRIMARY,
                             win->last_press_x, win->last_press_y, win->last_press_time);
     /* The window system takes the pointer over, so the release that would
      * retire this press may never arrive. */
@@ -1377,6 +1406,8 @@ static void native_sdk_resize_edge_pressed(GtkGestureClick *gesture, int n_press
     if (!surface || !GDK_IS_TOPLEVEL(surface) || !gdk_event_get_position(event, &surface_x, &surface_y)) return;
     const GdkSurfaceEdge edge = (GdkSurfaceEdge)GPOINTER_TO_INT(g_object_get_data(G_OBJECT(gesture), "native-sdk-resize-edge"));
     gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    /* Pass GDK_BUTTON_PRIMARY (1) even for touch: on X11, button 0 emits
+     * _NET_WM_MOVERESIZE_SIZE_KEYBOARD (dir 9) instead of resizing `edge`. */
     gdk_toplevel_begin_resize(GDK_TOPLEVEL(surface), edge, gdk_event_get_device(event), GDK_BUTTON_PRIMARY,
                               surface_x, surface_y, gdk_event_get_time(event));
     native_sdk_window_forget_press(win);
@@ -1438,6 +1469,7 @@ static GtkWidget *native_sdk_wrap_with_resize_edges(native_sdk_gtk_window_t *win
         gtk_widget_add_controller(handle, GTK_EVENT_CONTROLLER(press));
         gtk_overlay_add_overlay(GTK_OVERLAY(frame), handle);
     }
+    g_signal_connect_object(win->gtk_window, "notify::resizable", G_CALLBACK(native_sdk_update_resize_edges), frame, 0);
     g_signal_connect_object(win->gtk_window, "notify::maximized", G_CALLBACK(native_sdk_update_resize_edges), frame, 0);
     g_signal_connect_object(win->gtk_window, "notify::fullscreened", G_CALLBACK(native_sdk_update_resize_edges), frame, 0);
     native_sdk_update_resize_edges(win->gtk_window, NULL, frame);
@@ -2045,6 +2077,7 @@ static void native_sdk_clear_window(native_sdk_gtk_window_t *win) {
         g_source_remove(win->deferred_show_source);
         win->deferred_show_source = 0;
     }
+    native_sdk_window_forget_press(win);
     native_sdk_clear_native_views(win);
     native_sdk_clear_webviews(win);
     native_sdk_clear_window_source(win);
