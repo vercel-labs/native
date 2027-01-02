@@ -320,6 +320,9 @@ fn linkPlatform(b: *std.Build, target: std.Build.ResolvedTarget, app_mod: *std.B
         app_mod.linkSystemLibrary("c", .{});
         if (web_engine == .chromium) app_mod.linkSystemLibrary("stdc++", .{});
     } else if (platform == .windows) {
+        // Common-controls v6 and per-monitor-v2 DPI awareness. Without v6,
+        // message dialogs fall back to MessageBoxW and lose their labels.
+        exe.win32_manifest = nativeSdkPath(b, native_sdk_path, "assets/native-sdk.manifest");
         switch (web_engine) {
             .system => {
                 // The vendored WebView2 SDK header (third_party/webview2)

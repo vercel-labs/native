@@ -206,6 +206,8 @@ const result = await window.zero.invoke("native-sdk.dialog.showMessage", {
 });
 ```
 
+Escape and the close button have no result of their own. On Linux and Windows they report the button labelled `Cancel` (ASCII case-insensitive), else the last button shown (`"tertiary"`, else `"secondary"`, else `"primary"`), so put a translated cancel button last. macOS leaves Escape to AppKit, which gives it to a button titled `Cancel`.
+
 Use native dialogs for trusted app UI. Do not expose arbitrary filesystem access to remote or untrusted origins.
 
 ## Error handling

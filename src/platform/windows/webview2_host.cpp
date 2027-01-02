@@ -7457,6 +7457,13 @@ int native_sdk_windows_show_message_dialog(Host *host, const WindowsMessageDialo
     if (!secondary.empty()) buttons[button_count++] = { 101, secondary.c_str() };
     if (!tertiary.empty()) buttons[button_count++] = { 102, tertiary.c_str() };
 
+    /* The result a dismissal (Escape, close) reports: "Cancel", else the last
+     * button, so that it does not confirm the primary action. */
+    int dismiss = buttons[button_count - 1].nButtonID - 100;
+    for (int i = button_count - 1; i >= 0; --i) {
+        if (_wcsicmp(buttons[i].pszButtonText, L"cancel") == 0) dismiss = buttons[i].nButtonID - 100;
+    }
+
     TASKDIALOGCONFIG config = {};
     config.cbSize = sizeof(config);
     config.hwndParent = parentWindow(host);
@@ -7481,7 +7488,7 @@ int native_sdk_windows_show_message_dialog(Host *host, const WindowsMessageDialo
     if (task_dialog) {
         int pressed = 100;
         HRESULT hr = task_dialog(&config, &pressed, nullptr, nullptr);
-        if (FAILED(hr)) return 0;
+        if (FAILED(hr) || pressed == IDCANCEL) return dismiss;
         if (pressed == 101) return 1;
         if (pressed == 102) return 2;
         return 0;
@@ -7491,19 +7498,25 @@ int native_sdk_windows_show_message_dialog(Host *host, const WindowsMessageDialo
     if (button_count == 2) type = MB_OKCANCEL;
     if (button_count == 3) type = MB_YESNOCANCEL;
     type |= opts->style == 2 ? MB_ICONERROR : (opts->style == 1 ? MB_ICONWARNING : MB_ICONINFORMATION);
+    /* A primary button labelled "Cancel" is reported by IDCANCEL, so the last
+     * caption has to be the default for Enter to keep reporting it. */
+    if (dismiss == 0 && button_count > 1) type |= button_count == 2 ? MB_DEFBUTTON2 : MB_DEFBUTTON3;
     std::wstring text = message;
     if (!informative.empty()) {
         if (!text.empty()) text += L"\n\n";
         text += informative;
     }
     const int result = MessageBoxW(parentWindow(host), text.c_str(), title.empty() ? L"native-sdk" : title.c_str(), type);
-    if (button_count == 3) {
-        if (result == IDNO) return 1;
-        if (result == IDCANCEL) return 2;
-        return 0;
+    if (result == 0 || result == IDCANCEL) return dismiss;
+    /* The captions are fixed: IDCANCEL (the Cancel caption, Escape, close) is
+     * the dismiss button, and OK or Yes, then No, are the others in order. */
+    int others[3] = {};
+    int other_count = 0;
+    for (int i = 0; i < button_count; ++i) {
+        const int code = buttons[i].nButtonID - 100;
+        if (code != dismiss) others[other_count++] = code;
     }
-    if (result == IDCANCEL) return 1;
-    return 0;
+    return others[result == IDNO ? 1 : 0];
 }
 
 int native_sdk_windows_show_notification(Host *host, const char *title, size_t title_len, const char *subtitle, size_t subtitle_len, const char *body, size_t body_len, const char *notification_id, size_t notification_id_len, const char *action_label, size_t action_label_len, const char *action_command, size_t action_command_len) {
