@@ -67,7 +67,7 @@ Core defaults:
 - Bridge commands denied unless policy allows them.
 - Navigation blocked unless origin is allowlisted.
 - External links denied unless configured.
-- Linux system WebView: `target="_blank"` and `window.open()` never create a view. Allowed HTTP(S) URLs open in the system browser (a POST form arrives without its body); `window.open()` needs a user gesture and returns `null`. Each click or key press opens at most one URL.
+- Linux system WebView: `target="_blank"` and `window.open()` never create a view. Allowed HTTP(S) URLs open in the system browser (a POST form arrives without its body); `window.open()` needs a user gesture and returns `null`. Each click or non-modifier key press opens at most one URL.
 - Dialog builtin commands always denied unless explicitly listed in `builtin_bridge`.
 
 Manifest examples:
