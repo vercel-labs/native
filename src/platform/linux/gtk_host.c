@@ -6622,7 +6622,7 @@ static void native_sdk_alert_done(GObject *source, GAsyncResult *result, gpointe
     const int response = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source), result, &error);
     if (error) {
         g_error_free(error);
-    } else {
+    } else if (response >= 0) {
         state->response = response;
     }
     g_main_loop_quit(state->loop);
@@ -6679,5 +6679,5 @@ int native_sdk_gtk_show_message_dialog(native_sdk_gtk_host_t *host, const native
     if (secondary) free(secondary);
     if (tertiary) free(tertiary);
     g_object_unref(dialog);
-    return results[CLAMP(state.response, 0, count - 1)];
+    return results[(state.response >= 0 && state.response < count) ? state.response : dismiss];
 }
