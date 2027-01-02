@@ -6565,6 +6565,70 @@ static void native_sdk_file_dialog_set_folder(void *dialog, const char *path, si
     free(folder_path);
 }
 
+static void native_sdk_append_ci_char(GString *pattern, unsigned char ch) {
+    if (g_ascii_isalpha(ch)) {
+        g_string_append_c(pattern, '[');
+        g_string_append_c(pattern, g_ascii_tolower((gchar)ch));
+        g_string_append_c(pattern, g_ascii_toupper((gchar)ch));
+        g_string_append_c(pattern, ']');
+    } else {
+        g_string_append_c(pattern, (char)ch);
+    }
+}
+
+/* gtk_file_filter_add_suffix does not escape '?', '[', ']', or '\\', so
+ * build the literal case-insensitive suffix glob directly. */
+static void native_sdk_file_filter_add_suffix_pattern(GtkFileFilter *filter, const char *suffix) {
+    GString *pattern = g_string_new("*.");
+    for (const char *p = suffix; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        switch (ch) {
+            case '[': g_string_append(pattern, "[[]"); break;
+            case ']': g_string_append(pattern, "[]]"); break;
+            case '?': g_string_append(pattern, "[?]"); break;
+            case '\\': g_string_append(pattern, "\\\\"); break;
+            default: native_sdk_append_ci_char(pattern, ch); break;
+        }
+    }
+    gtk_file_filter_add_pattern(filter, pattern->str);
+    g_string_free(pattern, TRUE);
+}
+
+/* Match ASCII letters case-insensitively while preserving glob syntax
+ * (wildcards, escapes, and valid bracket expressions). */
+static void native_sdk_file_filter_add_ci_pattern(GtkFileFilter *filter, const char *raw, gboolean prefix_ext) {
+    GString *pattern = g_string_new(prefix_ext ? "*." : "");
+    for (const char *p = raw; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch == '\\') {
+            if (p[1] != '\0') {
+                g_string_append_c(pattern, '\\');
+                g_string_append_c(pattern, p[1]);
+                p++;
+            } else {
+                g_string_append(pattern, "\\\\");
+            }
+            continue;
+        }
+        if (ch == '[') {
+            const char *scan = p + 1;
+            if (*scan == '!' || *scan == '^') scan++;
+            if (*scan == ']') scan++;
+            const char *close = strchr(scan, ']');
+            if (close) {
+                g_string_append_len(pattern, p, (gssize)(close - p + 1));
+                p = close;
+                continue;
+            }
+            g_string_append(pattern, "[[]");
+            continue;
+        }
+        native_sdk_append_ci_char(pattern, ch);
+    }
+    gtk_file_filter_add_pattern(filter, pattern->str);
+    g_string_free(pattern, TRUE);
+}
+
 /* `extensions` is every filter's extensions joined with ';'. Filter names
  * do not cross the ABI, so they form one combined filter. */
 static void native_sdk_file_dialog_set_extensions(void *dialog, const char *extensions, size_t extensions_len) {
@@ -6575,21 +6639,30 @@ static void native_sdk_file_dialog_set_extensions(void *dialog, const char *exte
     gboolean has_rule = FALSE;
     char **entries = g_strsplit(list, ";", -1);
     for (char **entry = entries; *entry; entry++) {
-        const char *extension = g_strstrip(*entry);
+        const char *raw = g_strstrip(*entry);
+        if (!raw[0]) continue;
+        if (strcmp(raw, "*") == 0 || strcmp(raw, "*.*") == 0) {
+            gtk_file_filter_add_pattern(filter, "*");
+            has_rule = TRUE;
+            continue;
+        }
+        const char *extension = raw;
         if (g_str_has_prefix(extension, "*.")) extension += 2;
         else if (extension[0] == '.') extension += 1;
         if (!extension[0]) continue;
         if (!strchr(extension, '*')) {
-            gtk_file_filter_add_suffix(filter, extension);
-        } else if (strcmp(extension, "*") == 0) {
-            gtk_file_filter_add_pattern(filter, "*");
+            native_sdk_file_filter_add_suffix_pattern(filter, extension);
+        } else if (g_str_has_prefix(raw, "*.") || raw[0] == '*' || strcmp(raw, ".*") == 0) {
+            /* Already prefixed with "*." or "*", or explicitly dotfiles (".*"). */
+            native_sdk_file_filter_add_ci_pattern(filter, raw, FALSE);
+        } else if (raw[0] == '.') {
+            /* "*.tar.*" matches both ".tar.gz" and "archive.tar.gz". */
+            native_sdk_file_filter_add_ci_pattern(filter, extension, TRUE);
         } else {
-            /* Patterns match the whole name, so read the entry both as
-             * written ("report*.csv") and as an extension ("*.htm*"). */
-            char *as_extension = g_strconcat("*.", extension, NULL);
-            gtk_file_filter_add_pattern(filter, *entry);
-            gtk_file_filter_add_pattern(filter, as_extension);
-            g_free(as_extension);
+            /* Patterns match the whole name, so read bare wildcard entries
+             * both as written ("report*.csv") and as an extension ("tar.*"). */
+            native_sdk_file_filter_add_ci_pattern(filter, raw, FALSE);
+            native_sdk_file_filter_add_ci_pattern(filter, raw, TRUE);
         }
         has_rule = TRUE;
     }
