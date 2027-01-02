@@ -1928,6 +1928,18 @@ test "linux message dialogs construct alerts with a non-null format string" {
     ) == null);
 }
 
+test "linux file dialogs apply the caller's folder, filters and selection mode" {
+    const host_source = @embedFile("gtk_host.c");
+    for ([_][]const u8{
+        "gtk_file_dialog_set_initial_folder(",
+        "gtk_file_dialog_set_filters(",
+        "gtk_file_dialog_open(",
+        "gtk_file_dialog_select_folder(",
+    }) |call| {
+        try std.testing.expect(std.mem.indexOf(u8, host_source, call) != null);
+    }
+}
+
 test "linux notification actions use process-scoped opaque tokens" {
     const host_source = @embedFile("gtk_host.c");
     try std.testing.expect(std.mem.indexOf(
