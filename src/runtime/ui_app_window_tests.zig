@@ -1432,7 +1432,7 @@ test "close_policy default stays .quit: the user close still tears the window do
 test "close_policy .hide is refused loudly at create on hosts without the affordance" {
     const harness = try core.TestHarness().create(std.testing.allocator, .{ .size = geometry.SizeF.init(400, 300) });
     defer harness.destroy(std.testing.allocator);
-    // Model a GTK-shaped host: no status item, no way to bring a
+    // Model a host without a declared tray: no way to bring a
     // hidden window back — the feature reports false and window create
     // refuses the declaration instead of stranding the window.
     harness.null_platform.window_hide_on_close = false;
@@ -1464,7 +1464,7 @@ test "close_policy .hide on a secondary startup window is refused loudly at star
         .{ .id = 2, .label = "panel", .title = "Panel", .close_policy = .hide },
     };
 
-    // Model a GTK-shaped host: the feature reports false, and the
+    // Model the same host: the feature reports false, and the
     // startup-window load — which creates secondary windows through
     // the platform services directly, not the runtime's createWindow —
     // must refuse the secondary window's `.hide` declaration with the

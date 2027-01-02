@@ -99,8 +99,8 @@ pub fn RuntimeWindowStorage(comptime Runtime: type) type {
             try @import("shell_admission_policy.zig").frame(self.shell_admission_policy, 1, options.default_frame);
             // `.hide` needs a host that can keep a closed-by-the-user
             // window alive and re-show it; refusing here is the loud
-            // teaching (GTK: no status item exists to bring the window
-            // back, declare .quit — the default — instead). NEVER a
+            // teaching (Windows, GTK: without a declared tray nothing
+            // brings the window back; declare it, or .quit). NEVER a
             // silent no-op that strands a hidden window.
             if (options.close_policy == .hide and !self.options.platform.supports(.window_hide_on_close)) {
                 return error.UnsupportedWindowClosePolicy;

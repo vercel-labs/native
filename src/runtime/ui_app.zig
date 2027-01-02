@@ -270,8 +270,8 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
         };
 
         /// Menu-bar extra: a status-bar item with a command menu
-        /// (macOS `NSStatusItem`; the system tray elsewhere, where
-        /// supported). Selecting a menu item dispatches its `command`
+        /// (macOS `NSStatusItem`; the system tray on Windows; a
+        /// StatusNotifierItem on Linux). Selecting a menu item dispatches its `command`
         /// through `on_command` with source `.tray`.
         pub const StatusItemOptions = struct {
             /// Menu-bar button title (used when no icon resolves; macOS
@@ -901,8 +901,8 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
             web_panes: ?*const fn (model: *const ModelT, out: []WebViewPane) usize = null,
             web_pane_policy: ?web_pane_policy.Policy = null,
             /// Menu-bar extra installed once, on the installing frame.
-            /// macOS-proven (`NSStatusItem`); platforms without a
-            /// status-bar service log a warning and continue.
+            /// Platforms without a status-bar service (and a Linux
+            /// session without D-Bus) log a warning and continue.
             status_item: ?StatusItemOptions = null,
             /// Optional portable reconciliation. Requests borrow native facts;
             /// results are copied without resetting the current dispatch frame.

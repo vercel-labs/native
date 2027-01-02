@@ -32,6 +32,8 @@ typedef enum {
     NATIVE_SDK_GTK_EVENT_CONTEXT_MENU_ACTION = 18,
     NATIVE_SDK_GTK_EVENT_VIEW_FOCUSED = 19,
     NATIVE_SDK_GTK_EVENT_NOTIFICATION_COMMAND = 20,
+    NATIVE_SDK_GTK_EVENT_TRAY_ACTION = 21,
+    NATIVE_SDK_GTK_EVENT_TRAY_COMMAND = 22,
 } native_sdk_gtk_event_kind_t;
 
 typedef struct {
@@ -98,6 +100,10 @@ typedef struct {
      * the selected item's id (0 = dismissed without a selection). */
     uint64_t widget_id;
     uint32_t menu_item_id;
+    /* TRAY_ACTION and TRAY_COMMAND payload; TRAY_COMMAND names its
+     * command in command_name. */
+    uint32_t status_item_id;
+    uint32_t tray_item_id;
 } native_sdk_gtk_event_t;
 
 /* One context-menu entry crossing the C ABI (the same shape the macOS
@@ -109,6 +115,21 @@ typedef struct {
     int enabled;
     int separator;
 } native_sdk_gtk_context_menu_item_t;
+
+/* One status-item menu row. `label` is in dbusmenu spelling: a doubled
+ * underscore is a literal one. */
+typedef struct {
+    uint32_t item_id;
+    const char *label;
+    size_t label_len;
+    const char *key;
+    size_t key_len;
+    uint32_t modifiers;
+    int separator;
+    int enabled;
+    int radio;
+    int selected;
+} native_sdk_gtk_tray_row_t;
 
 typedef void (*native_sdk_gtk_event_callback_t)(void *context, const native_sdk_gtk_event_t *event);
 typedef void (*native_sdk_gtk_bridge_callback_t)(void *context, uint64_t window_id, const char *webview_label, size_t webview_label_len, const char *message, size_t message_len, const char *origin, size_t origin_len);
@@ -247,6 +268,14 @@ int native_sdk_gtk_navigate_webview(native_sdk_gtk_host_t *host, uint64_t window
 int native_sdk_gtk_set_webview_zoom(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len, double zoom);
 int native_sdk_gtk_set_webview_layer(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len, int layer);
 int native_sdk_gtk_close_webview(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len);
+/* Status items (org.kde.StatusNotifierItem; see gtk_status_item.h).
+ * create_tray on a live id updates it in place. Every call returns 0 when
+ * the item is unknown; create_tray also when there is no session bus. */
+int native_sdk_gtk_create_tray(native_sdk_gtk_host_t *host, uint32_t status_item_id, const char *icon_path, size_t icon_path_len, const char *title, size_t title_len, const char *tooltip, size_t tooltip_len, int visible, const char *activation_command, size_t activation_command_len, const char *alternate_activation_command, size_t alternate_activation_command_len, const char *open_command, size_t open_command_len);
+int native_sdk_gtk_update_tray_shell(native_sdk_gtk_host_t *host, uint32_t status_item_id, const char *icon_path, size_t icon_path_len, const char *tooltip, size_t tooltip_len, int visible, const char *activation_command, size_t activation_command_len, const char *alternate_activation_command, size_t alternate_activation_command_len, const char *open_command, size_t open_command_len);
+int native_sdk_gtk_update_tray_menu(native_sdk_gtk_host_t *host, uint32_t status_item_id, const native_sdk_gtk_tray_row_t *rows, size_t count);
+int native_sdk_gtk_update_tray_title(native_sdk_gtk_host_t *host, uint32_t status_item_id, const char *title, size_t title_len);
+int native_sdk_gtk_remove_tray(native_sdk_gtk_host_t *host, uint32_t status_item_id);
 int native_sdk_gtk_open_external_url(native_sdk_gtk_host_t *host, const char *url, size_t url_len);
 int native_sdk_gtk_reveal_path(native_sdk_gtk_host_t *host, const char *path, size_t path_len);
 int native_sdk_gtk_show_notification(native_sdk_gtk_host_t *host, const char *title, size_t title_len, const char *subtitle, size_t subtitle_len, const char *body, size_t body_len, const char *notification_id, size_t notification_id_len, const char *action_label, size_t action_label_len, const char *action_command, size_t action_command_len);

@@ -1,5 +1,6 @@
 #include "gtk_host.h"
 #include "gtk_pixels.h"
+#include "gtk_status_item.h"
 
 #include <gtk/gtk.h>
 #include <glib/gstdio.h>
@@ -74,6 +75,12 @@ typedef struct native_sdk_absent_content_manager WebKitUserContentManager;
 #define NATIVE_SDK_MAX_NATIVE_VIEWS 32
 #define NATIVE_SDK_MAX_SHORTCUTS 64
 #define NATIVE_SDK_MAX_MENU_ITEMS 128
+#define NATIVE_SDK_MAX_STATUS_ITEMS 8
+
+/* How long a tray host may be gone before close-hidden windows come
+ * back: a panel restart returns well inside it. */
+#define NATIVE_SDK_GTK_TRAY_LOST_GRACE_SECONDS 5
+#define NATIVE_SDK_GTK_SCREEN_LOCK_TIMEOUT_MS 2000
 
 /* Tall hidden-titlebar band floor in logical pixels: the same 52 the
  * macOS host's unified-toolbar band settles at, so a toolbar-height app
@@ -364,6 +371,17 @@ typedef struct native_sdk_gtk_window {
     int show_on_first_present;
     int policy_hidden;
     int shown;
+    /* close_policy "hide": the user's close hides instead. */
+    int close_hides;
+    /* Hidden by that close rather than by the app, so the host owes the
+     * user a way back if the status item stops being reachable. */
+    int close_hidden;
+    /* An app-initiated close is running: the policy governs only the
+     * user's close. */
+    int closing;
+    /* The user's close is hiding this window right now. GTK ignores
+     * gtk_window_close until that close-request returns. */
+    int hiding_on_close;
     /* One-second safety reveal for a canvas window whose first present
      * never arrives. Zero once cancelled/fired. */
     guint deferred_show_source;
@@ -474,9 +492,23 @@ struct native_sdk_gtk_host {
     GHashTable *notification_actions;
     GHashTable *notification_action_tokens_by_id;
     native_sdk_gtk_audio_t audio;
+    int did_start;
+    native_sdk_status_item_t *status_items[NATIVE_SDK_MAX_STATUS_ITEMS];
+    /* The pending NATIVE_SDK_GTK_TRAY_LOST_GRACE_SECONDS timeout. */
+    guint tray_lost_source;
+    /* The screen-lock query that timeout started; NULL when none runs. */
+    GCancellable *screen_lock_query;
+    /* A query since the tray host went away found the screen locked. */
+    int tray_lost_while_locked;
+    /* The pending window recount after an app close. */
+    guint quit_idle_source;
+    /* From the tray host, for the next window show: Wayland compositors
+     * only give focus to a window that carries one. */
+    char *activation_token;
 };
 
 static void native_sdk_emit(native_sdk_gtk_host_t *host, native_sdk_gtk_event_t event);
+static void native_sdk_cancel_tray_lost(native_sdk_gtk_host_t *host);
 static void native_sdk_context_menu_free(native_sdk_gtk_context_menu_t *menu);
 static gboolean native_sdk_nudge_chrome_requery(gpointer data);
 static gboolean native_sdk_on_file_drop(GtkDropTarget *target, const GValue *value, double x, double y, gpointer data);
@@ -2771,10 +2803,83 @@ static void on_focus(GtkWindow *window, GParamSpec *pspec, gpointer data) {
     native_sdk_emit_app_active_if_changed(win->host);
 }
 
+static int native_sdk_tray_available(native_sdk_gtk_host_t *host) {
+    for (int i = 0; i < NATIVE_SDK_MAX_STATUS_ITEMS; i++) {
+        if (native_sdk_status_item_available(host->status_items[i])) return 1;
+    }
+    return 0;
+}
+
+static int native_sdk_tray_may_return(native_sdk_gtk_host_t *host) {
+    return native_sdk_tray_available(host) || host->tray_lost_source || host->screen_lock_query;
+}
+
+/* Whether the app keeps a window the user's close did not hide. One the
+ * app itself hid counts: the app owns showing it again. */
+static int native_sdk_has_other_open_window(native_sdk_gtk_host_t *host, const native_sdk_gtk_window_t *except) {
+    for (int i = 0; i < host->window_count; i++) {
+        const native_sdk_gtk_window_t *win = &host->windows[i];
+        if (win != except && win->gtk_window && !win->close_hidden) return 1;
+    }
+    return 0;
+}
+
+static int native_sdk_has_close_hidden_window(native_sdk_gtk_host_t *host) {
+    for (int i = 0; i < host->window_count; i++) {
+        if (host->windows[i].gtk_window && host->windows[i].close_hidden) return 1;
+    }
+    return 0;
+}
+
+/* A window only a status item could bring back must not keep the process
+ * running once none can. */
+static int native_sdk_has_reachable_window(native_sdk_gtk_host_t *host) {
+    const int tray_may_return = native_sdk_tray_may_return(host);
+    for (int i = 0; i < host->window_count; i++) {
+        if (host->windows[i].gtk_window && (tray_may_return || !host->windows[i].close_hidden)) return 1;
+    }
+    return 0;
+}
+
+static void native_sdk_quit_after_last_window(native_sdk_gtk_host_t *host) {
+    if (!host->did_shutdown) {
+        host->did_shutdown = 1;
+        native_sdk_emit(host, (native_sdk_gtk_event_t){ .kind = NATIVE_SDK_GTK_EVENT_SHUTDOWN });
+    }
+    if (host->frame_timer) {
+        g_source_remove(host->frame_timer);
+        host->frame_timer = 0;
+    }
+    g_application_quit(G_APPLICATION(host->app));
+}
+
+static gboolean native_sdk_quit_idle(gpointer data) {
+    native_sdk_gtk_host_t *host = data;
+    host->quit_idle_source = 0;
+    if (!native_sdk_has_reachable_window(host)) native_sdk_quit_after_last_window(host);
+    return G_SOURCE_REMOVE;
+}
+
 static gboolean on_close_request(GtkWindow *window, gpointer data) {
     (void)window;
     native_sdk_gtk_window_t *win = data;
     native_sdk_gtk_host_t *host = win->host;
+    if (win->close_hides && !win->closing) {
+        /* Consulted at close time, not assumed from the declaration: on a
+         * desktop that shows no status items, hiding the last window would
+         * leave no way back, so that close stays a real one. With another
+         * window open the app is still reachable, and a real close would
+         * only make the runtime recreate a window the model declares. */
+        if (native_sdk_tray_available(host) || native_sdk_has_other_open_window(host, win)) {
+            win->close_hidden = 1;
+            win->hiding_on_close = 1;
+            native_sdk_gtk_hide_window(host, win->id);
+            win->hiding_on_close = 0;
+            if (!win->closing) return TRUE;
+        } else {
+            fprintf(stderr, "native-sdk: close_policy \"hide\" downgraded to a real close: no status item is on display (the desktop runs no StatusNotifierItem host, or the app installed no visible status item) and the app has no other open window, so a hidden window would have no re-show affordance\n");
+        }
+    }
     int closed_index = -1;
     for (int i = 0; i < host->window_count; i++) {
         if (&host->windows[i] == win) {
@@ -2782,26 +2887,21 @@ static gboolean on_close_request(GtkWindow *window, gpointer data) {
             break;
         }
     }
+    const int app_close = win->closing;
     native_sdk_emit_window_frame(host, win, 0);
 
     if (closed_index >= 0) {
         native_sdk_clear_window(&host->windows[closed_index]);
     }
 
-    int open_count = 0;
-    for (int i = 0; i < host->window_count; i++) {
-        if (host->windows[i].gtk_window) open_count++;
-    }
-    if (open_count == 0) {
-        if (!host->did_shutdown) {
-            host->did_shutdown = 1;
-            native_sdk_emit(host, (native_sdk_gtk_event_t){ .kind = NATIVE_SDK_GTK_EVENT_SHUTDOWN });
+    if (!native_sdk_has_reachable_window(host)) {
+        /* An app that swaps windows closes one before it creates the next.
+         * With windows still hidden, count again once it has returned. */
+        if (app_close && (host->quit_idle_source || native_sdk_has_close_hidden_window(host))) {
+            if (!host->quit_idle_source) host->quit_idle_source = g_idle_add(native_sdk_quit_idle, host);
+        } else {
+            native_sdk_quit_after_last_window(host);
         }
-        if (host->frame_timer) {
-            g_source_remove(host->frame_timer);
-            host->frame_timer = 0;
-        }
-        g_application_quit(G_APPLICATION(host->app));
     }
     return FALSE;
 }
@@ -3144,6 +3244,7 @@ static native_sdk_gtk_window_t *native_sdk_create_window_internal(native_sdk_gtk
     win->always_on_top = (window_flags & (1u << 1)) != 0;
     win->click_through = (window_flags & (1u << 2)) != 0;
     win->activate_on_show = (window_flags & (1u << 3)) == 0;
+    win->close_hides = (window_flags & (1u << 5)) != 0;
     win->show_on_first_present = show_policy == 1;
     win->policy_hidden = show_policy == 2;
     if (!win->label || !win->title) {
@@ -3257,9 +3358,26 @@ static native_sdk_gtk_window_t *native_sdk_create_window_internal(native_sdk_gtk
     return win;
 }
 
+/* Launching the app again while it runs activates this process: with no
+ * window visible, bring the hidden ones back (the macOS Dock reopen). */
+static void native_sdk_reopen_hidden_windows(native_sdk_gtk_host_t *host) {
+    for (int i = 0; i < host->window_count; i++) {
+        GtkWindow *window = host->windows[i].gtk_window;
+        if (window && gtk_widget_get_visible(GTK_WIDGET(window))) return;
+    }
+    for (int i = 0; i < host->window_count; i++) {
+        if (host->windows[i].gtk_window && host->windows[i].policy_hidden) native_sdk_gtk_show_window(host, host->windows[i].id);
+    }
+}
+
 static void on_activate(GtkApplication *app, gpointer data) {
     (void)app;
     native_sdk_gtk_host_t *host = data;
+    if (host->did_start) {
+        native_sdk_reopen_hidden_windows(host);
+        return;
+    }
+    host->did_start = 1;
 
     native_sdk_gtk_window_t *win = native_sdk_create_window_internal(
         host, 1, host->window_title, host->window_label,
@@ -3344,10 +3462,14 @@ void native_sdk_gtk_destroy(native_sdk_gtk_host_t *host) {
         g_source_remove(host->stop_idle_source);
         host->stop_idle_source = 0;
     }
+    if (host->quit_idle_source) g_source_remove(host->quit_idle_source);
     for (int i = 0; i < NATIVE_SDK_MAX_TIMERS; i++) {
         if (host->timers[i].in_use && host->timers[i].source) g_source_remove(host->timers[i].source);
         host->timers[i].in_use = 0;
     }
+    for (int i = 0; i < NATIVE_SDK_MAX_STATUS_ITEMS; i++) native_sdk_status_item_free(host->status_items[i]);
+    native_sdk_cancel_tray_lost(host);
+    g_free(host->activation_token);
     /* Before the windows go: an open context menu's popover is owned by
      * a widget inside one of them, and the state's weak pointers must
      * be unhooked while the objects are still alive. Then drain the
@@ -4051,11 +4173,19 @@ int native_sdk_gtk_window_chrome(native_sdk_gtk_host_t *host, uint64_t window_id
     return 1;
 }
 
+static void native_sdk_apply_activation_token(native_sdk_gtk_host_t *host, native_sdk_gtk_window_t *win) {
+    if (!host->activation_token) return;
+    gtk_window_set_startup_id(win->gtk_window, host->activation_token);
+    g_clear_pointer(&host->activation_token, g_free);
+}
+
 int native_sdk_gtk_focus_window(native_sdk_gtk_host_t *host, uint64_t window_id) {
     native_sdk_gtk_window_t *win = native_sdk_find_window(host, window_id);
     if (!win || !win->gtk_window) return 0;
     native_sdk_cancel_deferred_show(win);
     win->policy_hidden = 0;
+    win->close_hidden = 0;
+    native_sdk_apply_activation_token(host, win);
     gtk_window_present(win->gtk_window);
     win->shown = 1;
     native_sdk_emit_window_frame(host, win, 1);
@@ -4067,6 +4197,8 @@ int native_sdk_gtk_show_window(native_sdk_gtk_host_t *host, uint64_t window_id) 
     if (!win || !win->gtk_window) return 0;
     native_sdk_cancel_deferred_show(win);
     win->policy_hidden = 0;
+    win->close_hidden = 0;
+    if (win->activate_on_show) native_sdk_apply_activation_token(host, win);
     if (!win->activate_on_show) gtk_window_unminimize(win->gtk_window);
     native_sdk_show_window_implicit(win);
     native_sdk_emit_window_frame(host, win, 1);
@@ -4080,14 +4212,19 @@ int native_sdk_gtk_hide_window(native_sdk_gtk_host_t *host, uint64_t window_id) 
     win->policy_hidden = 1;
     win->shown = 0;
     gtk_widget_set_visible(GTK_WIDGET(win->gtk_window), FALSE);
-    native_sdk_emit_window_frame(host, win, 1);
+    /* The app may have asked to close from inside the visibility
+     * notifications; reporting the window open again would undo that. */
+    if (!win->closing) native_sdk_emit_window_frame(host, win, 1);
     return 1;
 }
 
 int native_sdk_gtk_close_window(native_sdk_gtk_host_t *host, uint64_t window_id) {
     native_sdk_gtk_window_t *win = native_sdk_find_window(host, window_id);
     if (!win || !win->gtk_window) return 0;
+    win->closing = 1;
+    if (win->hiding_on_close) return 1;
     gtk_window_close(win->gtk_window);
+    win->closing = 0;
     return 1;
 }
 
@@ -4840,6 +4977,201 @@ int native_sdk_gtk_close_webview(native_sdk_gtk_host_t *host, uint64_t window_id
     }
     free(label_copy);
     return 0;
+}
+
+/* ------------------------------------------------------ status items */
+
+static void native_sdk_tray_action(void *context, uint32_t status_item_id, uint32_t tray_item_id) {
+    native_sdk_gtk_host_t *host = context;
+    native_sdk_emit(host, (native_sdk_gtk_event_t){
+        .kind = NATIVE_SDK_GTK_EVENT_TRAY_ACTION,
+        .window_id = native_sdk_active_window_id(host),
+        .status_item_id = status_item_id,
+        .tray_item_id = tray_item_id,
+    });
+}
+
+static void native_sdk_tray_command(void *context, uint32_t status_item_id, const char *command) {
+    native_sdk_gtk_host_t *host = context;
+    native_sdk_emit(host, (native_sdk_gtk_event_t){
+        .kind = NATIVE_SDK_GTK_EVENT_TRAY_COMMAND,
+        .window_id = native_sdk_active_window_id(host),
+        .command_name = command,
+        .command_name_len = strlen(command),
+        .status_item_id = status_item_id,
+    });
+}
+
+static void native_sdk_show_close_hidden_windows(native_sdk_gtk_host_t *host) {
+    for (int i = 0; i < host->window_count; i++) {
+        if (host->windows[i].gtk_window && host->windows[i].close_hidden) native_sdk_gtk_show_window(host, host->windows[i].id);
+    }
+}
+
+static void native_sdk_tray_activated(void *context) {
+    native_sdk_show_close_hidden_windows(context);
+}
+
+static void native_sdk_tray_activation_token(void *context, const char *token) {
+    native_sdk_gtk_host_t *host = context;
+    g_free(host->activation_token);
+    host->activation_token = g_strdup(token);
+}
+
+static gboolean native_sdk_tray_lost_timeout(gpointer data);
+
+static void native_sdk_arm_tray_lost(native_sdk_gtk_host_t *host) {
+    host->tray_lost_source = g_timeout_add_seconds(NATIVE_SDK_GTK_TRAY_LOST_GRACE_SECONDS, native_sdk_tray_lost_timeout, host);
+}
+
+static void native_sdk_cancel_tray_lost(native_sdk_gtk_host_t *host) {
+    if (host->tray_lost_source) g_source_remove(host->tray_lost_source);
+    host->tray_lost_source = 0;
+    if (host->screen_lock_query) g_cancellable_cancel(host->screen_lock_query);
+    g_clear_object(&host->screen_lock_query);
+    host->tray_lost_while_locked = 0;
+}
+
+static void native_sdk_screen_lock_reply(GObject *source, GAsyncResult *result, gpointer data) {
+    GError *error = NULL;
+    GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
+    /* A cancelled query may outlive the host: `data` is off limits. */
+    if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+        native_sdk_gtk_host_t *host = data;
+        /* A timed-out query keeps the last answer: GNOME Shell can stall
+         * past the timeout while it locks or unlocks. */
+        gboolean locked = g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) && host->tray_lost_while_locked;
+        if (reply) g_variant_get(reply, "(b)", &locked);
+        g_clear_object(&host->screen_lock_query);
+        /* The tray extension needs a moment after the unlock, so that
+         * starts one more full grace period. */
+        const int unlocked_since = !locked && host->tray_lost_while_locked;
+        host->tray_lost_while_locked = locked;
+        if (locked || unlocked_since) {
+            native_sdk_arm_tray_lost(host);
+        } else {
+            native_sdk_show_close_hidden_windows(host);
+        }
+    }
+    g_clear_pointer(&reply, g_variant_unref);
+    g_clear_error(&error);
+}
+
+/* GNOME turns its tray extension off while the screen is locked, and a
+ * window must not come back behind the lock screen. */
+static gboolean native_sdk_tray_lost_timeout(gpointer data) {
+    native_sdk_gtk_host_t *host = data;
+    host->tray_lost_source = 0;
+    GDBusConnection *bus = g_application_get_dbus_connection(G_APPLICATION(host->app));
+    if (!bus) {
+        native_sdk_show_close_hidden_windows(host);
+        return G_SOURCE_REMOVE;
+    }
+    host->screen_lock_query = g_cancellable_new();
+    g_dbus_connection_call(bus, "org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver", "GetActive",
+        NULL, G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, NATIVE_SDK_GTK_SCREEN_LOCK_TIMEOUT_MS,
+        host->screen_lock_query, native_sdk_screen_lock_reply, host);
+    return G_SOURCE_REMOVE;
+}
+
+/* A window hidden while a status item could bring it back must not stay
+ * hidden once none can: the tray host went away, or the app removed or hid
+ * its items. */
+static void native_sdk_tray_availability_changed(void *context) {
+    native_sdk_gtk_host_t *host = context;
+    if (native_sdk_tray_available(host)) {
+        native_sdk_cancel_tray_lost(host);
+    } else if (!host->tray_lost_source && !host->screen_lock_query) {
+        native_sdk_arm_tray_lost(host);
+    }
+}
+
+static const native_sdk_status_item_callbacks_t native_sdk_tray_callbacks = {
+    .action = native_sdk_tray_action,
+    .command = native_sdk_tray_command,
+    .activated = native_sdk_tray_activated,
+    .activation_token = native_sdk_tray_activation_token,
+    .availability_changed = native_sdk_tray_availability_changed,
+};
+
+static native_sdk_status_item_t **native_sdk_find_tray(native_sdk_gtk_host_t *host, uint32_t status_item_id) {
+    for (int i = 0; host && i < NATIVE_SDK_MAX_STATUS_ITEMS; i++) {
+        if (host->status_items[i] && host->status_items[i]->id == status_item_id) return &host->status_items[i];
+    }
+    return NULL;
+}
+
+int native_sdk_gtk_create_tray(native_sdk_gtk_host_t *host, uint32_t status_item_id, const char *icon_path, size_t icon_path_len, const char *title, size_t title_len, const char *tooltip, size_t tooltip_len, int visible, const char *activation_command, size_t activation_command_len, const char *alternate_activation_command, size_t alternate_activation_command_len, const char *open_command, size_t open_command_len) {
+    if (!host) return 0;
+    if (!native_sdk_find_tray(host, status_item_id)) {
+        int slot = 0;
+        while (slot < NATIVE_SDK_MAX_STATUS_ITEMS && host->status_items[slot]) slot++;
+        if (slot == NATIVE_SDK_MAX_STATUS_ITEMS) return 0;
+        host->status_items[slot] = native_sdk_status_item_new(status_item_id, host->bundle_id, host->app_name, &native_sdk_tray_callbacks, host);
+        if (!host->status_items[slot]) return 0;
+    }
+    return native_sdk_gtk_update_tray_title(host, status_item_id, title, title_len) &&
+        native_sdk_gtk_update_tray_shell(host, status_item_id, icon_path, icon_path_len, tooltip, tooltip_len, visible, activation_command, activation_command_len, alternate_activation_command, alternate_activation_command_len, open_command, open_command_len);
+}
+
+int native_sdk_gtk_update_tray_shell(native_sdk_gtk_host_t *host, uint32_t status_item_id, const char *icon_path, size_t icon_path_len, const char *tooltip, size_t tooltip_len, int visible, const char *activation_command, size_t activation_command_len, const char *alternate_activation_command, size_t alternate_activation_command_len, const char *open_command, size_t open_command_len) {
+    native_sdk_status_item_t **slot = native_sdk_find_tray(host, status_item_id);
+    if (!slot) return 0;
+    native_sdk_status_item_t *item = *slot;
+    native_sdk_status_item_replace_string(&item->activation_command, activation_command, activation_command_len);
+    native_sdk_status_item_replace_string(&item->alternate_activation_command, alternate_activation_command, alternate_activation_command_len);
+    native_sdk_status_item_replace_string(&item->open_command, open_command, open_command_len);
+    char *icon = icon_path_len > 0 ? g_strndup(icon_path, icon_path_len) : NULL;
+    native_sdk_status_item_set_shell(item, native_sdk_status_item_load_icon(icon, host->icon_path), tooltip, tooltip_len, visible != 0);
+    g_free(icon);
+    return 1;
+}
+
+int native_sdk_gtk_update_tray_menu(native_sdk_gtk_host_t *host, uint32_t status_item_id, const native_sdk_gtk_tray_row_t *rows, size_t count) {
+    native_sdk_status_item_t **slot = native_sdk_find_tray(host, status_item_id);
+    if (!slot) return 0;
+    native_sdk_status_item_row_t *menu = g_new0(native_sdk_status_item_row_t, count + 1);
+    char **keys = g_new0(char *, count + 1);
+    for (size_t i = 0; i < count; i++) {
+        /* Shortcut validation accepts uppercase ASCII keys. */
+        keys[i] = g_ascii_strdown(rows[i].key_len > 0 ? rows[i].key : "", (gssize)rows[i].key_len);
+        menu[i] = (native_sdk_status_item_row_t){
+            .tray_item_id = rows[i].item_id,
+            .label = rows[i].label,
+            .label_len = rows[i].label_len,
+            .key = native_sdk_accel_key_name(keys[i]),
+            .control = (rows[i].modifiers & (NATIVE_SDK_SHORTCUT_MODIFIER_PRIMARY | NATIVE_SDK_SHORTCUT_MODIFIER_CONTROL)) != 0,
+            .alt = (rows[i].modifiers & NATIVE_SDK_SHORTCUT_MODIFIER_OPTION) != 0,
+            .shift = (rows[i].modifiers & NATIVE_SDK_SHORTCUT_MODIFIER_SHIFT) != 0,
+            .super = (rows[i].modifiers & NATIVE_SDK_SHORTCUT_MODIFIER_COMMAND) != 0,
+            .separator = rows[i].separator,
+            .enabled = rows[i].enabled,
+            .radio = rows[i].radio,
+            .selected = rows[i].selected,
+        };
+    }
+    native_sdk_status_item_set_menu(*slot, menu, count);
+    g_strfreev(keys);
+    g_free(menu);
+    return 1;
+}
+
+int native_sdk_gtk_update_tray_title(native_sdk_gtk_host_t *host, uint32_t status_item_id, const char *title, size_t title_len) {
+    native_sdk_status_item_t **slot = native_sdk_find_tray(host, status_item_id);
+    if (!slot) return 0;
+    native_sdk_status_item_set_title(*slot, title, title_len);
+    return 1;
+}
+
+int native_sdk_gtk_remove_tray(native_sdk_gtk_host_t *host, uint32_t status_item_id) {
+    native_sdk_status_item_t **slot = native_sdk_find_tray(host, status_item_id);
+    if (!slot) return 0;
+    native_sdk_status_item_t *item = *slot;
+    *slot = NULL;
+    const int was_available = native_sdk_status_item_available(item);
+    native_sdk_status_item_free(item);
+    if (was_available) native_sdk_tray_availability_changed(host);
+    return 1;
 }
 
 int native_sdk_gtk_open_external_url(native_sdk_gtk_host_t *host, const char *url, size_t url_len) {

@@ -825,8 +825,9 @@ pub const NullPlatform = struct {
     context_menus: bool = true,
     /// Whether this modeled host can hide-on-close and re-show (the
     /// `close_policy = .hide` shape). On by default, modeling
-    /// macOS/Windows; tests modeling a host without the affordance
-    /// (GTK) set it false and pin the runtime's create-time refusal.
+    /// macOS; tests modeling a host without the affordance (Windows or
+    /// Linux with no declared tray) set it false and pin the runtime's
+    /// create-time refusal.
     window_hide_on_close: bool = true,
     /// Native context-menu recorder: presentations record the request and
     /// return; tests then feed the selection back as a
